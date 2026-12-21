@@ -7,22 +7,24 @@ use std::{
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
-    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, PathPromptOptions, Render,
-    ScrollHandle, ScrollStrategy, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
+    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 
 use crate::{
     assets, config,
     data::{
-        self, library_db,
+        self, library_db, meta,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
     i18n::{self, item_type_label, tr},
     theme,
     ui::{
         self,
+        graph_view::{GraphEvent, GraphView},
         note_workspace::{NoteEvent, NoteWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
         text_input::TextInput,
@@ -292,6 +294,8 @@ fn print_dump(startup: &StartupOptions) {
 enum PageKind {
     Home,
     Library,
+    Graph,
+    Settings,
     Item(i64),
     Note { item_id: i64, path: PathBuf },
     Pdf { item_id: i64, path: PathBuf },
@@ -300,11 +304,15 @@ enum PageKind {
 enum TabContent {
     Note {
         entity: Entity<NoteWorkspace>,
-        subscription: gpui::Subscription,
+        _subscription: gpui::Subscription,
     },
     Pdf {
         entity: Entity<PdfWorkspace>,
-        subscription: gpui::Subscription,
+        _subscription: gpui::Subscription,
+    },
+    Graph {
+        entity: Entity<GraphView>,
+        _subscription: gpui::Subscription,
     },
 }
 
@@ -331,23 +339,11 @@ enum EditField {
     Tags,
     Issn,
     Isbn,
+    Metadata(&'static str),
     Abstract,
 }
 
-const ITEM_TYPE_CHOICES: &[&str] = &[
-    "journalArticle",
-    "conferencePaper",
-    "preprint",
-    "book",
-    "bookSection",
-    "thesis",
-    "report",
-    "dataset",
-    "webpage",
-    "manuscript",
-    "patent",
-    "note",
-];
+const ITEM_TYPE_CHOICES: &[&str] = crate::data::meta::ITEM_TYPES;
 
 struct FieldEditor {
     item_id: i64,
@@ -393,6 +389,156 @@ struct PendingDelete {
     item_key: Option<String>,
     item_folder: Option<PathBuf>,
 }
+
+#[derive(Clone)]
+struct ColumnState {
+    key: String,
+    visible: bool,
+    width: f32,
+}
+
+struct ColumnResize {
+    index: usize,
+    start_x: f32,
+    start_width: f32,
+}
+
+struct ColumnDef {
+    key: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    width: f32,
+    visible: bool,
+}
+
+const CORE_COLUMNS: &[ColumnDef] = &[
+    ColumnDef {
+        key: "title",
+        zh: "标题",
+        en: "Title",
+        width: 260.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "creators",
+        zh: "作者",
+        en: "Creators",
+        width: 150.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "itemType",
+        zh: "类型",
+        en: "Type",
+        width: 80.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "year",
+        zh: "年份",
+        en: "Year",
+        width: 50.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "date",
+        zh: "日期",
+        en: "Date",
+        width: 92.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "publication",
+        zh: "来源",
+        en: "Publication",
+        width: 140.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "volume",
+        zh: "卷",
+        en: "Volume",
+        width: 50.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "issue",
+        zh: "期",
+        en: "Issue",
+        width: 50.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "pages",
+        zh: "页码",
+        en: "Pages",
+        width: 70.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "publisher",
+        zh: "出版社",
+        en: "Publisher",
+        width: 110.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "doi",
+        zh: "DOI",
+        en: "DOI",
+        width: 130.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "url",
+        zh: "URL",
+        en: "URL",
+        width: 150.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "isbn",
+        zh: "ISBN",
+        en: "ISBN",
+        width: 110.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "issn",
+        zh: "ISSN",
+        en: "ISSN",
+        width: 96.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "language",
+        zh: "语言",
+        en: "Language",
+        width: 70.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "tags",
+        zh: "标签",
+        en: "Tags",
+        width: 110.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "abstractNote",
+        zh: "摘要",
+        en: "Abstract",
+        width: 220.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "key",
+        zh: "文献标识",
+        en: "Item Key",
+        width: 150.0,
+        visible: false,
+    },
+];
 
 struct FsDialog {
     directory: bool,
@@ -448,6 +594,13 @@ struct OpenLiterature {
     quick_add_busy: bool,
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
+    pending_graph_note: Option<PathBuf>,
+    columns: Vec<ColumnState>,
+    table_scroll: ScrollHandle,
+    column_resize: Option<ColumnResize>,
+    columns_menu: Option<gpui::Point<Pixels>>,
+    tag_menu: Option<gpui::Point<Pixels>>,
+    tag_filter: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,6 +940,13 @@ impl OpenLiterature {
             quick_add_busy: false,
             settings_path_input,
             settings_path_error: None,
+            pending_graph_note: None,
+            columns: load_columns(),
+            table_scroll: ScrollHandle::new(),
+            column_resize: None,
+            columns_menu: None,
+            tag_menu: None,
+            tag_filter: HashSet::new(),
         }
     }
 
@@ -858,6 +1018,71 @@ impl OpenLiterature {
         self.search_menu_open = false;
         self.tab_scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    fn open_graph_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Graph) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+
+        let mut note_titles = Vec::new();
+        for item in &self.library.items {
+            note_titles.push((item.folder.join("notes.md"), item.title.clone()));
+            let primary = item
+                .note_path
+                .clone()
+                .or_else(|| item.notes.iter().find_map(|note| note.path.clone()));
+            if let Some(path) = primary {
+                if path.file_name().and_then(|name| name.to_str()) != Some("notes.md") {
+                    note_titles.push((path, item.title.clone()));
+                }
+            }
+            for note in &item.notes {
+                if let Some(path) = &note.path {
+                    if path.file_name().and_then(|name| name.to_str()) == Some("notes.md") {
+                        continue;
+                    }
+                    note_titles.push((path.clone(), note.title.clone()));
+                }
+            }
+        }
+        let graph = cx.new(|_| GraphView::new(&self.library_root, &note_titles));
+        let subscription = cx.subscribe(&graph, |this, _, event: &GraphEvent, cx| {
+            let GraphEvent::OpenNote(path) = event;
+            this.pending_graph_note = Some(path.clone());
+            cx.notify();
+        });
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Graph,
+            content: Some(TabContent::Graph {
+                entity: graph,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        self.tab_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn open_graph_note(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item_id) = self
+            .library
+            .items
+            .iter()
+            .find(|item| path.starts_with(&item.folder))
+            .map(|item| item.id)
+        {
+            self.open_note_path(item_id, path, window, cx);
+        } else if path.is_file() {
+            cx.open_with_system(&path);
+        }
     }
 
     fn open_note_workspace(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -953,7 +1178,7 @@ impl OpenLiterature {
             },
             content: Some(TabContent::Note {
                 entity: workspace,
-                subscription,
+                _subscription: subscription,
             }),
         });
         self.active_tab = Some(id);
@@ -1006,7 +1231,7 @@ impl OpenLiterature {
             },
             content: Some(TabContent::Pdf {
                 entity: workspace,
-                subscription,
+                _subscription: subscription,
             }),
         });
         self.active_tab = Some(id);
@@ -1035,17 +1260,22 @@ impl OpenLiterature {
             return;
         };
         let tab = self.tabs.remove(index);
+        if tab.kind == PageKind::Settings {
+            self.settings_open = false;
+        }
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
-            Some(TabContent::Pdf { .. }) | None => {}
+            Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
         }
         if self.active_tab == Some(id) {
+            // Chrome-style: prefer the tab that slides into the closed slot so
+            // its close button lands under the pointer for repeated closing.
             self.active_tab = self
                 .tabs
-                .get(index.saturating_sub(1))
-                .or_else(|| self.tabs.get(index))
+                .get(index)
+                .or_else(|| self.tabs.get(index.saturating_sub(1)))
                 .map(|tab| tab.id);
         }
         cx.notify();
@@ -1088,9 +1318,11 @@ impl OpenLiterature {
                 if !self.query.trim().is_empty() {
                     format!("{} · {}", tr!("搜索", "Search"), self.query.trim())
                 } else {
-                    tr!("全部文献", "All Items").to_string()
+                    tr!("总览", "Overview").to_string()
                 }
             }
+            PageKind::Graph => tr!("关系图", "Graph").to_string(),
+            PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Item(item_id) => self
                 .library
                 .items
@@ -1125,7 +1357,9 @@ impl OpenLiterature {
     fn tab_icon(&self, tab: &Tab) -> &'static str {
         match tab.kind {
             PageKind::Home => "library",
-            PageKind::Library => "search",
+            PageKind::Library => "table",
+            PageKind::Graph => "network",
+            PageKind::Settings => "settings",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
             PageKind::Pdf { .. } => "file-text",
@@ -1512,6 +1746,14 @@ impl OpenLiterature {
         self.filtered = self
             .library
             .filtered_indices(&self.filter, &self.query, self.sort);
+        if !self.tag_filter.is_empty() {
+            self.filtered.retain(|index| {
+                let item = &self.library.items[*index];
+                self.tag_filter
+                    .iter()
+                    .all(|tag| item.tags.iter().any(|item_tag| item_tag == tag))
+            });
+        }
         let selected_visible = self.selected.is_some_and(|id| {
             self.filtered
                 .iter()
@@ -1580,7 +1822,7 @@ impl OpenLiterature {
     }
 
     fn open_search_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_menu_open = true;
+        self.search_menu_open = false;
         self.ensure_library_tab(cx);
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
@@ -2742,6 +2984,20 @@ impl OpenLiterature {
         let path = self.library_root.display().to_string();
         self.settings_path_input
             .update(cx, |input, cx| input.replace_content(path, cx));
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Settings) {
+            self.active_tab = Some(tab.id);
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(Tab {
+                id,
+                kind: PageKind::Settings,
+                content: None,
+            });
+            self.active_tab = Some(id);
+        }
+        self.search_menu_open = false;
+        self.tab_scroll.scroll_to_bottom();
         let focus = self.focus_handle.clone();
         window.focus(&focus, cx);
         cx.notify();
@@ -2749,6 +3005,14 @@ impl OpenLiterature {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::Settings)
+            .map(|tab| tab.id)
+        {
+            self.close_tab_inner(id, cx);
+        }
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
@@ -3128,6 +3392,22 @@ impl OpenLiterature {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column_resize.is_some() {
+            self.column_resize = None;
+            self.persist_columns();
+            cx.notify();
+            return;
+        }
+        if self.tag_menu.is_some() {
+            self.tag_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.columns_menu.is_some() {
+            self.columns_menu = None;
+            cx.notify();
+            return;
+        }
         if self.tree_menu.is_some() {
             self.tree_menu = None;
             cx.notify();
@@ -3151,7 +3431,11 @@ impl OpenLiterature {
             self.close_new_item(window, cx);
             return;
         }
-        if self.settings_open {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| Some(tab.id) == self.active_tab && tab.kind == PageKind::Settings)
+        {
             self.close_settings(window, cx);
             return;
         }
@@ -3217,6 +3501,18 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        let tooltip_text = match icon_name {
+            "settings" => tr!("设置", "Settings"),
+            "panel-left" => tr!("显示或隐藏左侧边栏", "Toggle the left sidebar"),
+            "panel-right" => tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
+            "table" => tr!("总览页", "Overview"),
+            "network" => tr!("关系图", "Graph"),
+            "refresh" => tr!("刷新", "Refresh"),
+            "plus" => tr!("新建文献", "New item"),
+            "folder-plus" => tr!("新建文件夹", "New folder"),
+            "file-plus" => tr!("新建文件", "New file"),
+            _ => tr!("按钮", "Button"),
+        };
         div()
             .id(id)
             .size(px(28.))
@@ -3231,6 +3527,7 @@ impl OpenLiterature {
             })
             .hover(|style| style.bg(rgb(theme::colors().hover)))
             .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
             .on_click(cx.listener(on_click))
             .child(ui::icon(
                 icon_name,
@@ -3260,6 +3557,12 @@ impl OpenLiterature {
         } else {
             theme::colors().hover
         };
+        let tooltip_text = match icon_name {
+            "window-minimize" => tr!("最小化", "Minimize"),
+            "window-maximize" => tr!("最大化", "Maximize"),
+            "window-restore" => tr!("还原窗口", "Restore window"),
+            _ => tr!("关闭窗口", "Close window"),
+        };
         div()
             .id(id)
             .w(px(44.))
@@ -3269,6 +3572,7 @@ impl OpenLiterature {
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
             .hover(move |style| style.bg(rgb(hover_bg)))
             .on_click(cx.listener(on_click))
             .child(ui::icon(icon_name, 12., theme::colors().muted))
@@ -3324,6 +3628,9 @@ impl Render for OpenLiterature {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.onboarding {
             return self.render_onboarding(window, cx).into_any_element();
+        }
+        if let Some(path) = self.pending_graph_note.take() {
+            self.open_graph_note(path, window, cx);
         }
         let mut body = div()
             .flex()
@@ -3386,9 +3693,6 @@ impl Render for OpenLiterature {
             .child(body)
             .child(self.render_status_bar(cx));
 
-        if self.search_menu_open {
-            root = root.child(self.render_search_menu(cx));
-        }
         if self.palette.is_some() {
             root = root.child(self.render_palette(cx));
         }
@@ -3410,8 +3714,14 @@ impl Render for OpenLiterature {
         if self.tree_menu.is_some() {
             root = root.child(self.render_tree_menu(cx));
         }
-        if self.settings_open {
-            root = root.child(self.render_settings_dialog(cx));
+        if self.columns_menu.is_some() {
+            root = root.child(self.render_columns_menu(cx));
+        }
+        if self.tag_menu.is_some() {
+            root = root.child(self.render_tag_menu(cx));
+        }
+        if self.column_resize.is_some() {
+            root = root.child(self.render_column_resize_overlay(cx));
         }
         root.into_any_element()
     }
@@ -3447,7 +3757,6 @@ impl OpenLiterature {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let demo = self.library.source.is_demo();
         let maximized = window.is_maximized();
         div()
             .h(theme::TOP_BAR_H)
@@ -3478,24 +3787,11 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(16.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child("OpenLiterature"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(8.5))
-                                    .line_height(px(10.))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(tr!("本地文献库", "LOCAL LIBRARY")),
-                            ),
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child("OpenLiterature"),
                     ),
             )
             .child(
@@ -3504,6 +3800,37 @@ impl OpenLiterature {
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .mr(px(6.))
+                    .child(self.icon_button(
+                        "open-overview",
+                        "table",
+                        self.active_tab.is_some_and(|id| {
+                            self.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.kind == PageKind::Library)
+                        }),
+                        cx,
+                        |this, _, _, cx| {
+                            this.ensure_library_tab(cx);
+                        },
+                    ))
+                    .child(self.icon_button(
+                        "open-graph",
+                        "network",
+                        self.active_tab.is_some_and(|id| {
+                            self.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.kind == PageKind::Graph)
+                        }),
+                        cx,
+                        |this, _, _, cx| this.open_graph_tab(cx),
+                    )),
             )
             .child(
                 div()
@@ -3571,39 +3898,6 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .pr(px(8.))
-                    .child(
-                        div()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px(px(8.))
-                            .rounded_sm()
-                            .bg(rgb(theme::colors().panel_alt))
-                            .border_1()
-                            .border_color(rgb(theme::colors().border))
-                            .child(ui::dot(if demo {
-                                theme::colors().yellow
-                            } else {
-                                theme::colors().green
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().muted))
-                                    .child(if demo {
-                                        i18n::demo_badge()
-                                    } else {
-                                        i18n::local_badge()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        self.icon_button("reload", "refresh", false, cx, |this, _, _, cx| {
-                            this.reload(cx)
-                        }),
-                    )
                     .child(self.icon_button(
                         "open-settings",
                         "settings",
@@ -3858,6 +4152,373 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, _, cx| this.close_tree_menu(cx))),
             )
             .child(panel)
+    }
+
+    fn persist_columns(&self) {
+        let prefs = self
+            .columns
+            .iter()
+            .map(|column| config::ColumnPref {
+                key: column.key.clone(),
+                visible: column.visible,
+                width: column.width,
+            })
+            .collect();
+        let _ = config::save_overview_columns(prefs);
+    }
+
+    fn toggle_column(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(column) = self.columns.iter_mut().find(|column| column.key == key) {
+            column.visible = !column.visible;
+        }
+        if !self.columns.iter().any(|column| column.visible) {
+            if let Some(column) = self.columns.iter_mut().find(|column| column.key == "title") {
+                column.visible = true;
+            }
+        }
+        self.persist_columns();
+        cx.notify();
+    }
+
+    fn reset_columns(&mut self, cx: &mut Context<Self>) {
+        self.columns = default_columns();
+        self.persist_columns();
+        cx.notify();
+    }
+
+    fn render_columns_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(position) = self.columns_menu else {
+            return div();
+        };
+        let mut panel = div()
+            .id("columns-menu")
+            .occlude()
+            .absolute()
+            .left(position.x - px(238.))
+            .top(position.y + px(6.))
+            .w(px(286.))
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("columns", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("显示的列", "VISIBLE COLUMNS")),
+                    ),
+            );
+        for (index, column) in self.columns.iter().enumerate() {
+            let key = column.key.clone();
+            let visible = column.visible;
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("column-toggle", index))
+                    .h(px(26.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_column(key.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if visible {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .bg(rgb(if visible {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().elevated
+                            }))
+                            .when(visible, |element| {
+                                element.child(ui::icon("check", 9., theme::colors().bg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(column_label(&column.key)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!("{:.0}", column.width)),
+                    ),
+            );
+        }
+        panel = panel.child(ui::divider()).child(
+            div()
+                .id("reset-columns")
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| this.reset_columns(cx)))
+                .child(ui::icon("refresh", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("重置列宽与显示", "Reset columns")),
+                ),
+        );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("columns-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.columns_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_tag_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(position) = self.tag_menu else {
+            return div();
+        };
+        let mut panel = div()
+            .id("tag-menu")
+            .occlude()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(238.))
+            .max_h(px(380.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("tag", 11., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("按标签筛选（多选）", "FILTER BY TAGS")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format_count(self.tag_filter.len())),
+                    ),
+            );
+        let tags = self.library.tags.iter().collect::<Vec<_>>();
+        if tags.is_empty() {
+            panel = panel.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!("还没有标签", "No tags yet")),
+            );
+        }
+        for tag in tags {
+            let name = tag.name.clone();
+            let selected = self.tag_filter.contains(&name);
+            let filter_name = name.clone();
+            panel = panel.child(
+                div()
+                    .id(ElementId::Name(format!("tag-toggle-{name}").into()))
+                    .h(px(26.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(selected, |element| {
+                        element.bg(rgb(theme::colors().selection))
+                    })
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.tag_filter.remove(&filter_name) {
+                            this.tag_filter.insert(filter_name.clone());
+                        }
+                        this.refilter(cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .bg(rgb(if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().elevated
+                            }))
+                            .when(selected, |element| {
+                                element.child(ui::icon("check", 9., theme::colors().bg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format_count(tag.count)),
+                    ),
+            );
+        }
+        if !self.tag_filter.is_empty() {
+            panel = panel.child(ui::divider()).child(
+                div()
+                    .id("clear-tag-filter")
+                    .h(px(27.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tag_filter.clear();
+                        this.refilter(cx);
+                    }))
+                    .child(ui::icon("x", 10., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("清除标签筛选", "Clear tag filter")),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("tag-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tag_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_column_resize_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(resize) = &self.column_resize else {
+            return div().into_any_element();
+        };
+        let index = resize.index;
+        let start_x = resize.start_x;
+        let start_width = resize.start_width;
+        div()
+            .id("column-resize-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some(column) = this.columns.get_mut(index) {
+                    let delta = f32::from(event.position.x) - start_x;
+                    column.width = (start_width + delta).clamp(44.0, 720.0);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.column_resize = None;
+                    this.persist_columns();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
@@ -4433,7 +5094,11 @@ impl OpenLiterature {
                     Some(TabContent::Pdf { entity, .. }) => Some(entity.clone()),
                     _ => None,
                 };
-                (tab.kind.clone(), note, pdf)
+                let graph = match &tab.content {
+                    Some(TabContent::Graph { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                (tab.kind.clone(), note, pdf, graph)
             })
         });
         let mut workspace = div()
@@ -4445,14 +5110,23 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().bg));
         workspace = workspace.child(self.render_tab_bar(cx));
         let content: AnyElement = match active {
-            Some((PageKind::Home, _, _)) => self.render_home_page(cx).into_any_element(),
-            Some((PageKind::Library, _, _)) => {
+            Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
+            Some((PageKind::Library, _, _, _)) => {
                 self.render_library_page(window, cx).into_any_element()
             }
-            Some((PageKind::Item(item_id), _, _)) => self
+            Some((PageKind::Graph, _, _, Some(graph))) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(graph)
+                .into_any_element(),
+            Some((PageKind::Settings, _, _, _)) => self.render_settings_page(cx).into_any_element(),
+            Some((PageKind::Item(item_id), _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
-            Some((PageKind::Note { .. }, Some(note), _)) => div()
+            Some((PageKind::Note { .. }, Some(note), _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -4460,7 +5134,7 @@ impl OpenLiterature {
                 .h_full()
                 .child(note)
                 .into_any_element(),
-            Some((PageKind::Pdf { .. }, _, Some(pdf))) => div()
+            Some((PageKind::Pdf { .. }, _, Some(pdf), _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -4506,7 +5180,7 @@ impl OpenLiterature {
                 div()
                     .id(ElementId::named_usize("workspace-tab", tab.id as usize))
                     .h_full()
-                    .max_w(px(230.))
+                    .w(px(200.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -4559,7 +5233,8 @@ impl OpenLiterature {
                     ))
                     .child(
                         div()
-                            .max_w(px(170.))
+                            .flex_1()
+                            .min_w(px(0.))
                             .truncate()
                             .text_size(px(11.))
                             .text_color(rgb(if active {
@@ -4581,6 +5256,7 @@ impl OpenLiterature {
                             .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("关闭标签页", "Close tab")))
                             .hover(|style| style.bg(rgb(theme::colors().active)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.close_tab(tab_id, window, cx);
@@ -4601,6 +5277,7 @@ impl OpenLiterature {
                 .rounded_sm()
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .tooltip(ui::tooltip(tr!("新建标签页", "New tab")))
                 .on_click(cx.listener(|this, _, _, cx| this.open_home_tab(cx)))
                 .child(ui::icon("plus", 12., theme::colors().muted)),
         );
@@ -4618,7 +5295,7 @@ impl OpenLiterature {
     }
 
     fn render_library_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let title = self.filter.title(&self.library);
+        let title = tr!("总览", "Overview").to_string();
         let demo = self.library.source.is_demo();
         let shown = self.filtered.len();
         let total = self.library.stats.items;
@@ -4696,6 +5373,64 @@ impl OpenLiterature {
             head = head.child(clear_query);
         }
 
+        let mut active_tags = self.tag_filter.iter().cloned().collect::<Vec<_>>();
+        active_tags.sort();
+        for tag in active_tags {
+            let filter_tag = tag.clone();
+            head = head.child(
+                div()
+                    .id(ElementId::Name(format!("active-tag-{tag}").into()))
+                    .h(px(21.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px(px(7.))
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().selection))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("移除标签筛选", "Remove tag filter")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tag_filter.remove(&filter_tag);
+                        this.refilter(cx);
+                    }))
+                    .child(tag)
+                    .child(ui::icon("x", 8., theme::colors().accent)),
+            );
+        }
+
+        head = head.child(
+            div()
+                .id("columns-button")
+                .h(px(24.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .cursor_pointer()
+                .tooltip(ui::tooltip(tr!("选择显示的列", "Choose columns")))
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    this.columns_menu = if this.columns_menu.is_some() {
+                        None
+                    } else {
+                        Some(event.position())
+                    };
+                    this.tag_menu = None;
+                    cx.notify();
+                }))
+                .child(ui::icon("columns", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("列", "COLUMNS")),
+                ),
+        );
+
         head = head.child(
             div()
                 .id("sort-button")
@@ -4707,6 +5442,7 @@ impl OpenLiterature {
                 .rounded_sm()
                 .hover(|style| style.bg(rgb(theme::colors().hover)))
                 .cursor_pointer()
+                .tooltip(ui::tooltip(tr!("切换排序", "Change sorting")))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.sort = this.sort.next();
                     this.refilter(cx);
@@ -4775,6 +5511,7 @@ impl OpenLiterature {
                             .rounded_sm()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("关闭提示", "Dismiss notice")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notice = None;
                                 cx.notify();
@@ -4784,48 +5521,135 @@ impl OpenLiterature {
             );
         }
 
-        results = results
-            .child(
-                div()
-                    .h(theme::TABLE_HEADER_H)
-                    .flex()
-                    .items_center()
-                    .px(px(18.))
-                    .gap_3()
-                    .bg(rgb(theme::colors().panel))
-                    .border_b_1()
-                    .border_color(rgb(theme::colors().border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(ui::section_label(tr!("标题", "TITLE"))),
-                    )
-                    .child(div().w(px(30.)))
-                    .child(
-                        div()
-                            .w(px(52.))
-                            .child(ui::section_label(tr!("年份", "YEAR"))),
-                    )
-                    .child(
-                        div()
-                            .w(px(112.))
-                            .child(ui::section_label(tr!("类型", "TYPE"))),
-                    ),
-            )
-            .child({
-                let mut area = div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(self.render_list(window, cx));
-                if self.filtered.is_empty() {
-                    area = area.child(self.render_empty_state(cx));
-                }
-                area
-            });
+        let visible_columns = self
+            .columns
+            .iter()
+            .filter(|column| column.visible)
+            .cloned()
+            .collect::<Vec<_>>();
+        let total_width = visible_columns
+            .iter()
+            .map(|column| column.width)
+            .sum::<f32>()
+            .max(480.0);
+
+        results = results.child(
+            div()
+                .id("overview-table-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_x_scroll()
+                .track_scroll(&self.table_scroll)
+                .child(
+                    div()
+                        .w(px(total_width))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_table_header(&visible_columns, cx))
+                        .child({
+                            let mut area = div()
+                                .relative()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .child(self.render_list(visible_columns, window, cx));
+                            if self.filtered.is_empty() {
+                                area = area.child(self.render_empty_state(cx));
+                            }
+                            area
+                        }),
+                ),
+        );
 
         results
+    }
+
+    fn render_table_header(&self, columns: &[ColumnState], cx: &mut Context<Self>) -> Div {
+        let mut row = div()
+            .h(theme::TABLE_HEADER_H)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .bg(rgb(theme::colors().panel))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border));
+        for column in columns {
+            let key = column.key.clone();
+            let is_tags = key == "tags";
+            let mut cell = div()
+                .relative()
+                .h_full()
+                .w(px(column.width))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(10.))
+                .border_r_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .child(ui::section_label(&column_label(&key)))
+                .child(div().flex_1());
+            if is_tags {
+                let active = !self.tag_filter.is_empty();
+                cell = cell
+                    .cursor_pointer()
+                    .when(active, |element| element.bg(rgb(theme::colors().selection)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.tag_menu = Some(event.position);
+                            this.columns_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(ui::icon(
+                        "chevron-down",
+                        10.,
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().faint
+                        },
+                    ));
+            }
+            let resize_key = key.clone();
+            cell = cell.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("column-resize-{resize_key}").into(),
+                    ))
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(6.))
+                    .h_full()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgb(theme::colors().accent)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if let Some(index) = this
+                                .columns
+                                .iter()
+                                .position(|column| column.key == resize_key)
+                            {
+                                this.column_resize = Some(ColumnResize {
+                                    index,
+                                    start_x: f32::from(event.position.x),
+                                    start_width: this.columns[index].width,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            );
+            row = row.child(cell);
+        }
+        row
     }
 
     fn render_home_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5077,13 +5901,18 @@ impl OpenLiterature {
             )
     }
 
-    fn render_list(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_list(
+        &mut self,
+        columns: Vec<ColumnState>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let count = self.filtered.len();
         div().absolute().top_0().left_0().size_full().child(
             uniform_list(
                 "library-items",
                 count,
-                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for index in range {
                         let Some(item_index) = this.filtered.get(index) else {
@@ -5094,109 +5923,98 @@ impl OpenLiterature {
                         let item_id = item.id;
                         let pdf = item.has_pdf();
                         let type_color = theme::item_type_color(&item.item_type);
-                        let pdf_icon: AnyElement = if pdf {
-                            ui::icon("paperclip", 12., theme::colors().muted).into_any_element()
-                        } else {
-                            div().into_any_element()
-                        };
-                        rows.push(
-                            div()
-                                .id(ElementId::named_usize("item-row", index))
-                                .h(theme::ROW_H)
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .px(px(18.))
-                                .gap_3()
-                                .border_b_1()
-                                .border_color(rgb(theme::colors().border_soft))
-                                .bg(if selected {
-                                    rgb(theme::colors().selection)
+                        let mut row = div()
+                            .id(ElementId::named_usize("item-row", index))
+                            .h(px(34.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .bg(if selected {
+                                rgb(theme::colors().selection)
+                            } else {
+                                rgb(theme::colors().bg)
+                            })
+                            .hover(move |style| {
+                                style.bg(if selected {
+                                    rgb(theme::colors().selection_hover)
                                 } else {
-                                    rgb(theme::colors().bg)
+                                    rgb(theme::colors().hover)
                                 })
-                                .hover(move |style| {
-                                    style.bg(if selected {
-                                        rgb(theme::colors().selection_hover)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_item(item_id, window, cx);
+                                this.open_item_tab(item_id, cx);
+                            }));
+                        for column in &columns {
+                            let width = column.width;
+                            let key = column.key.as_str();
+                            let cell = if key == "title" {
+                                div()
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px(px(10.))
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .h(px(16.))
+                                            .flex_shrink_0()
+                                            .rounded_sm()
+                                            .bg(rgb(type_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(if selected {
+                                                theme::semibold()
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if selected {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().text
+                                            }))
+                                            .child(item.title.clone()),
+                                    )
+                                    .child(if pdf {
+                                        ui::icon("paperclip", 11., theme::colors().faint)
+                                            .into_any_element()
                                     } else {
-                                        rgb(theme::colors().hover)
+                                        div().into_any_element()
                                     })
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_item(item_id, window, cx);
-                                    this.open_item_tab(item_id, cx);
-                                }))
-                                .child(div().w(px(3.)).h(px(20.)).rounded_sm().bg(rgb(type_color)))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(13.))
-                                                .line_height(px(17.))
-                                                .font_weight(if selected {
-                                                    theme::semibold()
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(rgb(if selected {
-                                                    theme::colors().text_strong
-                                                } else {
-                                                    theme::colors().text
-                                                }))
-                                                .child(item.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(10.5))
-                                                .line_height(px(14.))
-                                                .text_color(rgb(if selected {
-                                                    theme::colors().text
-                                                } else {
-                                                    theme::colors().muted
-                                                }))
-                                                .child(format!(
-                                                    "{}  ·  {}",
-                                                    item.creator_summary(2),
-                                                    item.year_label()
-                                                )),
-                                        ),
-                                )
-                                .child(div().w(px(30.)).flex().justify_center().child(pdf_icon))
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .text_right()
-                                        .text_size(px(10.))
-                                        .font_family(theme::MONO)
-                                        .text_color(rgb(if selected {
-                                            theme::colors().text
-                                        } else {
-                                            theme::colors().faint
-                                        }))
-                                        .child(item.year_label()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(112.))
-                                        .truncate()
-                                        .text_size(px(9.5))
-                                        .font_family(theme::MONO)
-                                        .text_color(rgb(if selected {
-                                            theme::colors().text
-                                        } else {
-                                            theme::colors().faint
-                                        }))
-                                        .child(item.type_label().to_uppercase()),
-                                ),
-                        );
+                            } else {
+                                let (text, color, mono) = this.column_cell(item, key, selected);
+                                let empty = text.trim().is_empty();
+                                div()
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .px(px(10.))
+                                    .text_size(px(10.))
+                                    .line_height(px(14.))
+                                    .when(mono, |element| element.font_family(theme::MONO))
+                                    .text_color(rgb(if empty {
+                                        theme::colors().faint
+                                    } else {
+                                        color
+                                    }))
+                                    .child(if empty { "—".to_string() } else { text })
+                            };
+                            row = row.child(cell);
+                        }
+                        rows.push(row);
                     }
                     rows
                 }),
@@ -5206,8 +6024,31 @@ impl OpenLiterature {
         )
     }
 
+    fn column_cell(&self, item: &Item, key: &str, selected: bool) -> (String, u32, bool) {
+        let text_color = if selected {
+            theme::colors().text
+        } else {
+            theme::colors().muted
+        };
+        let value = match key {
+            "creators" => item.creator_summary(3),
+            "itemType" => item.type_label().to_string(),
+            "year" => item.year_label(),
+            "date" => item.date.clone(),
+            "publication" => item.publication.clone(),
+            "tags" => item.tags.join(", "),
+            "abstractNote" => item.abstract_note.replace(['\n', '\r'], " "),
+            "key" => item.key.clone(),
+            "doi" | "url" | "isbn" | "issn" => item.metadata_value(key),
+            _ => item.metadata_value(key),
+        };
+        let mono = matches!(key, "year" | "doi" | "url" | "isbn" | "issn" | "key");
+        (value, text_color, mono)
+    }
+
     fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
         let has_query = !self.query.is_empty();
+        let has_tags = !self.tag_filter.is_empty();
         let mut state = div()
             .absolute()
             .top_0()
@@ -5225,6 +6066,8 @@ impl OpenLiterature {
                     .text_color(rgb(theme::colors().text))
                     .child(if has_query {
                         tr!("没有匹配的文献", "No items match this search")
+                    } else if has_tags {
+                        tr!("没有符合标签筛选的文献", "No items match these tags")
                     } else {
                         tr!("此视图暂无文献", "This view has no items")
                     }),
@@ -5237,6 +6080,11 @@ impl OpenLiterature {
                         tr!(
                             "试试更短的关键词、标签或作者名。",
                             "Try a shorter query, a tag, or an author name."
+                        )
+                    } else if has_tags {
+                        tr!(
+                            "减少选中的标签，或清除标签筛选。",
+                            "Select fewer tags or clear the tag filter."
                         )
                     } else {
                         tr!(
@@ -5449,6 +6297,7 @@ impl OpenLiterature {
             .py(px(2.))
             .rounded(px(4.))
             .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
             .hover(|style| style.bg(rgb(theme::colors().hover)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.start_field_edit(item_id, field, window, cx);
@@ -5580,6 +6429,7 @@ impl OpenLiterature {
                     .rounded_sm()
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
                     .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx)))
                     .child(ui::icon("copy", 13., theme::colors().muted)),
             );
@@ -5594,6 +6444,7 @@ impl OpenLiterature {
                     .rounded_sm()
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("打开链接", "Open link")))
                     .on_click(cx.listener({
                         let url = url.clone();
                         move |this, _, _, cx| this.open_url(url.clone(), cx)
@@ -5754,6 +6605,7 @@ impl OpenLiterature {
                     .id(ElementId::named_usize("detail-tag", index))
                     .cursor_pointer()
                     .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .tooltip(ui::tooltip(tr!("按此标签筛选", "Filter by this tag")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.apply_tag_filter(tag_name.clone(), cx);
                     })),
@@ -5940,6 +6792,7 @@ impl OpenLiterature {
                                 .justify_center()
                                 .rounded_sm()
                                 .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("删除文件", "Delete file")))
                                 .hover(|style| style.bg(rgb(theme::colors().warning_bg)))
                                 .on_click(cx.listener({
                                     let path = path.clone();
@@ -6089,6 +6942,13 @@ impl OpenLiterature {
             tr!("修改时间", "Modified").into(),
             friendly_date(&item.date_modified),
         ));
+        for (key, zh, en) in meta::EXTRA_FIELDS {
+            metadata.push((
+                Some(EditField::Metadata(key)),
+                if i18n::is_zh() { *zh } else { *en }.into(),
+                item.metadata_value(key),
+            ));
+        }
         for (label, value) in &item.extra {
             metadata.push((None, label.clone(), value.clone()));
         }
@@ -6159,6 +7019,7 @@ impl OpenLiterature {
                         .py(px(2.))
                         .rounded(px(4.))
                         .cursor_pointer()
+                        .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_field_edit(item_id, field, window, cx);
@@ -6234,6 +7095,7 @@ impl OpenLiterature {
                             .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("关闭右侧边栏", "Close right sidebar")))
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_details = false;
@@ -7380,7 +8242,7 @@ impl OpenLiterature {
             .child(right)
     }
 
-    fn render_settings_dialog(&self, cx: &mut Context<Self>) -> Div {
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let light = theme::is_light_mode();
         let chinese = i18n::is_zh();
         let option = |id: &'static str,
@@ -7448,16 +8310,14 @@ impl OpenLiterature {
 
         let mut panel = div()
             .id("settings-panel")
-            .occlude()
-            .mt(px(64.))
-            .w(px(680.))
+            .w_full()
+            .max_w(px(760.))
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().elevated))
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded_lg()
-            .shadow_lg()
             .overflow_hidden()
             .child(
                 div()
@@ -7486,6 +8346,7 @@ impl OpenLiterature {
                             .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("关闭设置页", "Close settings")))
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_settings(window, cx);
@@ -7721,27 +8582,19 @@ impl OpenLiterature {
         }
 
         div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+            .id("settings-page")
             .flex()
-            .items_start()
-            .justify_center()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .items_center()
+            .overflow_y_scroll()
+            .px(px(24.))
+            .py(px(30.))
             .key_context("Settings")
-            .child(
-                div()
-                    .id("settings-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(rgba(0x00000077))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_settings(window, cx);
-                    })),
-            )
             .child(panel)
+            .into_any_element()
     }
 
     fn render_import_dialog(&self, cx: &mut Context<Self>) -> Div {
@@ -8272,6 +9125,68 @@ fn apply_windows_titlebar_theme(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 fn apply_windows_titlebar_theme(_window: &Window) {}
 
+fn default_columns() -> Vec<ColumnState> {
+    let mut columns = CORE_COLUMNS
+        .iter()
+        .map(|column| ColumnState {
+            key: column.key.to_string(),
+            visible: column.visible,
+            width: column.width,
+        })
+        .collect::<Vec<_>>();
+    for (key, _, _) in meta::EXTRA_FIELDS {
+        columns.push(ColumnState {
+            key: (*key).to_string(),
+            visible: false,
+            width: 110.0,
+        });
+    }
+    columns
+}
+
+fn load_columns() -> Vec<ColumnState> {
+    let mut columns = default_columns();
+    let prefs = config::load().overview_columns;
+    for pref in prefs {
+        if let Some(column) = columns.iter_mut().find(|column| column.key == pref.key) {
+            column.visible = pref.visible;
+            column.width = pref.width.clamp(44.0, 720.0);
+        }
+    }
+    columns
+}
+
+fn column_label(key: &str) -> String {
+    if let Some(column) = CORE_COLUMNS.iter().find(|column| column.key == key) {
+        return if i18n::is_zh() { column.zh } else { column.en }.to_string();
+    }
+    if let Some((zh, en)) = meta::extra_field_label(key) {
+        return if i18n::is_zh() { zh } else { en }.to_string();
+    }
+    match key {
+        "title" => tr!("标题", "Title"),
+        "creators" => tr!("作者", "Creators"),
+        "itemType" => tr!("类型", "Type"),
+        "year" => tr!("年份", "Year"),
+        "date" => tr!("日期", "Date"),
+        "publication" => tr!("来源", "Publication"),
+        "volume" => tr!("卷", "Volume"),
+        "issue" => tr!("期", "Issue"),
+        "pages" => tr!("页码", "Pages"),
+        "publisher" => tr!("出版社", "Publisher"),
+        "doi" => "DOI",
+        "url" => "URL",
+        "isbn" => "ISBN",
+        "issn" => "ISSN",
+        "language" => tr!("语言", "Language"),
+        "tags" => tr!("标签", "Tags"),
+        "abstractNote" => tr!("摘要", "Abstract"),
+        "key" => tr!("文献标识", "Item Key"),
+        _ => key,
+    }
+    .to_string()
+}
+
 fn field_label(field: EditField) -> &'static str {
     match field {
         EditField::Title => tr!("标题", "Title"),
@@ -8289,6 +9204,9 @@ fn field_label(field: EditField) -> &'static str {
         EditField::Tags => tr!("标签", "Tags"),
         EditField::Issn => "ISSN",
         EditField::Isbn => "ISBN",
+        EditField::Metadata(key) => meta::extra_field_label(key)
+            .map(|(zh, en)| if i18n::is_zh() { zh } else { en })
+            .unwrap_or(key),
         EditField::Abstract => tr!("摘要", "Abstract"),
     }
 }
@@ -8321,6 +9239,7 @@ fn field_value(item: &Item, field: EditField) -> String {
         EditField::Tags => item.tags.join(", "),
         EditField::Issn => item.issn.clone(),
         EditField::Isbn => item.isbn.clone(),
+        EditField::Metadata(key) => item.metadata_value(key),
         EditField::Abstract => item.abstract_note.clone(),
     }
 }
@@ -8357,6 +9276,13 @@ fn apply_field(fields: &mut library_db::ItemFields, field: EditField, value: &st
         }
         EditField::Issn => fields.issn = value.to_string(),
         EditField::Isbn => fields.isbn = value.to_string(),
+        EditField::Metadata(key) => {
+            if value.is_empty() {
+                fields.metadata.remove(key);
+            } else {
+                fields.metadata.insert(key.to_string(), value.to_string());
+            }
+        }
         EditField::Abstract => fields.abstract_note = value.to_string(),
     }
 }

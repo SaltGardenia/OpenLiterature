@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    Context, Entity, EventEmitter, Focusable, ImageSource, IntoElement, Render, SharedString,
-    Subscription, Window, div, prelude::*, px, rems, rgb,
+    Context, Entity, EventEmitter, ImageSource, IntoElement, Render, SharedString, Subscription,
+    Window, div, prelude::*, px, rems, rgb,
 };
 use gpui_component::{
     highlighter::HighlightTheme,

@@ -11,10 +11,18 @@ use serde::{Deserialize, Serialize};
 const CONFIG_DIR: &str = "OpenLiterature";
 const CONFIG_FILE: &str = "config.json";
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColumnPref {
+    pub key: String,
+    pub visible: bool,
+    pub width: f32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub library_root: Option<PathBuf>,
+    pub overview_columns: Vec<ColumnPref>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -33,14 +41,23 @@ pub fn load() -> Config {
 }
 
 pub fn save_library_root(root: &Path) -> Result<()> {
+    let mut config = load();
+    config.library_root = Some(root.to_path_buf());
+    save(&config)
+}
+
+pub fn save_overview_columns(columns: Vec<ColumnPref>) -> Result<()> {
+    let mut config = load();
+    config.overview_columns = columns;
+    save(&config)
+}
+
+fn save(config: &Config) -> Result<()> {
     let path = config_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let config = Config {
-        library_root: Some(root.to_path_buf()),
-    };
-    let text = serde_json::to_string_pretty(&config)?;
+    let text = serde_json::to_string_pretty(config)?;
     fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }

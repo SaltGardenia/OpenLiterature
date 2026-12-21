@@ -148,6 +148,7 @@ pub fn import(root: &Path, raw_identifier: &str) -> Result<ImportSummary> {
         language: String::new(),
         abstract_note: paper.abstract_note.clone(),
         tags: paper.tags.clone(),
+        metadata: std::collections::BTreeMap::new(),
         pdf_relative_path: relative_pdf,
     };
     library_db::add_item(root, &record)?;
@@ -315,6 +316,7 @@ pub fn import_local_pdf(root: &Path, source: &Path) -> Result<ImportSummary> {
         language: String::new(),
         abstract_note: String::new(),
         tags: Vec::new(),
+        metadata: std::collections::BTreeMap::new(),
         pdf_relative_path: Some(format!("items/{key}/paper.pdf")),
     };
     library_db::add_item(root, &record)?;

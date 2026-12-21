@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod import;
 pub mod library_db;
+pub mod meta;
 pub mod model;
 
 use std::path::Path;

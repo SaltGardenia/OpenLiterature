@@ -148,6 +148,7 @@ impl PdfWorkspace {
                     .justify_center()
                     .rounded_sm()
                     .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("上一页", "Previous page")))
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.page > 0 {
@@ -174,6 +175,7 @@ impl PdfWorkspace {
                     .justify_center()
                     .rounded_sm()
                     .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("下一页", "Next page")))
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.page + 1 < this.page_count {
@@ -191,6 +193,10 @@ impl PdfWorkspace {
                     .justify_center()
                     .rounded_sm()
                     .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!(
+                        "用系统程序打开",
+                        "Open with system viewer"
+                    )))
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.open_with_system(&this.pdf_path);

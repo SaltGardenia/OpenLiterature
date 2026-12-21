@@ -1,6 +1,35 @@
-use gpui::{Div, SharedString, div, prelude::*, px, rgb};
+use gpui::{AnyView, App, AppContext, Div, Render, SharedString, Window, div, prelude::*, px, rgb};
 
 use crate::theme;
+
+struct TooltipLabel {
+    text: SharedString,
+}
+
+impl Render for TooltipLabel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .text_size(px(10.))
+            .line_height(px(14.))
+            .text_color(rgb(theme::colors().text))
+            .child(self.text.clone())
+    }
+}
+
+/// Hover tooltip for an element. Pass it to `.tooltip(ui::tooltip("..."))`.
+pub fn tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| TooltipLabel { text: text.clone() }).into()
+}
 
 pub fn icon(name: &str, size: f32, color: u32) -> impl IntoElement {
     gpui::svg()

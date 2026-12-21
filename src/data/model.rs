@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -199,6 +199,8 @@ pub struct Item {
     pub issn: String,
     pub publisher: String,
     pub language: String,
+    /// Additional Zotero fields (place, edition, series, ...) keyed by field name.
+    pub metadata: BTreeMap<String, String>,
     pub extra: Vec<(String, String)>,
     pub tags: Vec<String>,
     pub collection_ids: Vec<i64>,
@@ -266,6 +268,36 @@ pub struct Note {
 }
 
 impl Item {
+    /// Read a metadata value by its Zotero-style field key.
+    pub fn metadata_value(&self, key: &str) -> String {
+        match key {
+            "title" => self.title.clone(),
+            "creators" => self
+                .creators
+                .iter()
+                .map(Creator::display_name)
+                .collect::<Vec<_>>()
+                .join(", "),
+            "itemType" => self.item_type.clone(),
+            "date" => self.date.clone(),
+            "year" => self.year_label(),
+            "publication" => self.publication.clone(),
+            "volume" => self.volume.clone(),
+            "issue" => self.issue.clone(),
+            "pages" => self.pages.clone(),
+            "doi" | "DOI" => self.doi.clone(),
+            "url" | "URL" => self.url.clone(),
+            "isbn" | "ISBN" => self.isbn.clone(),
+            "issn" | "ISSN" => self.issn.clone(),
+            "publisher" => self.publisher.clone(),
+            "language" => self.language.clone(),
+            "abstractNote" => self.abstract_note.clone(),
+            "tags" => self.tags.join(", "),
+            "key" => self.key.clone(),
+            _ => self.metadata.get(key).cloned().unwrap_or_default(),
+        }
+    }
+
     pub fn finish(mut self) -> Self {
         if self.title.trim().is_empty() {
             self.title = self

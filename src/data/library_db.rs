@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -8,9 +8,12 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, params};
 
-use crate::data::model::{
-    Attachment, Collection, Creator, Item, Library, LibrarySource, Note, humanize_field,
-    strip_html, truncate_chars,
+use crate::data::{
+    meta,
+    model::{
+        Attachment, Collection, Creator, Item, Library, LibrarySource, Note, humanize_field,
+        strip_html, truncate_chars,
+    },
 };
 
 const LIBRARY_DB: &str = "library.sqlite";
@@ -328,12 +331,18 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
                 ],
             );
             item.extra = values
-                .into_iter()
-                .filter(|(_, value)| !value.trim().is_empty())
-                .map(|(key, value)| (humanize_field(&key), value))
+                .iter()
+                .filter(|(key, value)| {
+                    !value.trim().is_empty() && meta::extra_field_label(key).is_none()
+                })
+                .map(|(key, value)| (humanize_field(key), value.clone()))
                 .collect();
             item.extra
                 .sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            item.metadata = values
+                .into_iter()
+                .filter(|(_, value)| !value.trim().is_empty())
+                .collect::<BTreeMap<_, _>>();
         }
         item.creators = creators.remove(&id).unwrap_or_default();
         item.tags = item_tags.remove(&id).unwrap_or_default();
@@ -468,6 +477,20 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
             .and_then(|value| value.as_str())
             .map(|name| format!("items/{key}/{name}"))
             .filter(|_| folder.join("paper.pdf").is_file());
+        let extra_fields = metadata
+            .get("fields")
+            .and_then(|value| value.as_object())
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|(field_key, value)| {
+                        value
+                            .as_str()
+                            .map(|value| (field_key.clone(), value.to_string()))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
         let record = NewItemRecord {
             key: key.to_string(),
             item_type: metadata
@@ -494,6 +517,7 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
             language: String::new(),
             abstract_note: string_or_empty(&metadata, "abstract_note"),
             tags,
+            metadata: extra_fields,
             pdf_relative_path: pdf,
         };
         add_item(root, &record)?;
@@ -623,6 +647,8 @@ pub struct NewItemRecord {
     pub language: String,
     pub abstract_note: String,
     pub tags: Vec<String>,
+    /// Additional Zotero fields keyed by field name.
+    pub metadata: BTreeMap<String, String>,
     /// Path relative to the library root.
     pub pdf_relative_path: Option<String>,
 }
@@ -645,34 +671,7 @@ pub fn ensure_library(root: &Path) -> Result<Library> {
             "INSERT OR IGNORE INTO creatorTypes (creatorType) VALUES ('author')",
             [],
         )?;
-        for (index, name) in [
-            "journalArticle",
-            "conferencePaper",
-            "book",
-            "bookSection",
-            "thesis",
-            "report",
-            "preprint",
-            "webpage",
-            "blogPost",
-            "manuscript",
-            "newspaperArticle",
-            "magazineArticle",
-            "dataset",
-            "presentation",
-            "patent",
-            "statute",
-            "note",
-            "attachment",
-            "letter",
-            "interview",
-            "film",
-            "artwork",
-            "software",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, name) in meta::ITEM_TYPES.iter().enumerate() {
             connection.execute(
                 "INSERT OR IGNORE INTO itemTypes (itemTypeID, typeName) VALUES (?1, ?2)",
                 params![index as i64 + 1, name],
@@ -750,6 +749,7 @@ pub fn create_manual_item(root: &Path, title: &str) -> Result<(String, PathBuf)>
         language: String::new(),
         abstract_note: String::new(),
         tags: Vec::new(),
+        metadata: std::collections::BTreeMap::new(),
         pdf_relative_path: None,
     };
     add_item(root, &record)?;
@@ -869,6 +869,21 @@ pub fn add_item(root: &Path, record: &NewItemRecord) -> Result<i64> {
             params![item_id, field_id, value_id],
         )?;
     }
+    for (name, value) in &record.metadata {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let field_id = field_or_insert(&transaction, "fields", "fieldID", "fieldName", name)?;
+        transaction.execute(
+            "INSERT INTO itemDataValues (value) VALUES (?1)",
+            params![value],
+        )?;
+        let value_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT OR REPLACE INTO itemData (itemID, fieldID, valueID) VALUES (?1, ?2, ?3)",
+            params![item_id, field_id, value_id],
+        )?;
+    }
 
     let author_type: i64 = transaction.query_row(
         "SELECT creatorTypeID FROM creatorTypes WHERE creatorType = 'author'",
@@ -971,6 +986,8 @@ pub struct ItemFields {
     pub language: String,
     pub abstract_note: String,
     pub tags: Vec<String>,
+    /// Additional Zotero fields keyed by field name.
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl ItemFields {
@@ -996,6 +1013,7 @@ impl ItemFields {
             language: item.language.clone(),
             abstract_note: item.abstract_note.clone(),
             tags: item.tags.clone(),
+            metadata: item.metadata.clone(),
         }
     }
 }
@@ -1037,6 +1055,21 @@ pub fn update_item(root: &Path, item_id: i64, key: &str, fields: &ItemFields) ->
         ("language", &fields.language),
     ];
     for (name, value) in values {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let field_id = field_or_insert(&transaction, "fields", "fieldID", "fieldName", name)?;
+        transaction.execute(
+            "INSERT INTO itemDataValues (value) VALUES (?1)",
+            params![value],
+        )?;
+        let value_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT OR REPLACE INTO itemData (itemID, fieldID, valueID) VALUES (?1, ?2, ?3)",
+            params![item_id, field_id, value_id],
+        )?;
+    }
+    for (name, value) in &fields.metadata {
         if value.trim().is_empty() {
             continue;
         }
@@ -1136,6 +1169,10 @@ fn write_item_metadata(root: &Path, key: &str, fields: &ItemFields) -> Result<()
         object.insert("language".into(), fields.language.clone().into());
         object.insert("abstract_note".into(), fields.abstract_note.clone().into());
         object.insert("tags".into(), serde_json::json!(fields.tags));
+        object.insert(
+            "fields".into(),
+            serde_json::to_value(&fields.metadata).unwrap_or_default(),
+        );
         object.entry("notes").or_insert_with(|| "notes.md".into());
         object.entry("pdf").or_insert(serde_json::Value::Null);
     }
@@ -1545,12 +1582,19 @@ Hello **world**",
             language: String::new(),
             abstract_note: String::new(),
             tags: vec!["folder".to_string()],
+            metadata: [("place".to_string(), "London".to_string())]
+                .into_iter()
+                .collect(),
             pdf_relative_path: Some(format!("items/{key}/paper.pdf")),
         };
         add_item(&root, &record).unwrap();
         let library = load(&root.join(LIBRARY_DB)).unwrap();
         let item = library.items.iter().find(|item| item.key == key).unwrap();
         assert_eq!(item.folder, folder);
+        assert_eq!(
+            item.metadata.get("place").map(String::as_str),
+            Some("London")
+        );
         assert_eq!(
             item.note_path.as_deref(),
             Some(folder.join("notes.md").as_path())
