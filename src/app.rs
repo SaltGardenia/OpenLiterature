@@ -12,6 +12,7 @@ use gpui::{
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
     WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
+use gpui_component::input::{Textarea, TextareaState};
 use gpui_platform::application;
 
 use crate::{
@@ -345,10 +346,19 @@ enum EditField {
 
 const ITEM_TYPE_CHOICES: &[&str] = crate::data::meta::ITEM_TYPES;
 
+enum FieldInput {
+    Single(Entity<TextInput>),
+    Multi(Entity<TextareaState>),
+    Tags {
+        input: Entity<TextInput>,
+        tags: Vec<String>,
+    },
+}
+
 struct FieldEditor {
     item_id: i64,
     field: EditField,
-    input: Entity<TextInput>,
+    input: FieldInput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2186,23 +2196,92 @@ impl OpenLiterature {
         let weak = cx.weak_entity();
         let submit = weak.clone();
         let cancel = weak.clone();
-        let input = cx.new(|cx| {
-            TextInput::with_content(placeholder, &value, cx)
-                .on_submit(move |_, app| {
-                    let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
-                })
-                .on_cancel(move |_, app| {
-                    let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
-                })
-        });
-        let focus = input.read(cx).focus_handle(cx);
+        let input = if field == EditField::Tags {
+            let add = weak.clone();
+            let cancel = cancel.clone();
+            let input = cx.new(|cx| {
+                TextInput::with_content(tr!("输入标签后回车", "Type a tag and press Enter"), "", cx)
+                    .on_submit(move |_, app| {
+                        let _ = add.update(app, |this, cx| this.add_tag_from_input(cx));
+                    })
+                    .on_cancel(move |_, app| {
+                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
+                    })
+            });
+            FieldInput::Tags {
+                input,
+                tags: item.tags.clone(),
+            }
+        } else if field == EditField::Abstract {
+            let value = value.clone();
+            FieldInput::Multi(cx.new(|cx| TextareaState::new(window, cx).default_value(value)))
+        } else {
+            FieldInput::Single(cx.new(|cx| {
+                TextInput::with_content(placeholder, &value, cx)
+                    .on_submit(move |_, app| {
+                        let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
+                    })
+                    .on_cancel(move |_, app| {
+                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
+                    })
+            }))
+        };
+        let focus = match &input {
+            FieldInput::Single(input) => Some(input.read(cx).focus_handle(cx)),
+            FieldInput::Multi(input) => Some(input.read(cx).focus_handle(cx)),
+            FieldInput::Tags { input, .. } => Some(input.read(cx).focus_handle(cx)),
+        };
         self.field_editor = Some(FieldEditor {
             item_id,
             field,
             input,
         });
         if field != EditField::ItemType {
-            window.focus(&focus, cx);
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_tag_from_input(&mut self, cx: &mut Context<Self>) {
+        let Some(FieldEditor {
+            input: FieldInput::Tags { input, .. },
+            ..
+        }) = &self.field_editor
+        else {
+            return;
+        };
+        let input = input.clone();
+        let text = input.read(cx).content().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(FieldEditor {
+            input: FieldInput::Tags { tags, .. },
+            ..
+        }) = &mut self.field_editor
+        {
+            if !tags.iter().any(|tag| tag == &text) {
+                tags.push(text);
+            }
+        }
+        input.update(cx, |input, cx| input.replace_content("", cx));
+        cx.notify();
+    }
+
+    fn toggle_editor_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        let Some(FieldEditor {
+            input: FieldInput::Tags { tags, .. },
+            ..
+        }) = &mut self.field_editor
+        else {
+            return;
+        };
+        if let Some(index) = tags.iter().position(|current| current == &tag) {
+            tags.remove(index);
+        } else {
+            tags.push(tag);
         }
         cx.notify();
     }
@@ -2216,7 +2295,6 @@ impl OpenLiterature {
         let Some(editor) = self.field_editor.take() else {
             return;
         };
-        let value = editor.input.read(cx).content().to_string();
         let Some(item) = self
             .library
             .items
@@ -2227,7 +2305,19 @@ impl OpenLiterature {
             return;
         };
         let mut fields = library_db::ItemFields::from_item(&item);
-        apply_field(&mut fields, editor.field, &value);
+        match &editor.input {
+            FieldInput::Single(input) => {
+                let value = input.read(cx).content().to_string();
+                apply_field(&mut fields, editor.field, &value);
+            }
+            FieldInput::Multi(input) => {
+                let value = input.read(cx).value().to_string();
+                apply_field(&mut fields, editor.field, &value);
+            }
+            FieldInput::Tags { tags, .. } => {
+                fields.tags = tags.clone();
+            }
+        }
         self.save_item_fields(editor.item_id, fields, cx);
     }
 
@@ -6126,58 +6216,300 @@ impl OpenLiterature {
         if editor.field == EditField::ItemType {
             return self.render_item_type_editor(editor.item_id, cx);
         }
-        let input = editor.input.clone();
+        match &editor.input {
+            FieldInput::Single(input) => {
+                let input = input.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "enter" => {
+                                this.submit_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            "escape" => {
+                                this.cancel_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(div().flex_1().min_w(px(0.)).child(input))
+                    .child(self.field_editor_save_button(cx))
+                    .child(self.field_editor_cancel_button(cx))
+                    .into_any_element()
+            }
+            FieldInput::Multi(input) => {
+                let input = input.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(6.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "enter" if event.keystroke.modifiers.control => {
+                                this.submit_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            "escape" => {
+                                this.cancel_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div().w_full().h(px(210.)).min_w(px(0.)).child(
+                            Textarea::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full()
+                                .p(px(4.))
+                                .text_size(px(11.5))
+                                .line_height(px(19.)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!(
+                                        "Ctrl+Enter 保存 · Esc 取消",
+                                        "Ctrl+Enter saves · Esc cancels"
+                                    )),
+                            )
+                            .child(div().flex_1())
+                            .child(self.field_editor_save_button(cx))
+                            .child(self.field_editor_cancel_button(cx)),
+                    )
+                    .into_any_element()
+            }
+            FieldInput::Tags { input, tags } => {
+                let input = input.clone();
+                let tags = tags.clone();
+                let mut panel = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(8.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.cancel_field_edit(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::section_label(tr!("当前标签", "CURRENT TAGS")))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(format_count(tags.len())),
+                            ),
+                    );
+                if tags.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("尚未添加标签", "No tags yet")),
+                    );
+                } else {
+                    let mut selected = div().flex().flex_wrap().gap_1();
+                    for (index, tag) in tags.iter().enumerate() {
+                        let name = tag.clone();
+                        let filter_tag = tag.clone();
+                        selected = selected.child(
+                            div()
+                                .id(ElementId::named_usize("editor-tag", index))
+                                .h(px(22.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(4.))
+                                .bg(rgb(theme::colors().selection))
+                                .border_1()
+                                .border_color(rgb(theme::colors().selection_hover))
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("移除标签", "Remove tag")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_editor_tag(filter_tag.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme::colors().accent))
+                                        .child(name),
+                                )
+                                .child(ui::icon("x", 8., theme::colors().accent)),
+                        );
+                    }
+                    panel = panel.child(selected);
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme::colors().panel))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(div().flex_1().min_w(px(0.)).child(input))
+                            .child(
+                                div()
+                                    .id("editor-add-tag")
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .tooltip(ui::tooltip(tr!("添加自定义标签", "Add custom tag")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_tag_from_input(cx);
+                                    }))
+                                    .child(ui::icon("plus", 11., theme::colors().accent)),
+                            ),
+                    )
+                    .child(ui::section_label(tr!("选择已有标签", "CHOOSE EXISTING")))
+                    .child({
+                        let mut existing = div().flex().flex_wrap().gap_1();
+                        let mut count = 0;
+                        for tag in &self.library.tags {
+                            if tags.iter().any(|selected| selected == &tag.name) {
+                                continue;
+                            }
+                            count += 1;
+                            let name = tag.name.clone();
+                            let add_tag = tag.name.clone();
+                            existing = existing.child(
+                                div()
+                                    .id(ElementId::Name(format!("library-tag-{name}").into()))
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::colors().elevated))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .cursor_pointer()
+                                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_editor_tag(add_tag.clone(), cx);
+                                    }))
+                                    .child(ui::icon("plus", 8., theme::colors().muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(name),
+                                    ),
+                            );
+                        }
+                        if count == 0 {
+                            existing = existing.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!("没有其他已有标签", "No other existing tags")),
+                            );
+                        }
+                        existing
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!(
+                                        "输入后回车添加到上方",
+                                        "Type and press Enter to add"
+                                    )),
+                            )
+                            .child(div().flex_1())
+                            .child(self.field_editor_save_button(cx))
+                            .child(self.field_editor_cancel_button(cx)),
+                    );
+                panel.into_any_element()
+            }
+        }
+    }
+
+    fn field_editor_save_button(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w_full()
+            .id("field-save")
+            .size(px(22.))
             .flex()
             .items_center()
-            .gap_1()
-            .px(px(6.))
-            .py(px(4.))
-            .rounded(px(5.))
-            .bg(rgb(theme::colors().bg))
-            .border_1()
-            .border_color(rgb(theme::colors().accent))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" => {
-                        this.submit_field_edit(cx);
-                        cx.stop_propagation();
-                    }
-                    "escape" => {
-                        this.cancel_field_edit(cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(div().flex_1().min_w(px(0.)).child(input))
-            .child(
-                div()
-                    .id("field-save")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_field_edit(cx)))
-                    .child(ui::icon("check", 11., theme::colors().accent)),
-            )
-            .child(
-                div()
-                    .id("field-cancel")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
-                    .child(ui::icon("x", 10., theme::colors().muted)),
-            )
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("保存", "Save")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.submit_field_edit(cx)))
+            .child(ui::icon("check", 11., theme::colors().accent))
+            .into_any_element()
+    }
+
+    fn field_editor_cancel_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("field-cancel")
+            .size(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("取消", "Cancel")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
+            .child(ui::icon("x", 10., theme::colors().muted))
             .into_any_element()
     }
 
