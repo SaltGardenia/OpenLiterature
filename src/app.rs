@@ -40,6 +40,8 @@ actions!(
         OpenDataFolder,
         ToggleTheme,
         ToggleLanguage,
+        OpenSettings,
+        SettingsDismiss,
         OpenImport,
         ImportConfirm,
         ImportDismiss,
@@ -153,6 +155,8 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-c", CopyCitation, Some("OpenLiterature")),
         KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("OpenLiterature")),
         KeyBinding::new("ctrl-shift-l", ToggleLanguage, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("OpenLiterature")),
+        KeyBinding::new("escape", SettingsDismiss, Some("Settings")),
         KeyBinding::new("ctrl-n", OpenImport, Some("OpenLiterature")),
         KeyBinding::new("ctrl-e", OpenNote, Some("OpenLiterature")),
         KeyBinding::new("ctrl-s", SaveNote, Some("OpenLiterature")),
@@ -293,6 +297,7 @@ struct OpenLiterature {
     import_input: Entity<TextInput>,
     import_busy: bool,
     import_error: Option<String>,
+    settings_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,8 +320,7 @@ enum CommandAction {
     ToggleDetails,
     CopyCitation,
     OpenDataFolder,
-    ToggleTheme,
-    ToggleLanguage,
+    OpenSettings,
     OpenImport,
     OpenNote,
     SaveNote,
@@ -400,14 +404,6 @@ const COMMANDS: &[Command] = &[
         action: CommandAction::OpenDataFolder,
     },
     Command {
-        name_zh: "切换亮暗主题",
-        name_en: "Toggle Light/Dark Theme",
-        detail_zh: "在亮色与暗色界面之间切换",
-        detail_en: "Switch between light and dark appearance",
-        shortcut: "Ctrl Shift T",
-        action: CommandAction::ToggleTheme,
-    },
-    Command {
         name_zh: "添加文献",
         name_en: "Add Paper",
         detail_zh: "用 arXiv ID 或 DOI 导入论文、PDF 与笔记",
@@ -432,12 +428,12 @@ const COMMANDS: &[Command] = &[
         action: CommandAction::SaveNote,
     },
     Command {
-        name_zh: "切换界面语言",
-        name_en: "Switch Interface Language",
-        detail_zh: "在中文与英文之间切换",
-        detail_en: "Switch between Chinese and English",
-        shortcut: "Ctrl Shift L",
-        action: CommandAction::ToggleLanguage,
+        name_zh: "设置",
+        name_en: "Settings",
+        detail_zh: "外观、语言与书库文件夹",
+        detail_en: "Appearance, language and library folder",
+        shortcut: "Ctrl ,",
+        action: CommandAction::OpenSettings,
     },
     Command {
         name_zh: "退出 OpenLiterature",
@@ -531,6 +527,7 @@ impl OpenLiterature {
             import_input,
             import_busy: false,
             import_error: None,
+            settings_open: false,
         }
     }
 
@@ -1091,10 +1088,10 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        theme::set_light_mode(!theme::is_light_mode());
+    fn set_theme(&mut self, light: bool, window: &mut Window, cx: &mut Context<Self>) {
+        theme::set_light_mode(light);
         gpui_component::Theme::change(
-            if theme::is_light_mode() {
+            if light {
                 gpui_component::ThemeMode::Light
             } else {
                 gpui_component::ThemeMode::Dark
@@ -1104,7 +1101,7 @@ impl OpenLiterature {
         );
         apply_windows_titlebar_theme(window);
         self.set_status(
-            if theme::is_light_mode() {
+            if light {
                 tr!("已切换到亮色主题", "Switched to light theme")
             } else {
                 tr!("已切换到暗色主题", "Switched to dark theme")
@@ -1113,8 +1110,12 @@ impl OpenLiterature {
         );
     }
 
-    fn toggle_language_action(&mut self, cx: &mut Context<Self>) {
-        let lang = i18n::toggle_lang();
+    fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(!theme::is_light_mode(), window, cx);
+    }
+
+    fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
+        i18n::set_lang(lang);
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(i18n::search_placeholder());
             cx.notify();
@@ -1137,6 +1138,26 @@ impl OpenLiterature {
             },
             cx,
         );
+    }
+
+    fn toggle_language_action(&mut self, cx: &mut Context<Self>) {
+        self.set_language(i18n::lang().next(), cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.import_open = false;
+        self.palette = None;
+        let focus = self.focus_handle.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
     }
 
     fn copy_citation(&mut self, cx: &mut Context<Self>) {
@@ -1330,8 +1351,7 @@ impl OpenLiterature {
             }
             CommandAction::CopyCitation => self.copy_citation(cx),
             CommandAction::OpenDataFolder => self.open_data_folder(cx),
-            CommandAction::ToggleTheme => self.toggle_theme_action(window, cx),
-            CommandAction::ToggleLanguage => self.toggle_language_action(cx),
+            CommandAction::OpenSettings => self.open_settings(window, cx),
             CommandAction::OpenImport => self.open_import(window, cx),
             CommandAction::OpenNote => self.open_note_for_selected(window, cx),
             CommandAction::SaveNote => {
@@ -1432,6 +1452,26 @@ impl OpenLiterature {
         self.toggle_language_action(cx);
     }
 
+    fn open_settings_action(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+    }
+
+    fn settings_dismiss_action(
+        &mut self,
+        _: &SettingsDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+        }
+    }
+
     fn open_import_action(&mut self, _: &OpenImport, window: &mut Window, cx: &mut Context<Self>) {
         self.open_import(window, cx);
     }
@@ -1488,6 +1528,10 @@ impl OpenLiterature {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+            return;
+        }
         if self.import_open {
             self.close_import(window, cx);
             return;
@@ -1628,6 +1672,8 @@ impl Render for OpenLiterature {
             .on_action(cx.listener(Self::open_data_folder_action))
             .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::toggle_language))
+            .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::settings_dismiss_action))
             .on_action(cx.listener(Self::open_import_action))
             .on_action(cx.listener(Self::import_confirm_action))
             .on_action(cx.listener(Self::import_dismiss_action))
@@ -1647,6 +1693,9 @@ impl Render for OpenLiterature {
         }
         if self.import_open {
             root = root.child(self.render_import_dialog(cx));
+        }
+        if self.settings_open {
+            root = root.child(self.render_settings_dialog(cx));
         }
         root.into_any_element()
     }
@@ -1831,41 +1880,14 @@ impl OpenLiterature {
                         }),
                     )
                     .child(self.icon_button(
-                        "toggle-theme",
-                        if theme::is_light_mode() {
-                            "moon"
-                        } else {
-                            "sun"
-                        },
+                        "open-settings",
+                        "settings",
                         false,
                         cx,
                         |this, _, window, cx| {
-                            this.toggle_theme_action(window, cx);
+                            this.open_settings(window, cx);
                         },
                     ))
-                    .child(
-                        div()
-                            .id("toggle-language")
-                            .h(px(24.))
-                            .min_w(px(28.))
-                            .px(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_language_action(cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().muted))
-                                    .child(i18n::lang().next().label()),
-                            ),
-                    )
                     .child(self.icon_button(
                         "toggle-sidebar",
                         "panel-left",
@@ -3163,11 +3185,320 @@ impl OpenLiterature {
             .child(right)
     }
 
+    fn render_settings_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let light = theme::is_light_mode();
+        let chinese = i18n::is_zh();
+        let option = |id: &'static str,
+                      icon_name: &'static str,
+                      title: &'static str,
+                      detail: &'static str,
+                      active: bool,
+                      selected: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_start()
+                .gap_2()
+                .p(px(12.))
+                .rounded(px(7.))
+                .bg(rgb(if active {
+                    theme::colors().selection
+                } else {
+                    theme::colors().panel_alt
+                }))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().border
+                }))
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                .child(ui::icon(
+                    icon_name,
+                    16.,
+                    if active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().muted
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(theme::colors().text_strong))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .line_height(px(14.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(detail),
+                        ),
+                )
+                .child(div().flex_1())
+                .when(selected, |element| {
+                    element.child(ui::icon("check", 13., theme::colors().accent))
+                })
+        };
+
+        let mut panel = div()
+            .id("settings-panel")
+            .occlude()
+            .mt(px(64.))
+            .w(px(680.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(50.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("settings", 15., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("设置", "Settings")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("settings-close")
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_settings(window, cx);
+                            }))
+                            .child(ui::icon("x", 13., theme::colors().muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(ui::section_label(tr!("外观", "APPEARANCE")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                option(
+                                    "theme-light",
+                                    "sun",
+                                    tr!("亮色", "Light"),
+                                    tr!("明亮、低对比度的编辑界面", "Bright, low-contrast workspace"),
+                                    light,
+                                    light,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_theme(true, window, cx);
+                                })),
+                            )
+                            .child(
+                                option(
+                                    "theme-dark",
+                                    "moon",
+                                    tr!("暗色", "Dark"),
+                                    tr!("适合长时间阅读的深色界面", "Dark surface for long reading sessions"),
+                                    !light,
+                                    !light,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_theme(false, window, cx);
+                                })),
+                            ),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                option(
+                                    "language-zh",
+                                    "book-open",
+                                    "中文",
+                                    tr!("中文界面与提示", "Chinese interface and messages"),
+                                    chinese,
+                                    chinese,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_language(i18n::Lang::Zh, cx);
+                                })),
+                            )
+                            .child(
+                                option(
+                                    "language-en",
+                                    "book-open",
+                                    "English",
+                                    tr!("英文界面与提示", "English interface and messages"),
+                                    !chinese,
+                                    !chinese,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_language(i18n::Lang::En, cx);
+                                })),
+                            ),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("书库", "LIBRARY")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .child(ui::icon("folder-open", 14., theme::colors().muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(self.library_root.display().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-open-folder")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().elevated))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_data_folder(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("打开文件夹", "Open folder")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "每篇文献都保存在独立文件夹中：paper.pdf、notes.md、images/ 与 metadata.json。",
+                                "Every paper lives in its own folder: paper.pdf, notes.md, images/ and metadata.json."
+                            )),
+                    )
+                    .child(ui::divider())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(format!("OpenLiterature v{}", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!("Ctrl+, 打开设置 · Esc 关闭", "Ctrl+, opens settings · Esc closes")),
+                            ),
+                    ),
+            );
+
+        if let Some(notice) = &self.notice {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().yellow))
+                    .child(notice.text().to_string()),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("Settings")
+            .child(
+                div()
+                    .id("settings-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000077))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_settings(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
     fn render_import_dialog(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.import_busy;
         let can_import = !busy && !self.import_input.read(cx).content().trim().is_empty();
         let mut panel = div()
             .id("import-panel")
+            .occlude()
             .mt(px(88.))
             .w(px(620.))
             .flex()
@@ -3366,6 +3697,7 @@ impl OpenLiterature {
         let query = self.palette_query(cx);
         let mut panel = div()
             .id("palette-panel")
+            .occlude()
             .mt(px(88.))
             .w(px(600.))
             .max_h(px(430.))

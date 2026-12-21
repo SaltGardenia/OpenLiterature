@@ -15,13 +15,6 @@ pub enum Lang {
 }
 
 impl Lang {
-    pub fn label(self) -> &'static str {
-        match self {
-            Lang::Zh => "中",
-            Lang::En => "EN",
-        }
-    }
-
     pub fn next(self) -> Self {
         match self {
             Lang::Zh => Lang::En,
@@ -52,12 +45,6 @@ pub fn set_lang(lang: Lang) {
         },
         Ordering::Relaxed,
     );
-}
-
-pub fn toggle_lang() -> Lang {
-    let next = lang().next();
-    set_lang(next);
-    next
 }
 
 /// Resolve a piece of static copy for the active language.

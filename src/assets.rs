@@ -38,6 +38,7 @@ impl AssetSource for Assets {
             "icons/chevron-left.svg" => include_bytes!("../assets/icons/chevron-left.svg"),
             "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
             "icons/save.svg" => include_bytes!("../assets/icons/save.svg"),
+            "icons/settings.svg" => include_bytes!("../assets/icons/settings.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
