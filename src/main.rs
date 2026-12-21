@@ -5,8 +5,10 @@
 
 mod app;
 mod assets;
+mod config;
 mod data;
 mod i18n;
+mod pdf;
 mod theme;
 mod ui;
 

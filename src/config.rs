@@ -1,0 +1,58 @@
+//! Persisted application settings.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+const CONFIG_DIR: &str = "OpenLiterature";
+const CONFIG_FILE: &str = "config.json";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub library_root: Option<PathBuf>,
+}
+
+pub fn config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(CONFIG_DIR)
+        .join(CONFIG_FILE)
+}
+
+pub fn load() -> Config {
+    let path = config_path();
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_library_root(root: &Path) -> Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let config = Config {
+        library_root: Some(root.to_path_buf()),
+    };
+    let text = serde_json::to_string_pretty(&config)?;
+    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// The folder suggested on first launch.
+pub fn default_library_root() -> PathBuf {
+    dirs::document_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(CONFIG_DIR)
+}
+
+pub fn database_path(root: &Path) -> PathBuf {
+    root.join("library.sqlite")
+}

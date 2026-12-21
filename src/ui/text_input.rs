@@ -84,12 +84,34 @@ impl TextInput {
         }
     }
 
+    pub fn with_content(
+        placeholder: impl Into<SharedString>,
+        content: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.content = content.into();
+        input.selected_range = 0..input.content.len();
+        input
+    }
+
     pub fn content(&self) -> &str {
         &self.content
     }
 
     pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
         self.placeholder = placeholder.into();
+    }
+
+    pub fn replace_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.content = content.into();
+        self.selected_range = self.content.len()..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.is_selecting = false;
+        cx.notify();
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {

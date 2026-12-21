@@ -207,6 +207,10 @@ pub struct Item {
     pub date_added: String,
     pub date_modified: String,
     pub search_blob: String,
+    /// Folder that owns this item's PDF, notes and attachments.
+    pub folder: PathBuf,
+    /// Markdown note rendered and edited by the notes workspace.
+    pub note_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +261,8 @@ pub struct Note {
     pub text: String,
     #[allow(dead_code)]
     pub html: String,
+    /// File-backed Markdown notes keep their path so the editor can save them.
+    pub path: Option<PathBuf>,
 }
 
 impl Item {

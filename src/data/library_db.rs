@@ -15,42 +15,6 @@ use crate::data::model::{
 
 const LIBRARY_DB: &str = "library.sqlite";
 
-/// Find the library database. An explicit file or directory wins; then the
-/// `OPENLITERATURE_LIBRARY` environment variable, then the default data
-/// folders used by the application.
-pub fn locate(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return resolve_database(path);
-    }
-
-    if let Ok(value) = std::env::var("OPENLITERATURE_LIBRARY") {
-        if let Some(path) = resolve_database(Path::new(&value)) {
-            return Some(path);
-        }
-    }
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(data_dir) = dirs::data_dir() {
-        candidates.push(data_dir.join("OpenLiterature").join(LIBRARY_DB));
-    }
-    if let Some(documents) = dirs::document_dir() {
-        candidates.push(documents.join("OpenLiterature").join(LIBRARY_DB));
-    }
-    if let Ok(current) = std::env::current_dir() {
-        candidates.push(current.join(LIBRARY_DB));
-    }
-
-    candidates.into_iter().find(|path| path.is_file())
-}
-
-fn resolve_database(path: &Path) -> Option<PathBuf> {
-    if path.is_file() {
-        return Some(path.to_path_buf());
-    }
-    let candidate = path.join(LIBRARY_DB);
-    candidate.is_file().then_some(candidate)
-}
-
 pub fn load(database: &Path) -> Result<Library> {
     if !database.is_file() {
         return Err(anyhow!(
@@ -332,6 +296,7 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
                 title,
                 text,
                 html,
+                path: None,
             });
         }
     }
@@ -381,7 +346,7 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
     }
     all_items.sort_by(|a, b| b.date_added.cmp(&a.date_added));
 
-    Ok(Library {
+    let mut library = Library {
         items: all_items,
         collections,
         tags: Vec::new(),
@@ -391,7 +356,9 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
         },
         stats: Default::default(),
     }
-    .finish())
+    .finish();
+    attach_item_folders(&mut library);
+    Ok(library)
 }
 
 fn take_first(values: &mut HashMap<String, String>, keys: &[&str]) -> String {
@@ -432,6 +399,546 @@ fn table_exists(connection: &Connection, name: &str) -> bool {
             |_| Ok(()),
         )
         .is_ok()
+}
+
+/// Recreate rows for item folders that still have their metadata file. This
+/// makes the folder layout recoverable if the index is ever deleted.
+fn rebuild_index_from_folders(root: &Path) -> Result<()> {
+    let items_dir = root.join("items");
+    if !items_dir.is_dir() {
+        return Ok(());
+    }
+    let mut folders: Vec<PathBuf> = fs::read_dir(&items_dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    for folder in folders {
+        let metadata_path = folder.join("metadata.json");
+        let Ok(text) = fs::read_to_string(&metadata_path) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(key) = metadata.get("key").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        if item_key_exists(root, key) {
+            continue;
+        }
+        let creators = metadata
+            .get("creators")
+            .and_then(|value| value.as_array())
+            .map(|creators| {
+                creators
+                    .iter()
+                    .map(|creator| {
+                        (
+                            creator
+                                .get("first")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            creator
+                                .get("last")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags = metadata
+            .get("tags")
+            .and_then(|value| value.as_array())
+            .map(|tags| {
+                tags.iter()
+                    .filter_map(|tag| tag.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pdf = metadata
+            .get("pdf")
+            .and_then(|value| value.as_str())
+            .map(|name| format!("items/{key}/{name}"))
+            .filter(|_| folder.join("paper.pdf").is_file());
+        let record = NewItemRecord {
+            key: key.to_string(),
+            item_type: metadata
+                .get("type")
+                .and_then(|value| value.as_str())
+                .unwrap_or("journalArticle")
+                .to_string(),
+            title: metadata
+                .get("title")
+                .and_then(|value| value.as_str())
+                .unwrap_or("Untitled")
+                .to_string(),
+            creators,
+            date: string_or_empty(&metadata, "date"),
+            publication: string_or_empty(&metadata, "publication"),
+            volume: string_or_empty(&metadata, "volume"),
+            issue: string_or_empty(&metadata, "issue"),
+            pages: string_or_empty(&metadata, "pages"),
+            doi: string_or_empty(&metadata, "doi"),
+            url: string_or_empty(&metadata, "url"),
+            isbn: String::new(),
+            issn: String::new(),
+            publisher: string_or_empty(&metadata, "publisher"),
+            language: String::new(),
+            abstract_note: string_or_empty(&metadata, "abstract_note"),
+            tags,
+            pdf_relative_path: pdf,
+        };
+        add_item(root, &record)?;
+    }
+    Ok(())
+}
+
+fn string_or_empty(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn item_key_exists(root: &Path, key: &str) -> bool {
+    let database = root.join(LIBRARY_DB);
+    let Ok(connection) = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    connection
+        .query_row("SELECT 1 FROM items WHERE key = ?1", params![key], |_| {
+            Ok(())
+        })
+        .is_ok()
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS itemTypes (
+    itemTypeID INTEGER PRIMARY KEY,
+    typeName TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS items (
+    itemID INTEGER PRIMARY KEY,
+    itemTypeID INTEGER NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    dateAdded TEXT NOT NULL DEFAULT '',
+    dateModified TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS fields (
+    fieldID INTEGER PRIMARY KEY,
+    fieldName TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS itemDataValues (
+    valueID INTEGER PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS itemData (
+    itemID INTEGER NOT NULL,
+    fieldID INTEGER NOT NULL,
+    valueID INTEGER NOT NULL,
+    PRIMARY KEY (itemID, fieldID)
+);
+CREATE TABLE IF NOT EXISTS creators (
+    creatorID INTEGER PRIMARY KEY,
+    firstName TEXT NOT NULL DEFAULT '',
+    lastName TEXT NOT NULL DEFAULT '',
+    fieldMode INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS creatorTypes (
+    creatorTypeID INTEGER PRIMARY KEY,
+    creatorType TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS itemCreators (
+    itemID INTEGER NOT NULL,
+    creatorID INTEGER NOT NULL,
+    creatorTypeID INTEGER NOT NULL,
+    orderIndex INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tags (
+    tagID INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS itemTags (
+    itemID INTEGER NOT NULL,
+    tagID INTEGER NOT NULL,
+    type INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS collections (
+    collectionID INTEGER PRIMARY KEY,
+    collectionName TEXT NOT NULL,
+    parentCollectionID INTEGER,
+    key TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS collectionItems (
+    collectionID INTEGER NOT NULL,
+    itemID INTEGER NOT NULL,
+    orderIndex INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS itemAttachments (
+    itemID INTEGER PRIMARY KEY,
+    parentItemID INTEGER,
+    contentType TEXT,
+    path TEXT,
+    linkMode INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS itemNotes (
+    itemID INTEGER PRIMARY KEY,
+    parentItemID INTEGER,
+    note TEXT,
+    title TEXT
+);
+CREATE TABLE IF NOT EXISTS deletedItems (itemID INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+/// Everything needed to add one imported paper to the index.
+pub struct NewItemRecord {
+    pub key: String,
+    pub item_type: String,
+    pub title: String,
+    pub creators: Vec<(String, String)>,
+    pub date: String,
+    pub publication: String,
+    pub volume: String,
+    pub issue: String,
+    pub pages: String,
+    pub doi: String,
+    pub url: String,
+    pub isbn: String,
+    pub issn: String,
+    pub publisher: String,
+    pub language: String,
+    pub abstract_note: String,
+    pub tags: Vec<String>,
+    /// Path relative to the library root.
+    pub pdf_relative_path: Option<String>,
+}
+
+/// Create the folder layout and an empty SQLite index if needed.
+pub fn ensure_library(root: &Path) -> Result<Library> {
+    fs::create_dir_all(root.join("items"))
+        .with_context(|| format!("creating {}", root.join("items").display()))?;
+    let database = root.join(LIBRARY_DB);
+    let created = !database.is_file();
+    if created {
+        let connection = Connection::open(&database)
+            .with_context(|| format!("creating {}", database.display()))?;
+        connection.execute_batch(SCHEMA)?;
+        connection.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('schema', '1')",
+            [],
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO creatorTypes (creatorType) VALUES ('author')",
+            [],
+        )?;
+        for (index, name) in [
+            "journalArticle",
+            "conferencePaper",
+            "book",
+            "bookSection",
+            "thesis",
+            "report",
+            "preprint",
+            "webpage",
+            "blogPost",
+            "manuscript",
+            "newspaperArticle",
+            "magazineArticle",
+            "dataset",
+            "presentation",
+            "patent",
+            "statute",
+            "note",
+            "attachment",
+            "letter",
+            "interview",
+            "film",
+            "artwork",
+            "software",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            connection.execute(
+                "INSERT OR IGNORE INTO itemTypes (itemTypeID, typeName) VALUES (?1, ?2)",
+                params![index as i64 + 1, name],
+            )?;
+        }
+    }
+    if created {
+        rebuild_index_from_folders(root)?;
+    }
+    load(&database)
+}
+
+pub fn add_item(root: &Path, record: &NewItemRecord) -> Result<i64> {
+    let database = root.join(LIBRARY_DB);
+    let mut connection = Connection::open(&database)
+        .with_context(|| format!("opening {} for writing", database.display()))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+
+    let type_id = field_or_insert(
+        &transaction,
+        "itemTypes",
+        "itemTypeID",
+        "typeName",
+        &record.item_type,
+    )?;
+    let date_added = if record.date.is_empty() {
+        "1970-01-01 00:00:00".to_string()
+    } else {
+        format!("{} 00:00:00", record.date)
+    };
+    transaction.execute(
+        "INSERT INTO items (itemTypeID, key, dateAdded, dateModified) VALUES (?1, ?2, ?3, ?3)",
+        params![type_id, record.key, date_added],
+    )?;
+    let item_id = transaction.last_insert_rowid();
+
+    let fields: [(&str, &str); 13] = [
+        ("title", &record.title),
+        ("abstractNote", &record.abstract_note),
+        ("date", &record.date),
+        ("publicationTitle", &record.publication),
+        ("volume", &record.volume),
+        ("issue", &record.issue),
+        ("pages", &record.pages),
+        ("DOI", &record.doi),
+        ("url", &record.url),
+        ("ISBN", &record.isbn),
+        ("ISSN", &record.issn),
+        ("publisher", &record.publisher),
+        ("language", &record.language),
+    ];
+    for (name, value) in fields {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let field_id = field_or_insert(&transaction, "fields", "fieldID", "fieldName", name)?;
+        transaction.execute(
+            "INSERT INTO itemDataValues (value) VALUES (?1)",
+            params![value],
+        )?;
+        let value_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT OR REPLACE INTO itemData (itemID, fieldID, valueID) VALUES (?1, ?2, ?3)",
+            params![item_id, field_id, value_id],
+        )?;
+    }
+
+    let author_type: i64 = transaction.query_row(
+        "SELECT creatorTypeID FROM creatorTypes WHERE creatorType = 'author'",
+        [],
+        |row| row.get(0),
+    )?;
+    for (order, (first, last)) in record.creators.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO creators (firstName, lastName, fieldMode) VALUES (?1, ?2, 0)",
+            params![first, last],
+        )?;
+        let creator_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT INTO itemCreators (itemID, creatorID, creatorTypeID, orderIndex) VALUES (?1, ?2, ?3, ?4)",
+            params![item_id, creator_id, author_type, order as i64],
+        )?;
+    }
+
+    for tag in &record.tags {
+        if tag.trim().is_empty() {
+            continue;
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+            params![tag],
+        )?;
+        let tag_id: i64 = transaction.query_row(
+            "SELECT tagID FROM tags WHERE name = ?1",
+            params![tag],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO itemTags (itemID, tagID, type) VALUES (?1, ?2, 0)",
+            params![item_id, tag_id],
+        )?;
+    }
+
+    if let Some(relative) = &record.pdf_relative_path {
+        let attachment_type = field_or_insert(
+            &transaction,
+            "itemTypes",
+            "itemTypeID",
+            "typeName",
+            "attachment",
+        )?;
+        let attachment_key = format!("{}-pdf", record.key);
+        transaction.execute(
+            "INSERT INTO items (itemTypeID, key, dateAdded, dateModified) VALUES (?1, ?2, ?3, ?3)",
+            params![attachment_type, attachment_key, date_added],
+        )?;
+        let attachment_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT INTO itemAttachments (itemID, parentItemID, contentType, path, linkMode) VALUES (?1, ?2, 'application/pdf', ?3, 0)",
+            params![attachment_id, item_id, relative],
+        )?;
+    }
+
+    transaction.commit()?;
+    drop(connection);
+    Ok(item_id)
+}
+
+fn field_or_insert(
+    transaction: &rusqlite::Transaction<'_>,
+    table: &str,
+    id_column: &str,
+    name_column: &str,
+    value: &str,
+) -> Result<i64> {
+    if let Ok(id) = transaction.query_row(
+        &format!("SELECT {id_column} FROM {table} WHERE {name_column} = ?1"),
+        params![value],
+        |row| row.get(0),
+    ) {
+        return Ok(id);
+    }
+    transaction.execute(
+        &format!("INSERT INTO {table} ({name_column}) VALUES (?1)"),
+        params![value],
+    )?;
+    Ok(transaction.last_insert_rowid())
+}
+
+/// Attach on-disk notes and arbitrary files from each item's folder.
+pub fn attach_item_folders(library: &mut Library) {
+    let LibrarySource::Local { data_dir, .. } = &library.source else {
+        return;
+    };
+    let root = data_dir.clone();
+    for item in &mut library.items {
+        item.folder = root.join("items").join(&item.key);
+        if !item.folder.is_dir() {
+            continue;
+        }
+        let note_path = item.folder.join("notes.md");
+        if note_path.is_file() {
+            if let Ok(text) = fs::read_to_string(&note_path) {
+                item.note_path = Some(note_path.clone());
+                item.notes = vec![Note {
+                    id: -1,
+                    title: "notes.md".to_string(),
+                    text,
+                    html: String::new(),
+                    path: Some(note_path),
+                }];
+            }
+        }
+
+        let mut seen: std::collections::HashSet<PathBuf> = item
+            .attachments
+            .iter()
+            .filter_map(|attachment| attachment.path.as_ref())
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .collect();
+        let mut extra = Vec::new();
+        collect_files(&item.folder, &item.folder, 0, &mut extra);
+        for path in extra {
+            if path.file_name().and_then(|name| name.to_str()) == Some("notes.md")
+                || path.file_name().and_then(|name| name.to_str()) == Some("metadata.json")
+            {
+                continue;
+            }
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(canonical) {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&item.folder)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            extra_attachment(item, &relative, path);
+        }
+        item.attachments.sort_by(|a, b| {
+            let pdf_a = a.content_type.contains("pdf");
+            let pdf_b = b.content_type.contains("pdf");
+            pdf_b.cmp(&pdf_a).then_with(|| a.title.cmp(&b.title))
+        });
+    }
+}
+
+fn collect_files(root: &Path, directory: &Path, depth: usize, output: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
+            collect_files(root, &path, depth + 1, output);
+        } else if path.is_file() {
+            output.push(path);
+        }
+    }
+}
+
+fn extra_attachment(item: &mut Item, relative: &str, path: PathBuf) {
+    let content_type = guess_content_type(&path);
+    let id = -((item.attachments.len() as i64) + 1);
+    item.attachments.push(Attachment {
+        id,
+        title: relative.to_string(),
+        path: Some(path),
+        content_type,
+        link_mode: 0,
+    });
+}
+
+fn guess_content_type(path: &Path) -> String {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    match extension.as_str() {
+        "pdf" => "application/pdf",
+        "md" | "markdown" => "text/markdown",
+        "txt" => "text/plain",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "tex" => "application/x-tex",
+        "bib" => "text/x-bibtex",
+        _ => "application/octet-stream",
+    }
+    .to_string()
 }
 
 #[cfg(test)]
@@ -544,5 +1051,93 @@ mod tests {
         assert_eq!(item.notes[0].text, "Hello note");
         assert_eq!(library.collections.len(), 1);
         assert_eq!(library.collection_rows()[0].count, 1);
+    }
+
+    #[test]
+    fn creates_item_folders_and_reads_markdown_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let key = "lovelace-2020-notes";
+        let folder = root.join("items").join(key);
+        fs::create_dir_all(folder.join("images")).unwrap();
+        fs::write(
+            folder.join("paper.pdf"),
+            b"%PDF-1.4
+%%EOF
+",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("notes.md"),
+            "# Note
+
+Hello **world**",
+        )
+        .unwrap();
+        fs::create_dir_all(folder.join(".preview")).unwrap();
+        fs::write(folder.join(".preview/page-1.png"), b"png").unwrap();
+        fs::write(
+            folder.join("metadata.json"),
+            serde_json::json!({
+                "key": key,
+                "type": "journalArticle",
+                "title": "Notes in a folder",
+                "creators": [{"first": "Ada", "last": "Lovelace"}],
+                "date": "2020-01-01",
+                "publication": "Testing",
+                "pdf": "paper.pdf",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let record = NewItemRecord {
+            key: key.to_string(),
+            item_type: "journalArticle".to_string(),
+            title: "Notes in a folder".to_string(),
+            creators: vec![("Ada".to_string(), "Lovelace".to_string())],
+            date: "2020-01-01".to_string(),
+            publication: "Testing".to_string(),
+            volume: String::new(),
+            issue: String::new(),
+            pages: String::new(),
+            doi: String::new(),
+            url: String::new(),
+            isbn: String::new(),
+            issn: String::new(),
+            publisher: String::new(),
+            language: String::new(),
+            abstract_note: String::new(),
+            tags: vec!["folder".to_string()],
+            pdf_relative_path: Some(format!("items/{key}/paper.pdf")),
+        };
+        add_item(&root, &record).unwrap();
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let item = library.items.iter().find(|item| item.key == key).unwrap();
+        assert_eq!(item.folder, folder);
+        assert_eq!(
+            item.note_path.as_deref(),
+            Some(folder.join("notes.md").as_path())
+        );
+        assert!(item.notes[0].text.contains("Hello"));
+        assert!(
+            item.attachments
+                .iter()
+                .any(|attachment| attachment.title == "paper.pdf")
+        );
+        assert!(
+            item.attachments
+                .iter()
+                .all(|attachment| !attachment.title.contains(".preview"))
+        );
+
+        fs::remove_file(root.join(LIBRARY_DB)).unwrap();
+        let rebuilt = ensure_library(&root).unwrap();
+        assert!(
+            rebuilt
+                .items
+                .iter()
+                .any(|item| item.key == key && item.title == "Notes in a folder")
+        );
     }
 }

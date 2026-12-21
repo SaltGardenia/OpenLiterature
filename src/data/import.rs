@@ -1,0 +1,625 @@
+//! Import real papers from arXiv or DOI metadata into a library folder.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use roxmltree::Document;
+use serde_json::Value;
+
+use crate::{
+    data::{library_db, model::strip_html},
+    pdf,
+};
+
+const USER_AGENT: &str = "OpenLiterature/0.1 (local literature manager)";
+
+pub struct ImportSummary {
+    pub key: String,
+    pub title: String,
+    pub folder: PathBuf,
+    pub pdf_path: Option<PathBuf>,
+    pub page_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Identifier {
+    Arxiv,
+    Doi,
+}
+
+struct Paper {
+    arxiv_id: Option<String>,
+    title: String,
+    authors: Vec<(String, String)>,
+    date: String,
+    publication: String,
+    volume: String,
+    issue: String,
+    pages: String,
+    doi: String,
+    url: String,
+    publisher: String,
+    abstract_note: String,
+    item_type: String,
+    tags: Vec<String>,
+    pdf_url: String,
+}
+
+/// Import one paper and return where it was stored.
+pub fn import(root: &Path, raw_identifier: &str) -> Result<ImportSummary> {
+    let (identifier, value) = parse_identifier(raw_identifier)?;
+    let agent = http_agent();
+    let paper = match identifier {
+        Identifier::Arxiv => fetch_arxiv(&agent, &value)?,
+        Identifier::Doi => fetch_crossref(&agent, &value)?,
+    };
+
+    let existing = library_db::load(&config_db_path(root))?;
+    if existing.items.iter().any(|item| {
+        (!paper.doi.is_empty() && item.doi.eq_ignore_ascii_case(&paper.doi))
+            || (!paper.url.is_empty() && item.url.eq_ignore_ascii_case(&paper.url))
+    }) {
+        bail!("这篇文献已在书库中：{}", paper.title);
+    }
+
+    let pdf_bytes = if paper.pdf_url.is_empty() || paper.pdf_url.contains("doi.org/") {
+        None
+    } else {
+        Some(download(&agent, &paper.pdf_url)?)
+    };
+    if let Some(bytes) = &pdf_bytes {
+        if !bytes.starts_with(b"%PDF") {
+            bail!("下载到的文件不是 PDF：{}", paper.pdf_url);
+        }
+    }
+
+    let key = unique_key(root, &paper)?;
+    let folder = root.join("items").join(&key);
+    let images = folder.join("images");
+    fs::create_dir_all(&images).with_context(|| format!("creating {}", folder.display()))?;
+
+    let mut pdf_path = None;
+    if let Some(bytes) = &pdf_bytes {
+        let path = folder.join("paper.pdf");
+        fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        pdf_path = Some(path);
+    }
+
+    let mut cover = None;
+    let mut pdf_page_count = 0;
+    if let Some(path) = &pdf_path {
+        if let Ok((image, page_count)) = pdf::render_cover(path, &images) {
+            cover = Some(image);
+            pdf_page_count = page_count;
+        }
+    }
+
+    let note = notes_template(&paper, cover.as_deref());
+    let note_path = folder.join("notes.md");
+    fs::write(&note_path, note).with_context(|| format!("writing {}", note_path.display()))?;
+    let metadata = serde_json::json!({
+        "key": key,
+        "type": paper.item_type,
+        "title": paper.title,
+        "creators": paper.authors.iter().map(|(first, last)| serde_json::json!({
+            "first": first,
+            "last": last,
+        })).collect::<Vec<_>>(),
+        "date": paper.date,
+        "publication": paper.publication,
+        "volume": paper.volume,
+        "issue": paper.issue,
+        "pages": paper.pages,
+        "doi": paper.doi,
+        "url": paper.url,
+        "publisher": paper.publisher,
+        "abstract_note": paper.abstract_note,
+        "tags": paper.tags,
+        "pdf": "paper.pdf",
+        "notes": "notes.md",
+    });
+    fs::write(
+        folder.join("metadata.json"),
+        serde_json::to_string_pretty(&metadata)?,
+    )
+    .with_context(|| format!("writing metadata for {key}"))?;
+
+    library_db::ensure_library(root)?;
+    let relative_pdf = pdf_path.as_ref().map(|_| format!("items/{key}/paper.pdf"));
+    let record = library_db::NewItemRecord {
+        key: key.clone(),
+        item_type: paper.item_type.clone(),
+        title: paper.title.clone(),
+        creators: paper.authors.clone(),
+        date: paper.date.clone(),
+        publication: paper.publication.clone(),
+        volume: paper.volume.clone(),
+        issue: paper.issue.clone(),
+        pages: paper.pages.clone(),
+        doi: paper.doi.clone(),
+        url: paper.url.clone(),
+        isbn: String::new(),
+        issn: String::new(),
+        publisher: paper.publisher.clone(),
+        language: String::new(),
+        abstract_note: paper.abstract_note.clone(),
+        tags: paper.tags.clone(),
+        pdf_relative_path: relative_pdf,
+    };
+    library_db::add_item(root, &record)?;
+
+    Ok(ImportSummary {
+        key,
+        title: paper.title,
+        folder,
+        pdf_path,
+        page_count: pdf_page_count,
+    })
+}
+
+fn http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .user_agent(USER_AGENT)
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
+    let mut response = agent
+        .get(url)
+        .header(
+            "Accept",
+            "application/xml, application/json;q=0.9, text/plain;q=0.5",
+        )
+        .call()
+        .with_context(|| format!("requesting {url}"))?;
+    response
+        .body_mut()
+        .read_to_string()
+        .with_context(|| format!("reading {url}"))
+}
+
+fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
+    let mut response = agent
+        .get(url)
+        .header("Accept", "application/pdf")
+        .call()
+        .with_context(|| format!("downloading {url}"))?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(80 * 1024 * 1024)
+        .read_to_vec()
+        .with_context(|| format!("reading {url}"))
+}
+
+fn parse_identifier(input: &str) -> Result<(Identifier, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("请输入 arXiv ID、DOI 或链接");
+    }
+    let lower = trimmed.to_lowercase();
+
+    if lower.contains("arxiv.org/abs/") || lower.contains("arxiv.org/pdf/") {
+        let id = trimmed
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(".pdf")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default();
+        return Ok((Identifier::Arxiv, id.to_string()));
+    }
+    if let Some(rest) = lower.strip_prefix("arxiv:") {
+        return Ok((Identifier::Arxiv, rest.trim().to_string()));
+    }
+    if lower.contains("doi.org/") {
+        let doi = trimmed
+            .split("doi.org/")
+            .nth(1)
+            .unwrap_or_default()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default();
+        return Ok((Identifier::Doi, doi.to_string()));
+    }
+    if lower.starts_with("10.") {
+        return Ok((Identifier::Doi, trimmed.to_string()));
+    }
+    if is_arxiv_id(trimmed) {
+        return Ok((Identifier::Arxiv, trimmed.to_string()));
+    }
+    bail!("无法识别该标识，请输入 arXiv ID（如 1706.03762）或 DOI")
+}
+
+fn is_arxiv_id(value: &str) -> bool {
+    let base = value.split('v').next().unwrap_or(value);
+    let mut parts = base.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(left), Some(right), None)
+            if left.len() == 4 && left.chars().all(|c| c.is_ascii_digit())
+                && (right.len() == 4 || right.len() == 5)
+                && right.chars().all(|c| c.is_ascii_digit())
+    )
+}
+
+fn fetch_arxiv(agent: &ureq::Agent, id: &str) -> Result<Paper> {
+    let url = format!("https://export.arxiv.org/api/query?id_list={id}");
+    let xml = fetch_text(agent, &url)?;
+    let document = Document::parse(&xml).context("parsing arXiv metadata")?;
+    let entry = document
+        .descendants()
+        .find(|node| node.has_tag_name("entry"))
+        .ok_or_else(|| anyhow!("arXiv 未返回这篇文献的元数据"))?;
+
+    let title = child_text(entry, "title").unwrap_or_else(|| id.to_string());
+    let abstract_note = child_text(entry, "summary").unwrap_or_default();
+    let published = child_text(entry, "published").unwrap_or_default();
+    let date = published.get(0..10).unwrap_or_default().to_string();
+    let authors: Vec<(String, String)> = entry
+        .children()
+        .filter(|node| node.has_tag_name("author"))
+        .filter_map(|node| child_text(node, "name"))
+        .map(|name| split_name(&name))
+        .collect();
+    let doi = entry
+        .descendants()
+        .find(|node| node.tag_name().name() == "doi")
+        .and_then(|node| node.text())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let journal_ref = entry
+        .descendants()
+        .find(|node| node.tag_name().name() == "journal_ref")
+        .and_then(|node| node.text())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let tags: Vec<String> = entry
+        .children()
+        .filter(|node| node.has_tag_name("category"))
+        .filter_map(|node| node.attribute("term"))
+        .map(ToOwned::to_owned)
+        .collect();
+    let pdf_url = entry
+        .children()
+        .filter(|node| node.has_tag_name("link"))
+        .find(|node| node.attribute("title") == Some("pdf"))
+        .and_then(|node| node.attribute("href"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("https://arxiv.org/pdf/{id}"));
+
+    Ok(Paper {
+        arxiv_id: Some(id.to_string()),
+        title: normalize_ws(&title),
+        authors,
+        date,
+        publication: if journal_ref.is_empty() {
+            "arXiv".to_string()
+        } else {
+            journal_ref
+        },
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi,
+        url: format!("https://arxiv.org/abs/{id}"),
+        publisher: "arXiv".to_string(),
+        abstract_note: normalize_ws(&abstract_note),
+        item_type: "preprint".to_string(),
+        tags,
+        pdf_url,
+    })
+}
+
+fn fetch_crossref(agent: &ureq::Agent, doi: &str) -> Result<Paper> {
+    let url = format!("https://api.crossref.org/works/{doi}");
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing Crossref metadata")?;
+    let message = json
+        .get("message")
+        .ok_or_else(|| anyhow!("Crossref 未返回这篇文献的元数据"))?;
+
+    let title = string_at(message, &["title", "0"]).unwrap_or_else(|| doi.to_string());
+    let authors: Vec<(String, String)> = message
+        .get("author")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|author| {
+                    let given = author
+                        .get("given")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let family = author
+                        .get("family")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if given.is_empty() && family.is_empty() {
+                        split_name(
+                            author
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        (given.to_string(), family.to_string())
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let date = message
+        .get("issued")
+        .or_else(|| message.get("published"))
+        .and_then(|value| value.get("date-parts"))
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+                .join("-")
+        })
+        .unwrap_or_default();
+    let publication = string_at(message, &["container-title", "0"]).unwrap_or_default();
+    let abstract_note = strip_html(
+        message
+            .get("abstract")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let tags: Vec<String> = message
+        .get("subject")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let pdf_url = message
+        .get("link")
+        .and_then(Value::as_array)
+        .and_then(|links| {
+            links.iter().find_map(|link| {
+                let content_type = link
+                    .get("content-type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if content_type.contains("pdf") {
+                    link.get("URL")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| format!("https://doi.org/{doi}"));
+    let item_type = match message
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "proceedings-article" => "conferencePaper",
+        "book" | "monograph" | "edited-book" => "book",
+        "dissertation" => "thesis",
+        "posted-content" => "preprint",
+        _ => "journalArticle",
+    }
+    .to_string();
+
+    Ok(Paper {
+        arxiv_id: None,
+        title: normalize_ws(&title),
+        authors,
+        date,
+        publication,
+        volume: string_at(message, &["volume"]).unwrap_or_default(),
+        issue: string_at(message, &["issue"]).unwrap_or_default(),
+        pages: string_at(message, &["page"]).unwrap_or_default(),
+        doi: doi.to_string(),
+        url: string_at(message, &["URL"]).unwrap_or_else(|| format!("https://doi.org/{doi}")),
+        publisher: string_at(message, &["publisher"]).unwrap_or_default(),
+        abstract_note,
+        item_type,
+        tags,
+        pdf_url,
+    })
+}
+
+fn string_at(value: &Value, path: &[&str]) -> Option<String> {
+    let mut current = value;
+    for segment in path {
+        current = if let Ok(index) = segment.parse::<usize>() {
+            current.get(index)?
+        } else {
+            current.get(*segment)?
+        };
+    }
+    match current {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    node.children()
+        .find(|child| child.has_tag_name(name))
+        .and_then(|child| child.text())
+        .map(ToOwned::to_owned)
+}
+
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_name(name: &str) -> (String, String) {
+    let name = normalize_ws(name);
+    if name.is_empty() {
+        return ("".to_string(), "".to_string());
+    }
+    match name.rsplit_once(' ') {
+        Some((first, last)) => (first.to_string(), last.to_string()),
+        None => ("".to_string(), name),
+    }
+}
+
+fn unique_key(root: &Path, paper: &Paper) -> Result<String> {
+    let first = paper
+        .authors
+        .first()
+        .map(|(_, last)| slugify(last))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "paper".to_string());
+    let year = paper.date.get(0..4).unwrap_or("0000");
+    let title = slugify(&paper.title);
+    let base = if title.is_empty() {
+        paper
+            .arxiv_id
+            .as_deref()
+            .map(|id| id.replace('.', "-"))
+            .unwrap_or_else(|| "paper".to_string())
+    } else {
+        format!("{first}-{year}-{title}")
+    };
+    let base = truncate(&base, 64);
+    let mut key = base.clone();
+    let mut counter = 2;
+    while root.join("items").join(&key).exists() {
+        key = format!("{base}-{counter}");
+        counter += 1;
+    }
+    Ok(key)
+}
+
+fn slugify(text: &str) -> String {
+    let mut slug = String::with_capacity(text.len());
+    let mut last_dash = true;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    let text = text.trim_matches('-');
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text[..cut].trim_end_matches('-').to_string()
+}
+
+fn notes_template(paper: &Paper, cover: Option<&Path>) -> String {
+    let authors = paper
+        .authors
+        .iter()
+        .map(|(first, last)| {
+            if first.is_empty() {
+                last.clone()
+            } else {
+                format!("{first} {last}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut note = format!(
+        "# {}\n\n> [!info] 文献信息\n> **作者**：{}\n> **年份**：{}\n> **来源**：{}\n",
+        paper.title,
+        if authors.is_empty() {
+            "未知"
+        } else {
+            &authors
+        },
+        paper.date.get(0..4).unwrap_or("—"),
+        if paper.publication.is_empty() {
+            paper.publisher.as_str()
+        } else {
+            paper.publication.as_str()
+        }
+    );
+    if !paper.doi.is_empty() {
+        note.push_str(&format!(
+            "> **DOI**：[{}](https://doi.org/{})\n",
+            paper.doi, paper.doi
+        ));
+    }
+    if !paper.url.is_empty() {
+        note.push_str(&format!("> **链接**：{}\n", paper.url));
+    }
+    note.push('\n');
+    if cover.is_some() {
+        note.push_str("![首页](images/first-page.png)\n\n");
+    }
+    note.push_str("## 摘要\n\n");
+    note.push_str(if paper.abstract_note.is_empty() {
+        "（暂无摘要）"
+    } else {
+        paper.abstract_note.as_str()
+    });
+    note.push_str(
+        "\n\n## 研究问题\n\n- \n\n## 方法\n\n- \n\n## 关键结论\n\n- \n\n## 我的思考\n\n- \n\n## 关联\n\n- \n\n---\n\n#论文 #待读\n",
+    );
+    note
+}
+
+fn config_db_path(root: &Path) -> PathBuf {
+    crate::config::database_path(root)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_arxiv_ids_and_dois() {
+        assert_eq!(
+            parse_identifier("1706.03762").unwrap(),
+            (Identifier::Arxiv, "1706.03762".to_string())
+        );
+        assert_eq!(
+            parse_identifier("https://arxiv.org/abs/1810.04805").unwrap(),
+            (Identifier::Arxiv, "1810.04805".to_string())
+        );
+        assert_eq!(
+            parse_identifier("https://doi.org/10.1145/3292500.3330701").unwrap(),
+            (Identifier::Doi, "10.1145/3292500.3330701".to_string())
+        );
+        assert!(parse_identifier("not a paper").is_err());
+    }
+
+    #[test]
+    fn builds_safe_folder_keys() {
+        assert_eq!(
+            slugify("Attention Is All You Need!"),
+            "attention-is-all-you-need"
+        );
+        assert_eq!(slugify("中文标题"), "");
+        assert_eq!(truncate("a-b-c-d", 4), "a-b");
+    }
+}

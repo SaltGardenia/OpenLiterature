@@ -1,4 +1,5 @@
 pub mod demo;
+pub mod import;
 pub mod library_db;
 pub mod model;
 
@@ -36,9 +37,9 @@ impl Notice {
     }
 }
 
-/// Load the local library database when one is available; otherwise fall back
-/// to the bundled sample library with a human-readable explanation.
-pub fn load(explicit: Option<&Path>, force_demo: bool) -> LoadedLibrary {
+/// Load a library folder when one is configured; otherwise fall back to the
+/// bundled sample library with a human-readable explanation.
+pub fn load(root: Option<&Path>, force_demo: bool) -> LoadedLibrary {
     if force_demo {
         return LoadedLibrary {
             library: demo::load(),
@@ -49,32 +50,27 @@ pub fn load(explicit: Option<&Path>, force_demo: bool) -> LoadedLibrary {
         };
     }
 
-    if let Some(database) = library_db::locate(explicit) {
-        return match library_db::load(&database) {
-            Ok(library) if library.items.is_empty() => {
-                let path = database.display();
-                LoadedLibrary {
-                    library: demo::load(),
-                    notice: Some(Notice::new(
-                        format!("本地书库 {path} 为空，已显示内置示例数据。"),
-                        format!(
-                            "The library at {path} is empty. Showing the bundled sample library."
-                        ),
-                    )),
-                }
-            }
+    if let Some(root) = root {
+        return match library_db::ensure_library(root) {
+            Ok(library) if library.items.is_empty() => LoadedLibrary {
+                library,
+                notice: Some(Notice::new(
+                    "书库还是空的。点击右上角“添加文献”，用 arXiv ID 或 DOI 导入第一篇论文。",
+                    "This library is empty. Use “Add paper” in the toolbar to import a paper by arXiv ID or DOI.",
+                )),
+            },
             Ok(library) => LoadedLibrary {
                 library,
                 notice: None,
             },
             Err(error) => {
-                let path = database.display();
+                let path = root.display();
                 LoadedLibrary {
                     library: demo::load(),
                     notice: Some(Notice::new(
-                        format!("无法读取 {path}，已显示内置示例数据。{error}"),
+                        format!("无法打开书库文件夹 {path}，已显示内置示例数据。{error}"),
                         format!(
-                            "Could not read {path}. Showing the bundled sample library instead. {error}"
+                            "Could not open the library folder {path}. Showing the bundled sample library instead. {error}"
                         ),
                     )),
                 }
@@ -82,25 +78,27 @@ pub fn load(explicit: Option<&Path>, force_demo: bool) -> LoadedLibrary {
         };
     }
 
-    let notice = if let Some(path) = explicit {
-        Notice::new(
-            format!(
-                "在 {} 未找到书库数据库，已显示内置示例数据。",
-                path.display()
-            ),
-            format!(
-                "No library database was found at {}. Showing the bundled sample library.",
-                path.display()
-            ),
-        )
-    } else {
-        Notice::new(
-            "未找到本地书库，当前显示示例数据。使用 --library <路径> 指定书库数据库。",
-            "No local library found. Showing sample data — pass --library <path> to open a database.",
-        )
-    };
     LoadedLibrary {
         library: demo::load(),
-        notice: Some(notice),
+        notice: Some(Notice::new(
+            "未选择书库文件夹，当前显示示例数据。",
+            "No library folder selected. Showing sample data.",
+        )),
+    }
+}
+
+/// Placeholder shown behind the first-run folder prompt.
+pub fn empty_library(root: &Path) -> Library {
+    use model::LibrarySource;
+
+    Library {
+        items: Vec::new(),
+        collections: Vec::new(),
+        tags: Vec::new(),
+        source: LibrarySource::Local {
+            data_dir: root.to_path_buf(),
+            database: crate::config::database_path(root),
+        },
+        stats: Default::default(),
     }
 }

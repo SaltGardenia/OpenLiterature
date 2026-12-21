@@ -46,9 +46,33 @@ pub fn load() -> Library {
             }
         }
 
+        let folder = storage.join("items").join(&demo.key);
+        let _ = fs::create_dir_all(folder.join("images"));
+        let note_path = folder.join("notes.md");
+        if !demo.notes.is_empty() {
+            let mut markdown = format!(
+                "# {}
+
+",
+                demo.title
+            );
+            for (note_index, text) in demo.notes.iter().enumerate() {
+                markdown.push_str(&format!(
+                    "## {}
+
+{}
+
+",
+                    crate::i18n::note_title(note_index),
+                    text
+                ));
+            }
+            let _ = fs::write(&note_path, markdown);
+        }
+
         let mut attachments = Vec::new();
         for (attachment_index, file_name) in demo.attachments.iter().enumerate() {
-            let path = storage.join(sanitize_file_name(file_name));
+            let path = folder.join(sanitize_file_name(file_name));
             if !path.exists() {
                 let _ = write_demo_pdf(&path, &demo.title);
             }
@@ -61,17 +85,17 @@ pub fn load() -> Library {
             });
         }
 
-        let notes = demo
-            .notes
-            .into_iter()
-            .enumerate()
-            .map(|(note_index, text)| Note {
-                id: id * 1000 + 500 + note_index as i64,
-                title: crate::i18n::note_title(note_index),
-                text,
+        let notes = if note_path.exists() {
+            vec![Note {
+                id: id * 1000 + 500,
+                title: crate::i18n::note_title(0),
+                text: fs::read_to_string(&note_path).unwrap_or_default(),
                 html: String::new(),
-            })
-            .collect();
+                path: Some(note_path.clone()),
+            }]
+        } else {
+            Vec::new()
+        };
 
         let item = Item {
             id,
@@ -112,6 +136,8 @@ pub fn load() -> Library {
             notes,
             date_added: demo.added,
             date_modified: demo.modified,
+            folder: folder.clone(),
+            note_path: note_path.exists().then_some(note_path),
             ..Item::default()
         };
         items.push(item.finish());

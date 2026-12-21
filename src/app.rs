@@ -2,21 +2,25 @@ use std::{path::PathBuf, time::Duration};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
-    FontWeight, KeyBinding, Render, ScrollHandle, ScrollStrategy, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px,
-    rgb, rgba, size, uniform_list,
+    FontWeight, KeyBinding, PathPromptOptions, Render, ScrollHandle, ScrollStrategy,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 
 use crate::{
-    assets,
+    assets, config,
     data::{
         self,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
     i18n::{self, item_type_label, tr},
     theme,
-    ui::{self, text_input::TextInput},
+    ui::{
+        self,
+        note_workspace::{NoteEvent, NoteWorkspace},
+        text_input::TextInput,
+    },
 };
 
 actions!(
@@ -36,6 +40,11 @@ actions!(
         OpenDataFolder,
         ToggleTheme,
         ToggleLanguage,
+        OpenImport,
+        ImportConfirm,
+        ImportDismiss,
+        OpenNote,
+        SaveNote,
         Quit,
         PaletteNext,
         PalettePrev,
@@ -46,6 +55,23 @@ actions!(
 
 pub fn run() {
     let startup = StartupOptions::parse();
+    if let Some(identifier) = startup.add.clone() {
+        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        match data::import::import(&root, &identifier) {
+            Ok(summary) => {
+                println!("imported={} title={}", summary.key, summary.title);
+                println!("folder={}", summary.folder.display());
+                if let Some(pdf) = summary.pdf_path {
+                    println!("pdf={} pages={}", pdf.display(), summary.page_count);
+                }
+            }
+            Err(error) => {
+                eprintln!("import failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if startup.dump {
         print_dump(&startup);
         return;
@@ -55,10 +81,21 @@ pub fn run() {
         if let Err(error) = assets::load_fonts(cx) {
             eprintln!("could not register bundled fonts: {error:#}");
         }
+        gpui_component::init(cx);
+        gpui_component::Theme::update(cx, |theme| {
+            theme.font_family = theme::SANS.into();
+            theme.font_size = px(14.);
+        });
         crate::ui::text_input::bind_keys(cx);
         bind_app_keys(cx);
 
-        let loaded_data = data::load(startup.library.as_deref(), startup.demo);
+        let root = resolve_library_root(&startup);
+        let loaded_data = if startup.demo {
+            Some(data::load(None, true))
+        } else {
+            root.as_ref().map(|root| data::load(Some(root), false))
+        };
+        let default_root = root.clone().unwrap_or_else(config::default_library_root);
         let view_startup = startup.clone();
         let bounds = Bounds {
             origin: gpui::point(px(40.0), px(20.0)),
@@ -88,8 +125,9 @@ pub fn run() {
                     window.resize(size(px(width), px(height)));
                 }
                 apply_windows_titlebar_theme(window);
-                let view = cx.new(|cx| OpenLiterature::new(loaded_data, view_startup, cx));
-                let focus = view.read(cx).search_input.read(cx).focus_handle(cx);
+                let view =
+                    cx.new(|cx| OpenLiterature::new(loaded_data, view_startup, default_root, cx));
+                let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
                 view
             },
@@ -115,6 +153,11 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-c", CopyCitation, Some("OpenLiterature")),
         KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("OpenLiterature")),
         KeyBinding::new("ctrl-shift-l", ToggleLanguage, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-n", OpenImport, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-e", OpenNote, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-s", SaveNote, Some("OpenLiterature")),
+        KeyBinding::new("enter", ImportConfirm, Some("Import")),
+        KeyBinding::new("escape", ImportDismiss, Some("Import")),
         KeyBinding::new("down", PaletteNext, Some("Palette")),
         KeyBinding::new("up", PalettePrev, Some("Palette")),
         KeyBinding::new("enter", PaletteConfirm, Some("Palette")),
@@ -127,6 +170,7 @@ struct StartupOptions {
     library: Option<PathBuf>,
     demo: bool,
     dump: bool,
+    add: Option<String>,
 }
 
 impl StartupOptions {
@@ -135,12 +179,18 @@ impl StartupOptions {
             library: None,
             demo: false,
             dump: false,
+            add: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--demo" => options.demo = true,
                 "--dump" => options.dump = true,
+                "--add" => {
+                    if let Some(identifier) = args.next() {
+                        options.add = Some(identifier);
+                    }
+                }
                 "--library" => {
                     if let Some(path) = args.next() {
                         options.library = Some(PathBuf::from(path));
@@ -153,6 +203,9 @@ impl StartupOptions {
                 other if other.starts_with("--library=") => {
                     options.library = Some(PathBuf::from(other.trim_start_matches("--library=")));
                 }
+                other if other.starts_with("--add=") => {
+                    options.add = Some(other.trim_start_matches("--add=").to_string());
+                }
                 other => eprintln!("unknown argument: {other}"),
             }
         }
@@ -163,17 +216,31 @@ impl StartupOptions {
 fn print_help() {
     println!(
         "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
-         用法: openliterature [--library <路径>] [--demo] [--dump]\n\n\
+         用法: openliterature [--library <路径>] [--add <标识>] [--demo] [--dump]\n\n\
          选项:\n  \
-         --library <路径>  指定书库数据库（library.sqlite）或其所在目录\n  \
+         --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
+         --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
          --demo            使用内置示例书库\n  \
          --dump            在终端打印书库摘要后退出\n  \
          --help            显示此帮助"
     );
 }
 
+fn resolve_library_root(startup: &StartupOptions) -> Option<PathBuf> {
+    startup
+        .library
+        .clone()
+        .or_else(|| {
+            std::env::var("OPENLITERATURE_LIBRARY")
+                .ok()
+                .map(PathBuf::from)
+        })
+        .or_else(|| config::load().library_root)
+}
+
 fn print_dump(startup: &StartupOptions) {
-    let loaded = data::load(startup.library.as_deref(), startup.demo);
+    let root = resolve_library_root(startup);
+    let loaded = data::load(root.as_deref(), startup.demo);
     let library = loaded.library;
     println!(
         "source={:?} items={} collections={} tags={} with_pdf={}",
@@ -216,6 +283,16 @@ struct OpenLiterature {
     startup: StartupOptions,
     status_message: Option<String>,
     status_generation: u64,
+    onboarding: bool,
+    library_root: PathBuf,
+    onboarding_input: Entity<TextInput>,
+    onboarding_error: Option<String>,
+    note_workspace: Option<Entity<NoteWorkspace>>,
+    note_subscription: Option<gpui::Subscription>,
+    import_open: bool,
+    import_input: Entity<TextInput>,
+    import_busy: bool,
+    import_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +317,9 @@ enum CommandAction {
     OpenDataFolder,
     ToggleTheme,
     ToggleLanguage,
+    OpenImport,
+    OpenNote,
+    SaveNote,
     Quit,
 }
 
@@ -328,6 +408,30 @@ const COMMANDS: &[Command] = &[
         action: CommandAction::ToggleTheme,
     },
     Command {
+        name_zh: "添加文献",
+        name_en: "Add Paper",
+        detail_zh: "用 arXiv ID 或 DOI 导入论文、PDF 与笔记",
+        detail_en: "Import a paper, PDF and notes by arXiv ID or DOI",
+        shortcut: "Ctrl N",
+        action: CommandAction::OpenImport,
+    },
+    Command {
+        name_zh: "打开笔记",
+        name_en: "Open Notes",
+        detail_zh: "打开所选文献的 Markdown 工作区",
+        detail_en: "Open the selected item's Markdown workspace",
+        shortcut: "Ctrl E",
+        action: CommandAction::OpenNote,
+    },
+    Command {
+        name_zh: "保存笔记",
+        name_en: "Save Notes",
+        detail_zh: "保存当前 Markdown 笔记到文献文件夹",
+        detail_en: "Save the current Markdown note into the item folder",
+        shortcut: "Ctrl S",
+        action: CommandAction::SaveNote,
+    },
+    Command {
         name_zh: "切换界面语言",
         name_en: "Switch Interface Language",
         detail_zh: "在中文与英文之间切换",
@@ -346,7 +450,21 @@ const COMMANDS: &[Command] = &[
 ];
 
 impl OpenLiterature {
-    fn new(loaded: data::LoadedLibrary, startup: StartupOptions, cx: &mut Context<Self>) -> Self {
+    fn new(
+        loaded: Option<data::LoadedLibrary>,
+        startup: StartupOptions,
+        default_root: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let onboarding = loaded.is_none();
+        let loaded = loaded.unwrap_or_else(|| data::LoadedLibrary {
+            library: data::empty_library(&default_root),
+            notice: None,
+        });
+        let library_root = match &loaded.library.source {
+            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
+            LibrarySource::Demo => default_root.clone(),
+        };
         let query = String::new();
         let filter = ViewFilter::All;
         let sort = SortMode::Added;
@@ -356,6 +474,16 @@ impl OpenLiterature {
             .map(|index| loaded.library.items[*index].id);
         let search_input = cx.new(|cx| TextInput::new(i18n::search_placeholder(), cx));
         let palette_input = cx.new(|cx| TextInput::new(i18n::command_placeholder(), cx));
+        let onboarding_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("书库文件夹路径", "Library folder path"),
+                default_root.display().to_string(),
+                cx,
+            )
+        });
+        let import_input = cx.new(|cx| {
+            TextInput::with_content(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"), "", cx)
+        });
 
         cx.observe(&search_input, |this, input, cx| {
             let query = input.read(cx).content().to_string();
@@ -393,7 +521,454 @@ impl OpenLiterature {
             startup,
             status_message: None,
             status_generation: 0,
+            onboarding,
+            library_root,
+            onboarding_input,
+            onboarding_error: None,
+            note_workspace: None,
+            note_subscription: None,
+            import_open: false,
+            import_input,
+            import_busy: false,
+            import_error: None,
         }
+    }
+
+    fn open_note_workspace(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let workspace = cx.new(|cx| NoteWorkspace::new(&item, window, cx));
+        let subscription =
+            cx.subscribe(
+                &workspace,
+                |this, _workspace, event: &NoteEvent, cx| match event {
+                    NoteEvent::Closed => {
+                        this.note_workspace = None;
+                        this.note_subscription = None;
+                        cx.notify();
+                    }
+                    NoteEvent::Saved { item_id, markdown } => {
+                        if let Some(item) = this
+                            .library
+                            .items
+                            .iter_mut()
+                            .find(|item| item.id == *item_id)
+                        {
+                            if let Some(note) = item.notes.first_mut() {
+                                note.text = markdown.clone();
+                            }
+                        }
+                        this.set_status(tr!("笔记已保存", "Note saved"), cx);
+                    }
+                    NoteEvent::Error(error) => {
+                        this.set_status(error.clone(), cx);
+                    }
+                },
+            );
+        self.note_subscription = Some(subscription);
+        self.note_workspace = Some(workspace.clone());
+        workspace.update(cx, |workspace, cx| workspace.ensure_pdf(cx));
+        cx.notify();
+    }
+
+    fn close_note_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.note_workspace.take() {
+            workspace.update(cx, |workspace, cx| workspace.save(cx));
+        }
+        self.note_subscription = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn open_note_for_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.selected_item() {
+            let id = item.id;
+            self.open_note_workspace(id, window, cx);
+        }
+    }
+
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_open = true;
+        self.import_error = None;
+        self.import_busy = false;
+        self.import_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        let focus = self.import_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import_busy {
+            return;
+        }
+        self.import_open = false;
+        self.import_error = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn start_import(&mut self, cx: &mut Context<Self>) {
+        if self.import_busy {
+            return;
+        }
+        let identifier = self.import_input.read(cx).content().trim().to_string();
+        if identifier.is_empty() {
+            self.import_error =
+                Some(tr!("请输入 arXiv ID 或 DOI。", "Enter an arXiv ID or DOI.").to_string());
+            cx.notify();
+            return;
+        }
+        self.import_busy = true;
+        self.import_error = None;
+        cx.notify();
+        let root = self.library_root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { data::import::import(&root, &identifier) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.import_busy = false;
+                match result {
+                    Ok(summary) => {
+                        let loaded = data::load(Some(&this.library_root), false);
+                        this.library = loaded.library;
+                        this.notice = loaded.notice;
+                        this.query.clear();
+                        this.filter = ViewFilter::All;
+                        this.selected = this
+                            .library
+                            .items
+                            .iter()
+                            .find(|item| item.key == summary.key)
+                            .map(|item| item.id);
+                        this.refilter(cx);
+                        this.import_open = false;
+                        this.import_error = None;
+                        this.set_status(
+                            if i18n::is_zh() {
+                                format!("已导入《{}》", summary.title)
+                            } else {
+                                format!("Imported “{}”", summary.title)
+                            },
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.import_error = Some(format!("{error:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn initial_focus(&self, cx: &App) -> gpui::FocusHandle {
+        if self.onboarding {
+            self.onboarding_input.read(cx).focus_handle(cx)
+        } else {
+            self.search_input.read(cx).focus_handle(cx)
+        }
+    }
+
+    fn create_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.onboarding_input.read(cx).content().trim().to_string();
+        if raw.is_empty() {
+            self.onboarding_error = Some(
+                tr!(
+                    "请输入一个书库文件夹路径。",
+                    "Choose a folder for your library."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let root = PathBuf::from(raw);
+        match crate::data::library_db::ensure_library(&root) {
+            Ok(library) => {
+                if let Err(error) = config::save_library_root(&root) {
+                    self.onboarding_error = Some(format!(
+                        "{}: {error}",
+                        tr!("无法保存设置", "Could not save settings")
+                    ));
+                    cx.notify();
+                    return;
+                }
+                self.notice = library.items.is_empty().then(|| {
+                    data::Notice::new(
+                        "书库已创建。点击右上角“添加文献”，用 arXiv ID 或 DOI 导入第一篇论文。",
+                        "Library created. Use “Add paper” in the toolbar to import a paper by arXiv ID or DOI.",
+                    )
+                });
+                self.library = library;
+                self.library_root = root;
+                self.onboarding = false;
+                self.onboarding_error = None;
+                self.query.clear();
+                self.filter = ViewFilter::All;
+                self.refilter(cx);
+                let handle = self.search_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+                self.set_status(tr!("书库已就绪", "Library ready"), cx);
+            }
+            Err(error) => {
+                self.onboarding_error = Some(format!(
+                    "{}: {error:#}",
+                    tr!("无法创建书库", "Could not create library")
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    fn browse_library(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("选择书库文件夹", "Choose a library folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.first() {
+                    let path = path.display().to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        this.onboarding_input
+                            .update(cx, |input, cx| input.replace_content(path, cx));
+                        this.onboarding_error = None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_onboarding(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let focused = self
+            .onboarding_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let error = self.onboarding_error.clone();
+        let mut card = div()
+            .w(px(640.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p(px(28.))
+            .rounded_lg()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(10.))
+                            .bg(rgb(theme::colors().accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon("book-open", 22., theme::colors().bg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("选择书库文件夹", "Choose your library folder")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "所有 PDF、Markdown 笔记和图片都会保存在这个文件夹里。",
+                                        "Every PDF, Markdown note and image will live in this folder."
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(tr!(
+                        "每篇文献对应一个独立文件夹，包含论文 PDF、Obsidian 风格的 notes.md 和 images/ 附件目录。书库数据库与全部资料都在你选择的路径下。",
+                        "Each paper gets its own folder with the PDF, an Obsidian-friendly notes.md and an images/ attachment directory. The index and all files stay under the path you choose."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(if focused {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .child(self.onboarding_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("browse-library")
+                            .h(px(36.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.browse_library(cx)))
+                            .child(ui::icon("folder-open", 14., theme::colors().muted))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("浏览…", "Browse…")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("create-library")
+                            .h(px(36.))
+                            .px(px(18.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_library(window, cx);
+                            }))
+                            .child(ui::icon("folder-open", 14., theme::colors().bg))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("创建并打开书库", "Create and open library")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "已有书库时直接选择原文件夹即可。",
+                                "If the folder already has a library, choosing it opens it."
+                            )),
+                    ),
+            );
+        if let Some(error) = error {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 13., theme::colors().red))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().red))
+                            .child(error),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p(px(12.))
+                .rounded(px(6.))
+                .bg(rgb(theme::colors().panel_alt))
+                .border_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .child(ui::section_label(tr!("文件夹结构", "FOLDER LAYOUT")))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(16.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(
+                            "OpenLiterature/
+  library.sqlite
+  items/
+    vaswani-2017-attention/
+      paper.pdf
+      notes.md
+      images/",
+                        ),
+                ),
+        );
+
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(theme::colors().bg))
+            .text_color(rgb(theme::colors().text))
+            .font(theme::sans_font())
+            .text_size(px(13.))
+            .key_context("Onboarding")
+            .child(card)
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
@@ -473,7 +1048,11 @@ impl OpenLiterature {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let loaded = data::load(self.startup.library.as_deref(), self.startup.demo);
+        let loaded = if self.startup.demo {
+            data::load(None, true)
+        } else {
+            data::load(Some(&self.library_root), false)
+        };
         self.library = loaded.library;
         self.notice = loaded.notice;
         if let ViewFilter::Collection(id) = self.filter {
@@ -514,6 +1093,15 @@ impl OpenLiterature {
 
     fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         theme::set_light_mode(!theme::is_light_mode());
+        gpui_component::Theme::change(
+            if theme::is_light_mode() {
+                gpui_component::ThemeMode::Light
+            } else {
+                gpui_component::ThemeMode::Dark
+            },
+            Some(window),
+            cx,
+        );
         apply_windows_titlebar_theme(window);
         self.set_status(
             if theme::is_light_mode() {
@@ -744,6 +1332,14 @@ impl OpenLiterature {
             CommandAction::OpenDataFolder => self.open_data_folder(cx),
             CommandAction::ToggleTheme => self.toggle_theme_action(window, cx),
             CommandAction::ToggleLanguage => self.toggle_language_action(cx),
+            CommandAction::OpenImport => self.open_import(window, cx),
+            CommandAction::OpenNote => self.open_note_for_selected(window, cx),
+            CommandAction::SaveNote => {
+                if let Some(workspace) = &self.note_workspace {
+                    let workspace = workspace.clone();
+                    workspace.update(cx, |workspace, cx| workspace.save(cx));
+                }
+            }
             CommandAction::Quit => cx.quit(),
         }
     }
@@ -836,6 +1432,39 @@ impl OpenLiterature {
         self.toggle_language_action(cx);
     }
 
+    fn open_import_action(&mut self, _: &OpenImport, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_import(window, cx);
+    }
+
+    fn import_confirm_action(&mut self, _: &ImportConfirm, _: &mut Window, cx: &mut Context<Self>) {
+        if self.import_open {
+            self.start_import(cx);
+        }
+    }
+
+    fn import_dismiss_action(
+        &mut self,
+        _: &ImportDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_open {
+            self.close_import(window, cx);
+        }
+    }
+
+    fn open_note_action(&mut self, _: &OpenNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_note_for_selected(window, cx);
+    }
+
+    fn save_note_action(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = &self.note_workspace else {
+            return;
+        };
+        let workspace = workspace.clone();
+        workspace.update(cx, |workspace, cx| workspace.save(cx));
+    }
+
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
         self.open_selected(cx);
     }
@@ -859,6 +1488,14 @@ impl OpenLiterature {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import_open {
+            self.close_import(window, cx);
+            return;
+        }
+        if self.note_workspace.is_some() {
+            self.close_note_workspace(window, cx);
+            return;
+        }
         if !self.query.is_empty() {
             self.query.clear();
             self.search_input
@@ -946,18 +1583,25 @@ impl OpenLiterature {
 
 impl Render for OpenLiterature {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.onboarding {
+            return self.render_onboarding(window, cx).into_any_element();
+        }
         let mut body = div()
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.))
             .overflow_hidden();
-        if self.show_sidebar {
-            body = body.child(self.render_sidebar(cx));
-        }
-        body = body.child(self.render_main(window, cx));
-        if self.show_details {
-            body = body.child(self.render_details(cx));
+        if let Some(workspace) = &self.note_workspace {
+            body = body.child(workspace.clone());
+        } else {
+            if self.show_sidebar {
+                body = body.child(self.render_sidebar(cx));
+            }
+            body = body.child(self.render_main(window, cx));
+            if self.show_details {
+                body = body.child(self.render_details(cx));
+            }
         }
 
         let mut root = div()
@@ -984,6 +1628,11 @@ impl Render for OpenLiterature {
             .on_action(cx.listener(Self::open_data_folder_action))
             .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::toggle_language))
+            .on_action(cx.listener(Self::open_import_action))
+            .on_action(cx.listener(Self::import_confirm_action))
+            .on_action(cx.listener(Self::import_dismiss_action))
+            .on_action(cx.listener(Self::open_note_action))
+            .on_action(cx.listener(Self::save_note_action))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::palette_next))
             .on_action(cx.listener(Self::palette_prev))
@@ -996,7 +1645,10 @@ impl Render for OpenLiterature {
         if self.palette.is_some() {
             root = root.child(self.render_palette(cx));
         }
-        root
+        if self.import_open {
+            root = root.child(self.render_import_dialog(cx));
+        }
+        root.into_any_element()
     }
 }
 
@@ -1121,6 +1773,30 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .pr(px(12.))
+                    .child(
+                        div()
+                            .id("add-paper")
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(9.))
+                            .rounded_sm()
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_import(window, cx);
+                            }))
+                            .child(ui::icon("plus", 11., theme::colors().bg))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("添加文献", "Add paper")),
+                            ),
+                    )
                     .child(
                         div()
                             .h(px(24.))
@@ -1977,7 +2653,33 @@ impl OpenLiterature {
             } else {
                 String::new()
             };
+            let note_item_id = item.id;
             let mut buttons = div().flex().items_center().gap_1();
+            buttons = buttons.child(
+                div()
+                    .id("open-note-detail")
+                    .h(px(24.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_note_workspace(note_item_id, window, cx);
+                    }))
+                    .child(ui::icon("file-text", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("笔记", "Notes")),
+                    ),
+            );
             buttons = buttons.child(
                 div()
                     .id("copy-citation-detail")
@@ -2459,6 +3161,202 @@ impl OpenLiterature {
             )
             .child(div().flex_1())
             .child(right)
+    }
+
+    fn render_import_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.import_busy;
+        let can_import = !busy && !self.import_input.read(cx).content().trim().is_empty();
+        let mut panel = div()
+            .id("import-panel")
+            .mt(px(88.))
+            .w(px(620.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("plus", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("添加文献", "Add paper")),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(16.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "输入 arXiv ID（如 1706.03762）或 DOI。应用会下载开放获取 PDF、抓取元数据，并创建独立文献文件夹、notes.md 和首页预览图。",
+                                "Enter an arXiv ID (such as 1706.03762) or DOI. The app downloads the open-access PDF, fetches metadata, and creates an item folder, notes.md and a first-page preview."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(self.import_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child("arXiv · DOI · doi.org · arxiv.org/abs/…"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("import-cancel")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_import(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("取消", "Cancel")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("import-confirm")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if can_import {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .when(can_import, |element| {
+                                        element.hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_import(cx);
+                                    }))
+                                    .child(ui::icon(
+                                        if busy { "clock" } else { "plus" },
+                                        12.,
+                                        theme::colors().bg,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(if busy {
+                                                tr!("导入中…", "Importing…")
+                                            } else {
+                                                tr!("导入", "Import")
+                                            }),
+                                    ),
+                            ),
+                    ),
+            );
+
+        if let Some(error) = &self.import_error {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(10.))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+        if busy {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .text_size(px(10.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().accent))
+                    .child(tr!(
+                        "正在下载 PDF 并生成首页预览，请稍候…",
+                        "Downloading the PDF and rendering the first page…"
+                    )),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("Import")
+            .child(
+                div()
+                    .id("import-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000077))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_import(window, cx);
+                    })),
+            )
+            .child(panel)
     }
 
     fn render_palette(&self, cx: &mut Context<Self>) -> Div {
