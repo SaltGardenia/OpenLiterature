@@ -21,7 +21,11 @@ use crate::{data::model::Item, i18n::tr, theme, ui};
 #[derive(Clone, Debug)]
 pub enum NoteEvent {
     Closed,
-    Saved { item_id: i64, markdown: String },
+    Saved {
+        item_id: i64,
+        note_path: PathBuf,
+        markdown: String,
+    },
     Error(String),
 }
 
@@ -56,6 +60,7 @@ pub struct NoteWorkspace {
     pdf_page: usize,
     pdf_page_count: usize,
     pdf_image: Option<PathBuf>,
+    pdf_aspect: f32,
     pdf_loading: bool,
     pdf_error: Option<String>,
     dirty: bool,
@@ -71,6 +76,15 @@ impl NoteWorkspace {
             .clone()
             .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
             .unwrap_or_else(|| item.folder.join("notes.md"));
+        Self::new_at_path(item, note_path, window, cx)
+    }
+
+    pub fn new_at_path(
+        item: &Item,
+        note_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if let Some(parent) = note_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -92,10 +106,14 @@ impl NoteWorkspace {
         });
         let focus = editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        let title = match note_path.file_name().and_then(|name| name.to_str()) {
+            Some("notes.md") | None => item.title.clone(),
+            Some(name) => name.to_string(),
+        };
 
         Self {
             item_id: item.id,
-            item_title: item.title.clone(),
+            item_title: title,
             folder: item.folder.clone(),
             note_path,
             editor,
@@ -105,6 +123,7 @@ impl NoteWorkspace {
             pdf_page: 0,
             pdf_page_count: 0,
             pdf_image: None,
+            pdf_aspect: 0.773,
             pdf_loading: false,
             pdf_error: None,
             dirty: false,
@@ -128,6 +147,7 @@ impl NoteWorkspace {
                 self.save_error = None;
                 cx.emit(NoteEvent::Saved {
                     item_id: self.item_id,
+                    note_path: self.note_path.clone(),
                     markdown,
                 });
             }
@@ -177,6 +197,7 @@ impl NoteWorkspace {
                     Ok(rendered) => {
                         this.pdf_page = rendered.page_index;
                         this.pdf_page_count = rendered.page_count;
+                        this.pdf_aspect = rendered.width as f32 / rendered.height.max(1) as f32;
                         this.pdf_image = Some(rendered.png_path);
                     }
                     Err(error) => {
@@ -254,10 +275,21 @@ impl NoteWorkspace {
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_size(px(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
-                            .child(format!("notes.md · {}", self.folder.display())),
+                            .child(format!(
+                                "{} · {}",
+                                self.note_path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("notes.md"),
+                                self.folder
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("item")
+                            )),
                     ),
             )
             .child(
@@ -459,12 +491,11 @@ impl NoteWorkspace {
             body = body.child(
                 div()
                     .w_full()
-                    .flex()
-                    .justify_center()
+                    .aspect_ratio(self.pdf_aspect)
                     .rounded_sm()
                     .overflow_hidden()
                     .bg(rgb(theme::colors().elevated))
-                    .child(img(image.clone()).w_full()),
+                    .child(img(image.clone()).size_full()),
             );
         } else {
             body = body.child(
@@ -477,7 +508,7 @@ impl NoteWorkspace {
         }
 
         div()
-            .w(px(500.))
+            .w(px(380.))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -584,14 +615,22 @@ impl Render for NoteWorkspace {
                 content = content.child(self.preview_pane(cx));
             }
             NoteMode::Split => {
-                content = content
-                    .child(self.editor_pane())
-                    .child(div().w(px(1.)).h_full().bg(rgb(theme::colors().border)))
-                    .child(self.preview_pane(cx));
+                // The PDF panel already occupies a fixed slice. Three panes in
+                // a tab that also has the library sidebar and AI panel open
+                // would make every column too narrow, so in split mode the PDF
+                // pairs with the editor instead of the rendered preview.
+                content = content.child(self.editor_pane());
+                if !(self.show_pdf && self.pdf_path.is_some()) {
+                    content = content
+                        .child(div().w(px(1.)).h_full().bg(rgb(theme::colors().border)))
+                        .child(self.preview_pane(cx));
+                }
             }
         }
         if self.show_pdf && self.pdf_path.is_some() {
-            content = content.child(self.pdf_pane(cx));
+            content = content
+                .child(div().w(px(1.)).h_full().bg(rgb(theme::colors().border)))
+                .child(self.pdf_pane(cx));
         }
 
         let mut layout = div()

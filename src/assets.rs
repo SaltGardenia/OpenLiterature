@@ -42,6 +42,9 @@ impl AssetSource for Assets {
             "icons/window-minimize.svg" => include_bytes!("../assets/icons/window-minimize.svg"),
             "icons/window-maximize.svg" => include_bytes!("../assets/icons/window-maximize.svg"),
             "icons/window-restore.svg" => include_bytes!("../assets/icons/window-restore.svg"),
+            "icons/folder-plus.svg" => include_bytes!("../assets/icons/folder-plus.svg"),
+            "icons/file-plus.svg" => include_bytes!("../assets/icons/file-plus.svg"),
+            "icons/sparkles.svg" => include_bytes!("../assets/icons/sparkles.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))

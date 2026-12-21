@@ -15,6 +15,8 @@ pub struct RenderedPage {
     pub png_path: PathBuf,
     pub page_index: usize,
     pub page_count: usize,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Render one page of a PDF to a PNG file inside `output_dir`.
@@ -44,6 +46,8 @@ pub fn render_page(pdf_path: &Path, page_index: usize, output_dir: &Path) -> Res
             bg_color: WHITE,
         },
     );
+    let width = u32::from(pixmap.width());
+    let height = u32::from(pixmap.height());
     let png = pixmap
         .into_png()
         .map_err(|error| anyhow!("encoding PDF page: {error}"))?;
@@ -55,6 +59,8 @@ pub fn render_page(pdf_path: &Path, page_index: usize, output_dir: &Path) -> Res
         png_path,
         page_index,
         page_count,
+        width,
+        height,
     })
 }
 

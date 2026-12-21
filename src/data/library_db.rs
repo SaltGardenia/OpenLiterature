@@ -685,6 +685,135 @@ pub fn ensure_library(root: &Path) -> Result<Library> {
     load(&database)
 }
 
+pub fn create_manual_item(root: &Path, title: &str) -> Result<(String, PathBuf)> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(anyhow!("a title is required"));
+    }
+    ensure_library(root)?;
+
+    let items_dir = root.join("items");
+    let base = manual_folder_key(title);
+    let mut key = base.clone();
+    let mut counter = 2;
+    while items_dir.join(&key).exists() {
+        key = format!("{base}-{counter}");
+        counter += 1;
+    }
+
+    let folder = items_dir.join(&key);
+    fs::create_dir_all(folder.join("images"))
+        .with_context(|| format!("creating {}", folder.display()))?;
+    let today = current_date_string();
+    let notes = format!("# {title}\n\n## 摘要\n\n\n\n## 笔记\n\n- [ ] \n\n## 标签\n\n");
+    let note_path = folder.join("notes.md");
+    fs::write(&note_path, notes).with_context(|| format!("writing {}", note_path.display()))?;
+    let metadata = serde_json::json!({
+        "key": key,
+        "type": "manuscript",
+        "title": title,
+        "creators": [],
+        "date": today.clone(),
+        "publication": "",
+        "volume": "",
+        "issue": "",
+        "pages": "",
+        "doi": "",
+        "url": "",
+        "publisher": "",
+        "abstract_note": "",
+        "tags": [],
+        "notes": "notes.md",
+        "pdf": null,
+    });
+    fs::write(
+        folder.join("metadata.json"),
+        serde_json::to_string_pretty(&metadata)?,
+    )
+    .with_context(|| format!("writing metadata for {key}"))?;
+
+    let record = NewItemRecord {
+        key: key.clone(),
+        item_type: "manuscript".to_string(),
+        title: title.to_string(),
+        creators: Vec::new(),
+        date: today,
+        publication: String::new(),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi: String::new(),
+        url: String::new(),
+        isbn: String::new(),
+        issn: String::new(),
+        publisher: String::new(),
+        language: String::new(),
+        abstract_note: String::new(),
+        tags: Vec::new(),
+        pdf_relative_path: None,
+    };
+    add_item(root, &record)?;
+    Ok((key, folder))
+}
+
+fn current_date_string() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() / 86_400)
+        .unwrap_or(0) as i64;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn manual_folder_key(title: &str) -> String {
+    let mut key = String::with_capacity(title.len());
+    let mut last_dash = true;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() || ch == '_' || (ch == '-' && !last_dash) {
+            key.push(ch);
+            last_dash = ch == '-';
+        } else if !last_dash {
+            key.push('-');
+            last_dash = true;
+        }
+    }
+    let key = key.trim_matches('-').trim();
+    let mut key: String = key.chars().take(64).collect();
+    if key.is_empty() {
+        key = "item".to_string();
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+    ) {
+        key = format!("item-{key}");
+    }
+    key
+}
+
 pub fn add_item(root: &Path, record: &NewItemRecord) -> Result<i64> {
     let database = root.join(LIBRARY_DB);
     let mut connection = Connection::open(&database)
