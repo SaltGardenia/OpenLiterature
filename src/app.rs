@@ -3,8 +3,8 @@ use std::{path::PathBuf, time::Duration};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
     FontWeight, KeyBinding, PathPromptOptions, Render, ScrollHandle, ScrollStrategy,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div,
-    prelude::*, px, rgb, rgba, size, uniform_list,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 
@@ -108,10 +108,11 @@ pub fn run() {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("OpenLiterature".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1000.0), px(540.0))),
+                window_min_size: Some(size(px(1100.0), px(540.0))),
                 focus: true,
                 show: true,
                 ..Default::default()
@@ -1623,6 +1624,74 @@ impl OpenLiterature {
                 },
             ))
     }
+
+    fn window_control_button(
+        &self,
+        id: &'static str,
+        icon_name: &'static str,
+        close: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let hover_bg = if close {
+            if theme::is_light_mode() {
+                0xfbe5e5
+            } else {
+                0x4a2024
+            }
+        } else {
+            theme::colors().hover
+        };
+        div()
+            .id(id)
+            .w(px(44.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(hover_bg)))
+            .on_click(cx.listener(on_click))
+            .child(ui::icon(icon_name, 12., theme::colors().muted))
+    }
+
+    fn toggle_maximize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(hwnd) = native_window_handle(window) {
+                const SW_MAXIMIZE: i32 = 3;
+                const SW_RESTORE: i32 = 9;
+
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+                }
+
+                let command = if window.is_maximized() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, command);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if !window.is_maximized() {
+                window.zoom_window();
+            }
+        }
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.note_workspace.clone() {
+            workspace.update(cx, |workspace, cx| workspace.save(cx));
+        }
+        window.remove_window();
+    }
 }
 
 impl Render for OpenLiterature {
@@ -1732,6 +1801,7 @@ impl OpenLiterature {
             .focus_handle(cx)
             .is_focused(window);
         let demo = self.library.source.is_demo();
+        let maximized = window.is_maximized();
         div()
             .h(theme::TOP_BAR_H)
             .flex()
@@ -1741,6 +1811,8 @@ impl OpenLiterature {
             .border_color(rgb(theme::colors().border))
             .child(
                 div()
+                    .id("titlebar-brand")
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1779,7 +1851,13 @@ impl OpenLiterature {
                             ),
                     ),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("titlebar-drag-left")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .id("search-box")
@@ -1815,13 +1893,19 @@ impl OpenLiterature {
                     )
                     .child(ui::keycap("Ctrl F")),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("titlebar-drag-right")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .pr(px(12.))
+                    .pr(px(8.))
                     .child(
                         div()
                             .id("add-paper")
@@ -1909,6 +1993,38 @@ impl OpenLiterature {
                         },
                     )),
             )
+            .child(
+                div()
+                    .h(px(18.))
+                    .w(px(1.))
+                    .flex_shrink_0()
+                    .bg(rgb(theme::colors().border)),
+            )
+            .child(self.window_control_button(
+                "caption-minimize",
+                "window-minimize",
+                false,
+                cx,
+                |_, _, window, _| window.minimize_window(),
+            ))
+            .child(self.window_control_button(
+                "caption-maximize",
+                if maximized {
+                    "window-restore"
+                } else {
+                    "window-maximize"
+                },
+                false,
+                cx,
+                |this, _, window, cx| this.toggle_maximize(window, cx),
+            ))
+            .child(self.window_control_button(
+                "caption-close",
+                "x",
+                true,
+                cx,
+                |this, _, window, cx| this.close_window(window, cx),
+            ))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
@@ -3932,16 +4048,20 @@ impl OpenLiterature {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_windows_titlebar_theme(window: &Window) {
+fn native_window_handle(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    Some(win32.hwnd.get())
+}
+
+fn apply_windows_titlebar_theme(window: &Window) {
+    let Some(hwnd) = native_window_handle(window) else {
         return;
     };
-    let hwnd = win32.hwnd.get();
 
     #[link(name = "dwmapi")]
     unsafe extern "system" {
