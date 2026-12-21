@@ -12,10 +12,9 @@ use crate::{
     assets,
     data::{
         self,
-        model::{
-            Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date, item_type_label,
-        },
+        model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
+    i18n::{self, item_type_label, tr},
     theme,
     ui::{self, text_input::TextInput},
 };
@@ -35,6 +34,8 @@ actions!(
         Dismiss,
         CopyCitation,
         OpenDataFolder,
+        ToggleTheme,
+        ToggleLanguage,
         Quit,
         PaletteNext,
         PalettePrev,
@@ -57,7 +58,7 @@ pub fn run() {
         crate::ui::text_input::bind_keys(cx);
         bind_app_keys(cx);
 
-        let loaded_data = data::load(startup.zotero_data.as_deref(), startup.demo);
+        let loaded_data = data::load(startup.library.as_deref(), startup.demo);
         let view_startup = startup.clone();
         let bounds = Bounds {
             origin: gpui::point(px(40.0), px(20.0)),
@@ -77,11 +78,13 @@ pub fn run() {
                 ..Default::default()
             },
             move |window, cx| {
-                let scale = window.scale_factor();
                 if let Some(display) = cx.displays().first() {
+                    // `visible_bounds` is already in logical pixels, so the
+                    // margins and clamps below stay in the same unit as the
+                    // window bounds.
                     let visible = display.visible_bounds();
-                    let width = (visible.size.width.as_f32() / scale - 100.0).clamp(1000.0, 1400.0);
-                    let height = (visible.size.height.as_f32() / scale - 80.0).clamp(540.0, 860.0);
+                    let width = (visible.size.width.as_f32() - 100.0).clamp(1000.0, 1400.0);
+                    let height = (visible.size.height.as_f32() - 80.0).clamp(540.0, 860.0);
                     window.resize(size(px(width), px(height)));
                 }
                 apply_windows_titlebar_theme(window);
@@ -110,6 +113,8 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-p", OpenQuickOpen, Some("OpenLiterature")),
         KeyBinding::new("escape", Dismiss, Some("OpenLiterature")),
         KeyBinding::new("ctrl-shift-c", CopyCitation, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-shift-l", ToggleLanguage, Some("OpenLiterature")),
         KeyBinding::new("down", PaletteNext, Some("Palette")),
         KeyBinding::new("up", PalettePrev, Some("Palette")),
         KeyBinding::new("enter", PaletteConfirm, Some("Palette")),
@@ -119,7 +124,7 @@ fn bind_app_keys(cx: &mut App) {
 
 #[derive(Clone)]
 struct StartupOptions {
-    zotero_data: Option<PathBuf>,
+    library: Option<PathBuf>,
     demo: bool,
     dump: bool,
 }
@@ -127,7 +132,7 @@ struct StartupOptions {
 impl StartupOptions {
     fn parse() -> Self {
         let mut options = Self {
-            zotero_data: None,
+            library: None,
             demo: false,
             dump: false,
         };
@@ -136,18 +141,17 @@ impl StartupOptions {
             match arg.as_str() {
                 "--demo" => options.demo = true,
                 "--dump" => options.dump = true,
-                "--zotero-data" => {
+                "--library" => {
                     if let Some(path) = args.next() {
-                        options.zotero_data = Some(PathBuf::from(path));
+                        options.library = Some(PathBuf::from(path));
                     }
                 }
                 "--help" | "-h" => {
                     print_help();
                     std::process::exit(0);
                 }
-                other if other.starts_with("--zotero-data=") => {
-                    options.zotero_data =
-                        Some(PathBuf::from(other.trim_start_matches("--zotero-data=")));
+                other if other.starts_with("--library=") => {
+                    options.library = Some(PathBuf::from(other.trim_start_matches("--library=")));
                 }
                 other => eprintln!("unknown argument: {other}"),
             }
@@ -158,18 +162,18 @@ impl StartupOptions {
 
 fn print_help() {
     println!(
-        "OpenLiterature - a Zed-inspired Zotero library browser\n\n\
-         Usage: openliterature [--zotero-data <dir>] [--demo] [--dump]\n\n\
-         Options:\n  \
-         --zotero-data <dir>  Directory containing zotero.sqlite\n  \
-         --demo               Use the bundled sample library\n  \
-         --dump               Print the loaded library and exit (headless check)\n  \
-         --help               Show this help"
+        "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
+         用法: openliterature [--library <路径>] [--demo] [--dump]\n\n\
+         选项:\n  \
+         --library <路径>  指定书库数据库（library.sqlite）或其所在目录\n  \
+         --demo            使用内置示例书库\n  \
+         --dump            在终端打印书库摘要后退出\n  \
+         --help            显示此帮助"
     );
 }
 
 fn print_dump(startup: &StartupOptions) {
-    let loaded = data::load(startup.zotero_data.as_deref(), startup.demo);
+    let loaded = data::load(startup.library.as_deref(), startup.demo);
     let library = loaded.library;
     println!(
         "source={:?} items={} collections={} tags={} with_pdf={}",
@@ -180,7 +184,7 @@ fn print_dump(startup: &StartupOptions) {
         library.stats.with_pdf
     );
     if let Some(notice) = loaded.notice {
-        println!("notice={notice}");
+        println!("notice={}", notice.text());
     }
     for item in library.items.iter().take(10) {
         println!(
@@ -195,7 +199,7 @@ fn print_dump(startup: &StartupOptions) {
 
 struct OpenLiterature {
     library: Library,
-    notice: Option<String>,
+    notice: Option<data::Notice>,
     query: String,
     filter: ViewFilter,
     sort: SortMode,
@@ -234,56 +238,108 @@ enum CommandAction {
     ToggleDetails,
     CopyCitation,
     OpenDataFolder,
+    ToggleTheme,
+    ToggleLanguage,
     Quit,
 }
 
 struct Command {
-    name: &'static str,
-    detail: &'static str,
+    name_zh: &'static str,
+    name_en: &'static str,
+    detail_zh: &'static str,
+    detail_en: &'static str,
     shortcut: &'static str,
     action: CommandAction,
 }
 
+impl Command {
+    fn name(&self) -> &'static str {
+        if i18n::is_zh() {
+            self.name_zh
+        } else {
+            self.name_en
+        }
+    }
+
+    fn detail(&self) -> &'static str {
+        if i18n::is_zh() {
+            self.detail_zh
+        } else {
+            self.detail_en
+        }
+    }
+}
+
 const COMMANDS: &[Command] = &[
     Command {
-        name: "Reload Zotero Library",
-        detail: "Re-read the SQLite database from disk",
+        name_zh: "重新载入书库",
+        name_en: "Reload Library",
+        detail_zh: "从磁盘重新读取书库数据库",
+        detail_en: "Re-read the library database from disk",
         shortcut: "Ctrl R",
         action: CommandAction::Reload,
     },
     Command {
-        name: "Focus Search",
-        detail: "Jump to the library search field",
+        name_zh: "聚焦搜索",
+        name_en: "Focus Search",
+        detail_zh: "跳转到书库搜索框",
+        detail_en: "Jump to the library search field",
         shortcut: "Ctrl F",
         action: CommandAction::FocusSearch,
     },
     Command {
-        name: "Toggle Sidebar",
-        detail: "Show or hide the library navigation",
+        name_zh: "显示或隐藏侧边栏",
+        name_en: "Toggle Sidebar",
+        detail_zh: "显示或隐藏书库导航",
+        detail_en: "Show or hide the library navigation",
         shortcut: "Ctrl B",
         action: CommandAction::ToggleSidebar,
     },
     Command {
-        name: "Toggle Details",
-        detail: "Show or hide the item details pane",
+        name_zh: "显示或隐藏详情",
+        name_en: "Toggle Details",
+        detail_zh: "显示或隐藏文献详情面板",
+        detail_en: "Show or hide the item details pane",
         shortcut: "Ctrl Alt B",
         action: CommandAction::ToggleDetails,
     },
     Command {
-        name: "Copy Citation",
-        detail: "Copy the selected item as a plain-text citation",
+        name_zh: "复制引用",
+        name_en: "Copy Citation",
+        detail_zh: "将所选文献复制为纯文本引用",
+        detail_en: "Copy the selected item as a plain-text citation",
         shortcut: "Ctrl Shift C",
         action: CommandAction::CopyCitation,
     },
     Command {
-        name: "Open Library Folder",
-        detail: "Open the Zotero data directory in Explorer",
+        name_zh: "打开书库文件夹",
+        name_en: "Open Library Folder",
+        detail_zh: "在资源管理器中打开书库所在目录",
+        detail_en: "Open the library folder in Explorer",
         shortcut: "",
         action: CommandAction::OpenDataFolder,
     },
     Command {
-        name: "Quit OpenLiterature",
-        detail: "Close the application",
+        name_zh: "切换亮暗主题",
+        name_en: "Toggle Light/Dark Theme",
+        detail_zh: "在亮色与暗色界面之间切换",
+        detail_en: "Switch between light and dark appearance",
+        shortcut: "Ctrl Shift T",
+        action: CommandAction::ToggleTheme,
+    },
+    Command {
+        name_zh: "切换界面语言",
+        name_en: "Switch Interface Language",
+        detail_zh: "在中文与英文之间切换",
+        detail_en: "Switch between Chinese and English",
+        shortcut: "Ctrl Shift L",
+        action: CommandAction::ToggleLanguage,
+    },
+    Command {
+        name_zh: "退出 OpenLiterature",
+        name_en: "Quit OpenLiterature",
+        detail_zh: "关闭应用",
+        detail_en: "Close the application",
         shortcut: "",
         action: CommandAction::Quit,
     },
@@ -298,9 +354,8 @@ impl OpenLiterature {
         let selected = filtered
             .first()
             .map(|index| loaded.library.items[*index].id);
-        let search_input = cx.new(|cx| TextInput::new("Search titles, authors, tags…", cx));
-        let palette_input =
-            cx.new(|cx| TextInput::new("Type a command or search the library…", cx));
+        let search_input = cx.new(|cx| TextInput::new(i18n::search_placeholder(), cx));
+        let palette_input = cx.new(|cx| TextInput::new(i18n::command_placeholder(), cx));
 
         cx.observe(&search_input, |this, input, cx| {
             let query = input.read(cx).content().to_string();
@@ -418,7 +473,7 @@ impl OpenLiterature {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let loaded = data::load(self.startup.zotero_data.as_deref(), self.startup.demo);
+        let loaded = data::load(self.startup.library.as_deref(), self.startup.demo);
         self.library = loaded.library;
         self.notice = loaded.notice;
         if let ViewFilter::Collection(id) = self.filter {
@@ -428,7 +483,14 @@ impl OpenLiterature {
         }
         self.refilter(cx);
         self.set_status(
-            format!("Reloaded {} items", format_count(self.library.stats.items)),
+            if i18n::is_zh() {
+                format!(
+                    "已重新载入 {} 条文献",
+                    format_count(self.library.stats.items)
+                )
+            } else {
+                format!("Reloaded {} items", format_count(self.library.stats.items))
+            },
             cx,
         );
     }
@@ -450,33 +512,94 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        theme::set_light_mode(!theme::is_light_mode());
+        apply_windows_titlebar_theme(window);
+        self.set_status(
+            if theme::is_light_mode() {
+                tr!("已切换到亮色主题", "Switched to light theme")
+            } else {
+                tr!("已切换到暗色主题", "Switched to dark theme")
+            },
+            cx,
+        );
+    }
+
+    fn toggle_language_action(&mut self, cx: &mut Context<Self>) {
+        let lang = i18n::toggle_lang();
+        self.search_input.update(cx, |input, cx| {
+            input.set_placeholder(i18n::search_placeholder());
+            cx.notify();
+        });
+        if let Some(palette) = self.palette {
+            let placeholder = match palette.mode {
+                PaletteMode::Commands => i18n::command_placeholder(),
+                PaletteMode::QuickOpen => i18n::quick_open_placeholder(),
+            };
+            self.palette_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder);
+                cx.notify();
+            });
+        }
+        self.set_status(
+            if lang == i18n::Lang::Zh {
+                "已切换到中文"
+            } else {
+                "Switched to English"
+            },
+            cx,
+        );
+    }
+
     fn copy_citation(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.selected_item() else {
             return;
         };
         let citation = item.citation();
         cx.write_to_clipboard(ClipboardItem::new_string(citation));
-        self.set_status("Citation copied to clipboard", cx);
+        self.set_status(
+            tr!("引用已复制到剪贴板", "Citation copied to clipboard"),
+            cx,
+        );
     }
 
     fn open_attachment(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(path) = path else {
-            self.set_status("This item has no attachment path", cx);
+            self.set_status(
+                tr!("此文献没有附件路径", "This item has no attachment path"),
+                cx,
+            );
             return;
         };
         if path.exists() {
             cx.open_with_system(&path);
             self.set_status(
-                format!(
-                    "Opened {}",
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("attachment")
-                ),
+                if i18n::is_zh() {
+                    format!(
+                        "已打开 {}",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("附件")
+                    )
+                } else {
+                    format!(
+                        "Opened {}",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("attachment")
+                    )
+                },
                 cx,
             );
         } else {
-            self.set_status(format!("Attachment not found: {}", path.display()), cx);
+            self.set_status(
+                if i18n::is_zh() {
+                    format!("未找到附件：{}", path.display())
+                } else {
+                    format!("Attachment not found: {}", path.display())
+                },
+                cx,
+            );
         }
     }
 
@@ -485,20 +608,33 @@ impl OpenLiterature {
             return;
         }
         cx.open_url(&url);
-        self.set_status("Opened link in the default browser", cx);
+        self.set_status(
+            tr!(
+                "已在默认浏览器中打开链接",
+                "Opened link in the default browser"
+            ),
+            cx,
+        );
     }
 
     fn open_data_folder(&mut self, cx: &mut Context<Self>) {
         let path = match &self.library.source {
-            LibrarySource::Zotero { data_dir, .. } => data_dir.clone(),
-            LibrarySource::Demo { .. } => {
+            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
+            LibrarySource::Demo => {
                 let path = std::env::temp_dir().join("openliterature-demo");
                 let _ = std::fs::create_dir_all(&path);
                 path
             }
         };
         cx.open_with_system(&path);
-        self.set_status(format!("Opened {}", path.display()), cx);
+        self.set_status(
+            if i18n::is_zh() {
+                format!("已打开 {}", path.display())
+            } else {
+                format!("Opened {}", path.display())
+            },
+            cx,
+        );
     }
 
     fn open_selected(&mut self, cx: &mut Context<Self>) {
@@ -514,7 +650,13 @@ impl OpenLiterature {
             let url = format!("https://doi.org/{}", item.doi);
             self.open_url(url, cx);
         } else {
-            self.set_status("No attachment or link for this item", cx);
+            self.set_status(
+                tr!(
+                    "此文献没有附件或链接",
+                    "No attachment or link for this item"
+                ),
+                cx,
+            );
         }
     }
 
@@ -523,8 +665,8 @@ impl OpenLiterature {
         self.palette_input.update(cx, |input, cx| {
             input.clear(window, cx);
             input.set_placeholder(match mode {
-                PaletteMode::Commands => "Type a command…",
-                PaletteMode::QuickOpen => "Search the library…",
+                PaletteMode::Commands => i18n::command_placeholder(),
+                PaletteMode::QuickOpen => i18n::quick_open_placeholder(),
             });
             cx.notify();
         });
@@ -548,8 +690,8 @@ impl OpenLiterature {
             .iter()
             .filter(|command| {
                 query.is_empty()
-                    || command.name.to_lowercase().contains(query)
-                    || command.detail.to_lowercase().contains(query)
+                    || command.name().to_lowercase().contains(query)
+                    || command.detail().to_lowercase().contains(query)
             })
             .collect()
     }
@@ -600,6 +742,8 @@ impl OpenLiterature {
             }
             CommandAction::CopyCitation => self.copy_citation(cx),
             CommandAction::OpenDataFolder => self.open_data_folder(cx),
+            CommandAction::ToggleTheme => self.toggle_theme_action(window, cx),
+            CommandAction::ToggleLanguage => self.toggle_language_action(cx),
             CommandAction::Quit => cx.quit(),
         }
     }
@@ -682,6 +826,14 @@ impl OpenLiterature {
     fn toggle_details(&mut self, _: &ToggleDetails, _: &mut Window, cx: &mut Context<Self>) {
         self.show_details = !self.show_details;
         cx.notify();
+    }
+
+    fn toggle_theme(&mut self, _: &ToggleTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_theme_action(window, cx);
+    }
+
+    fn toggle_language(&mut self, _: &ToggleLanguage, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_language_action(cx);
     }
 
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
@@ -773,20 +925,20 @@ impl OpenLiterature {
             .justify_center()
             .rounded_sm()
             .bg(if active {
-                rgb(theme::ACTIVE)
+                rgb(theme::colors().active)
             } else {
                 rgba(0x00000000)
             })
-            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
             .cursor_pointer()
             .on_click(cx.listener(on_click))
             .child(ui::icon(
                 icon_name,
                 15.,
                 if active {
-                    theme::TEXT_STRONG
+                    theme::colors().text_strong
                 } else {
-                    theme::MUTED
+                    theme::colors().muted
                 },
             ))
     }
@@ -812,9 +964,9 @@ impl Render for OpenLiterature {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
-            .font_family(theme::SANS)
+            .bg(rgb(theme::colors().bg))
+            .text_color(rgb(theme::colors().text))
+            .font(theme::sans_font())
             .text_size(px(13.))
             .key_context("OpenLiterature")
             .track_focus(&self.focus_handle)
@@ -830,6 +982,8 @@ impl Render for OpenLiterature {
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::copy_citation_action))
             .on_action(cx.listener(Self::open_data_folder_action))
+            .on_action(cx.listener(Self::toggle_theme))
+            .on_action(cx.listener(Self::toggle_language))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::palette_next))
             .on_action(cx.listener(Self::palette_prev))
@@ -859,11 +1013,11 @@ impl OpenLiterature {
             _ => vec![title.to_string()],
         };
         for name in names {
-            segments.push(div().child(ui::icon("chevron-right", 9., theme::FAINT)));
+            segments.push(div().child(ui::icon("chevron-right", 9., theme::colors().faint)));
             segments.push(
                 div()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::colors().muted))
                     .child(name),
             );
         }
@@ -881,9 +1035,9 @@ impl OpenLiterature {
             .h(theme::TOP_BAR_H)
             .flex()
             .items_center()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::colors().panel))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::colors().border))
             .child(
                 div()
                     .flex()
@@ -896,11 +1050,11 @@ impl OpenLiterature {
                         div()
                             .size(px(24.))
                             .rounded(px(6.))
-                            .bg(rgb(theme::ACCENT))
+                            .bg(rgb(theme::colors().accent))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(ui::icon("book-open", 15., theme::BG)),
+                            .child(ui::icon("book-open", 15., theme::colors().bg)),
                     )
                     .child(
                         div()
@@ -911,7 +1065,7 @@ impl OpenLiterature {
                                     .text_size(px(13.))
                                     .line_height(px(16.))
                                     .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::TEXT_STRONG))
+                                    .text_color(rgb(theme::colors().text_strong))
                                     .child("OpenLiterature"),
                             )
                             .child(
@@ -919,8 +1073,8 @@ impl OpenLiterature {
                                     .text_size(px(8.5))
                                     .line_height(px(10.))
                                     .font_family(theme::MONO)
-                                    .text_color(rgb(theme::FAINT))
-                                    .child("ZOTERO LIBRARY"),
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!("本地文献库", "LOCAL LIBRARY")),
                             ),
                     ),
             )
@@ -934,12 +1088,12 @@ impl OpenLiterature {
                     .items_center()
                     .gap_2()
                     .px(px(10.))
-                    .bg(rgb(theme::BG))
+                    .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(if search_focused {
-                        theme::ACCENT
+                        theme::colors().accent
                     } else {
-                        theme::BORDER
+                        theme::colors().border
                     }))
                     .rounded(px(5.))
                     .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx)))
@@ -947,9 +1101,9 @@ impl OpenLiterature {
                         "search",
                         13.,
                         if search_focused {
-                            theme::ACCENT
+                            theme::colors().accent
                         } else {
-                            theme::MUTED
+                            theme::colors().muted
                         },
                     ))
                     .child(
@@ -975,22 +1129,66 @@ impl OpenLiterature {
                             .gap_2()
                             .px(px(8.))
                             .rounded_sm()
-                            .bg(rgb(theme::PANEL_ALT))
+                            .bg(rgb(theme::colors().panel_alt))
                             .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .child(ui::dot(if demo { theme::YELLOW } else { theme::GREEN }))
+                            .border_color(rgb(theme::colors().border))
+                            .child(ui::dot(if demo {
+                                theme::colors().yellow
+                            } else {
+                                theme::colors().green
+                            }))
                             .child(
                                 div()
                                     .text_size(px(9.))
                                     .font_family(theme::MONO)
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(if demo { "SAMPLE DATA" } else { "ZOTERO" }),
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(if demo {
+                                        i18n::demo_badge()
+                                    } else {
+                                        i18n::local_badge()
+                                    }),
                             ),
                     )
                     .child(
                         self.icon_button("reload", "refresh", false, cx, |this, _, _, cx| {
                             this.reload(cx)
                         }),
+                    )
+                    .child(self.icon_button(
+                        "toggle-theme",
+                        if theme::is_light_mode() {
+                            "moon"
+                        } else {
+                            "sun"
+                        },
+                        false,
+                        cx,
+                        |this, _, window, cx| {
+                            this.toggle_theme_action(window, cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("toggle-language")
+                            .h(px(24.))
+                            .min_w(px(28.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_language_action(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(i18n::lang().next().label()),
+                            ),
                     )
                     .child(self.icon_button(
                         "toggle-sidebar",
@@ -1024,12 +1222,12 @@ impl OpenLiterature {
                 .px(px(6.))
                 .pt(px(4.))
                 .pb(px(6.))
-                .child(ui::section_label("Library"))
+                .child(ui::section_label(tr!("书库", "LIBRARY")))
                 .child(
                     div()
                         .text_size(px(9.))
                         .font_family(theme::MONO)
-                        .text_color(rgb(theme::FAINT))
+                        .text_color(rgb(theme::colors().faint))
                         .child(format_count(self.library.stats.items)),
                 ),
         );
@@ -1038,25 +1236,25 @@ impl OpenLiterature {
             (
                 ViewFilter::All,
                 "library",
-                "All Items".to_string(),
+                tr!("全部文献", "All Items").to_string(),
                 self.library.stats.items,
             ),
             (
                 ViewFilter::Recent,
                 "clock",
-                "Recently Added".to_string(),
+                tr!("最近添加", "Recently Added").to_string(),
                 self.library.stats.items.min(50),
             ),
             (
                 ViewFilter::WithPdf,
                 "paperclip",
-                "With PDFs".to_string(),
+                tr!("含 PDF", "With PDFs").to_string(),
                 self.library.stats.with_pdf,
             ),
             (
                 ViewFilter::Unfiled,
                 "file-text",
-                "Unfiled".to_string(),
+                tr!("未分类", "Unfiled").to_string(),
                 self.library.stats.unfiled,
             ),
         ];
@@ -1076,24 +1274,28 @@ impl OpenLiterature {
                     .pr(px(6.))
                     .rounded_sm()
                     .bg(if active {
-                        rgb(theme::ACTIVE)
+                        rgb(theme::colors().active)
                     } else {
                         rgba(0x00000000)
                     })
-                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_filter(click_filter.clone(), cx);
                     }))
                     .child(div().w(px(2.)).h(px(14.)).bg(if active {
-                        rgb(theme::ACCENT)
+                        rgb(theme::colors().accent)
                     } else {
                         rgba(0x00000000)
                     }))
                     .child(ui::icon(
                         icon_name,
                         13.,
-                        if active { theme::ACCENT } else { theme::MUTED },
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
                     ))
                     .child(
                         div()
@@ -1102,9 +1304,9 @@ impl OpenLiterature {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(rgb(if active {
-                                theme::TEXT_STRONG
+                                theme::colors().text_strong
                             } else {
-                                theme::TEXT
+                                theme::colors().text
                             }))
                             .child(label),
                     )
@@ -1112,7 +1314,11 @@ impl OpenLiterature {
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(if active { theme::ACCENT } else { theme::FAINT }))
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().faint
+                            }))
                             .child(format_count(count)),
                     ),
             );
@@ -1125,12 +1331,12 @@ impl OpenLiterature {
                 .justify_between()
                 .px(px(6.))
                 .pb(px(4.))
-                .child(ui::section_label("Collections"))
+                .child(ui::section_label(tr!("合集", "COLLECTIONS")))
                 .child(
                     div()
                         .text_size(px(9.))
                         .font_family(theme::MONO)
-                        .text_color(rgb(theme::FAINT))
+                        .text_color(rgb(theme::colors().faint))
                         .child(format_count(self.library.stats.collections)),
                 ),
         );
@@ -1154,11 +1360,11 @@ impl OpenLiterature {
                     .pr(px(6.))
                     .rounded_sm()
                     .bg(if active {
-                        rgb(theme::ACTIVE)
+                        rgb(theme::colors().active)
                     } else {
                         rgba(0x00000000)
                     })
-                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_filter(ViewFilter::Collection(collection_id), cx);
@@ -1166,7 +1372,11 @@ impl OpenLiterature {
                     .child(ui::icon(
                         if active { "folder-open" } else { "folder" },
                         12.,
-                        if active { theme::ACCENT } else { theme::MUTED },
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
                     ))
                     .child(
                         div()
@@ -1175,9 +1385,9 @@ impl OpenLiterature {
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(rgb(if active {
-                                theme::TEXT_STRONG
+                                theme::colors().text_strong
                             } else {
-                                theme::TEXT
+                                theme::colors().text
                             }))
                             .child(name),
                     )
@@ -1185,16 +1395,19 @@ impl OpenLiterature {
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
+                            .text_color(rgb(theme::colors().faint))
                             .child(format_count(row.count)),
                     ),
             );
         }
 
         if !self.library.tags.is_empty() {
-            content = content
-                .child(div().h(px(12.)))
-                .child(div().px(px(6.)).pb(px(4.)).child(ui::section_label("Tags")));
+            content = content.child(div().h(px(12.))).child(
+                div()
+                    .px(px(6.))
+                    .pb(px(4.))
+                    .child(ui::section_label(tr!("标签", "TAGS"))),
+            );
             for (index, tag) in self.library.tags.iter().take(12).enumerate() {
                 let active = matches!(&self.filter, ViewFilter::Tag(name) if name == &tag.name);
                 let tag_name = tag.name.clone();
@@ -1210,11 +1423,11 @@ impl OpenLiterature {
                         .pr(px(6.))
                         .rounded_sm()
                         .bg(if active {
-                            rgb(theme::ACTIVE)
+                            rgb(theme::colors().active)
                         } else {
                             rgba(0x00000000)
                         })
-                        .hover(|style| style.bg(rgb(theme::HOVER)))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_filter(ViewFilter::Tag(tag_name.clone()), cx);
@@ -1222,7 +1435,11 @@ impl OpenLiterature {
                         .child(ui::icon(
                             "tag",
                             11.,
-                            if active { theme::ACCENT } else { theme::FAINT },
+                            if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().faint
+                            },
                         ))
                         .child(
                             div()
@@ -1231,9 +1448,9 @@ impl OpenLiterature {
                                 .truncate()
                                 .text_size(px(11.))
                                 .text_color(rgb(if active {
-                                    theme::TEXT_STRONG
+                                    theme::colors().text_strong
                                 } else {
-                                    theme::MUTED
+                                    theme::colors().muted
                                 }))
                                 .child(tag.name.clone()),
                         )
@@ -1241,7 +1458,7 @@ impl OpenLiterature {
                             div()
                                 .text_size(px(9.))
                                 .font_family(theme::MONO)
-                                .text_color(rgb(theme::FAINT))
+                                .text_color(rgb(theme::colors().faint))
                                 .child(format_count(tag.count)),
                         ),
                 );
@@ -1249,18 +1466,18 @@ impl OpenLiterature {
         }
 
         let source_color = if self.library.source.is_demo() {
-            theme::YELLOW
+            theme::colors().yellow
         } else {
-            theme::GREEN
+            theme::colors().green
         };
         div()
             .w(theme::SIDEBAR_W)
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::colors().panel))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::colors().border))
             .child(
                 div()
                     .id("sidebar-scroll")
@@ -1278,9 +1495,9 @@ impl OpenLiterature {
                     .gap_2()
                     .px(px(12.))
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::colors().border))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| this.open_data_folder(cx)))
                     .child(ui::dot(source_color))
                     .child(
@@ -1293,7 +1510,7 @@ impl OpenLiterature {
                                 div()
                                     .truncate()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::colors().text))
                                     .child(self.library.source.label()),
                             )
                             .child(
@@ -1301,11 +1518,11 @@ impl OpenLiterature {
                                     .truncate()
                                     .text_size(px(8.5))
                                     .font_family(theme::MONO)
-                                    .text_color(rgb(theme::FAINT))
+                                    .text_color(rgb(theme::colors().faint))
                                     .child(self.library.source.detail()),
                             ),
                     )
-                    .child(ui::icon("database", 13., theme::FAINT)),
+                    .child(ui::icon("database", 13., theme::colors().faint)),
             )
     }
 
@@ -1319,9 +1536,9 @@ impl OpenLiterature {
             .h(theme::TAB_BAR_H)
             .flex()
             .items_center()
-            .bg(rgb(theme::PANEL_ALT))
+            .bg(rgb(theme::colors().panel_alt))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::colors().border))
             .child(
                 div()
                     .h_full()
@@ -1329,16 +1546,16 @@ impl OpenLiterature {
                     .items_center()
                     .gap_2()
                     .px(px(14.))
-                    .bg(rgb(theme::BG))
+                    .bg(rgb(theme::colors().bg))
                     .border_r_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::colors().border))
                     .border_b_1()
-                    .border_color(rgb(theme::ACCENT))
-                    .child(ui::icon("book-open", 13., theme::ACCENT))
+                    .border_color(rgb(theme::colors().accent))
+                    .child(ui::icon("book-open", 13., theme::colors().accent))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(theme::TEXT_STRONG))
+                            .text_color(rgb(theme::colors().text_strong))
                             .child(title.clone()),
                     ),
             )
@@ -1352,13 +1569,13 @@ impl OpenLiterature {
                     .items_center()
                     .px(px(6.))
                     .rounded_sm()
-                    .bg(rgb(0x2d2a1e))
+                    .bg(rgb(theme::colors().warning_bg))
                     .border_1()
-                    .border_color(rgb(0x3b3524))
+                    .border_color(rgb(theme::colors().warning_border))
                     .text_size(px(8.5))
                     .font_family(theme::MONO)
-                    .text_color(rgb(theme::YELLOW))
-                    .child("DEMO"),
+                    .text_color(rgb(theme::colors().yellow))
+                    .child(i18n::demo_tag()),
             );
         }
 
@@ -1373,7 +1590,7 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sort = this.sort.next();
@@ -1386,14 +1603,18 @@ impl OpenLiterature {
                             "arrow-up"
                         },
                         11.,
-                        theme::MUTED,
+                        theme::colors().muted,
                     ))
                     .child(
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::MUTED))
-                            .child(format!("SORT · {}", self.sort.short_label().to_uppercase())),
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!(
+                                "{} · {}",
+                                tr!("排序", "SORT"),
+                                self.sort.short_label().to_uppercase()
+                            )),
                     ),
             )
             .child(self.icon_button(
@@ -1423,13 +1644,13 @@ impl OpenLiterature {
                     .gap_1()
                     .px(px(16.))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::colors().border_soft))
                     .child(
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
-                            .child("LIBRARY"),
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("书库", "LIBRARY")),
                     )
                     .children(self.breadcrumb_segments(&title))
                     .child(div().flex_1())
@@ -1437,7 +1658,7 @@ impl OpenLiterature {
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
+                            .text_color(rgb(theme::colors().faint))
                             .child(format!("{} SHOWN", format_count(shown))),
                     )
                     .child(
@@ -1446,13 +1667,13 @@ impl OpenLiterature {
                             .h(px(10.))
                             .ml(px(6.))
                             .mr(px(6.))
-                            .bg(rgb(theme::BORDER)),
+                            .bg(rgb(theme::colors().border)),
                     )
                     .child(
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
+                            .text_color(rgb(theme::colors().faint))
                             .child(format!("{} TOTAL", format_count(total))),
                     ),
             );
@@ -1467,10 +1688,10 @@ impl OpenLiterature {
                     .gap_2()
                     .px(px(16.))
                     .py(px(5.))
-                    .bg(rgb(0x25231a))
+                    .bg(rgb(theme::colors().warning_bg))
                     .border_b_1()
-                    .border_color(rgb(0x363122))
-                    .child(ui::icon("info", 13., theme::YELLOW))
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 13., theme::colors().yellow))
                     .child(
                         div()
                             .flex_1()
@@ -1478,8 +1699,8 @@ impl OpenLiterature {
                             .truncate()
                             .text_size(px(10.5))
                             .line_height(px(15.))
-                            .text_color(rgb(theme::YELLOW))
-                            .child(notice.clone()),
+                            .text_color(rgb(theme::colors().yellow))
+                            .child(notice.text().to_string()),
                     )
                     .child(
                         div()
@@ -1489,13 +1710,13 @@ impl OpenLiterature {
                             .items_center()
                             .justify_center()
                             .rounded_sm()
-                            .hover(|style| style.bg(rgb(theme::HOVER)))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notice = None;
                                 cx.notify();
                             }))
-                            .child(ui::icon("x", 12., theme::YELLOW)),
+                            .child(ui::icon("x", 12., theme::colors().yellow)),
                     ),
             );
         }
@@ -1508,13 +1729,25 @@ impl OpenLiterature {
                     .items_center()
                     .px(px(18.))
                     .gap_3()
-                    .bg(rgb(theme::PANEL))
+                    .bg(rgb(theme::colors().panel))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(div().flex_1().child(ui::section_label("Title")))
+                    .border_color(rgb(theme::colors().border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(ui::section_label(tr!("标题", "TITLE"))),
+                    )
                     .child(div().w(px(30.)))
-                    .child(div().w(px(52.)).child(ui::section_label("Year")))
-                    .child(div().w(px(112.)).child(ui::section_label("Type"))),
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .child(ui::section_label(tr!("年份", "YEAR"))),
+                    )
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .child(ui::section_label(tr!("类型", "TYPE"))),
+                    ),
             )
             .child({
                 let mut area = div()
@@ -1550,7 +1783,7 @@ impl OpenLiterature {
                         let pdf = item.has_pdf();
                         let type_color = theme::item_type_color(&item.item_type);
                         let pdf_icon: AnyElement = if pdf {
-                            ui::icon("paperclip", 12., theme::MUTED).into_any_element()
+                            ui::icon("paperclip", 12., theme::colors().muted).into_any_element()
                         } else {
                             div().into_any_element()
                         };
@@ -1564,17 +1797,17 @@ impl OpenLiterature {
                                 .px(px(18.))
                                 .gap_3()
                                 .border_b_1()
-                                .border_color(rgb(theme::BORDER_SOFT))
+                                .border_color(rgb(theme::colors().border_soft))
                                 .bg(if selected {
-                                    rgb(theme::SELECTION)
+                                    rgb(theme::colors().selection)
                                 } else {
-                                    rgb(theme::BG)
+                                    rgb(theme::colors().bg)
                                 })
                                 .hover(move |style| {
                                     style.bg(if selected {
-                                        rgb(theme::SELECTION_HOVER)
+                                        rgb(theme::colors().selection_hover)
                                     } else {
-                                        rgb(theme::HOVER)
+                                        rgb(theme::colors().hover)
                                     })
                                 })
                                 .cursor_pointer()
@@ -1600,9 +1833,9 @@ impl OpenLiterature {
                                                     FontWeight::NORMAL
                                                 })
                                                 .text_color(rgb(if selected {
-                                                    theme::TEXT_STRONG
+                                                    theme::colors().text_strong
                                                 } else {
-                                                    theme::TEXT
+                                                    theme::colors().text
                                                 }))
                                                 .child(item.title.clone()),
                                         )
@@ -1612,9 +1845,9 @@ impl OpenLiterature {
                                                 .text_size(px(10.5))
                                                 .line_height(px(14.))
                                                 .text_color(rgb(if selected {
-                                                    theme::TEXT
+                                                    theme::colors().text
                                                 } else {
-                                                    theme::MUTED
+                                                    theme::colors().muted
                                                 }))
                                                 .child(format!(
                                                     "{}  ·  {}",
@@ -1631,9 +1864,9 @@ impl OpenLiterature {
                                         .text_size(px(10.))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(if selected {
-                                            theme::TEXT
+                                            theme::colors().text
                                         } else {
-                                            theme::FAINT
+                                            theme::colors().faint
                                         }))
                                         .child(item.year_label()),
                                 )
@@ -1644,9 +1877,9 @@ impl OpenLiterature {
                                         .text_size(px(9.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(if selected {
-                                            theme::TEXT
+                                            theme::colors().text
                                         } else {
-                                            theme::FAINT
+                                            theme::colors().faint
                                         }))
                                         .child(item.type_label().to_uppercase()),
                                 ),
@@ -1672,25 +1905,31 @@ impl OpenLiterature {
             .items_center()
             .justify_center()
             .gap_2()
-            .child(ui::icon("search", 26., theme::FAINT))
+            .child(ui::icon("search", 26., theme::colors().faint))
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::colors().text))
                     .child(if has_query {
-                        "No items match this search"
+                        tr!("没有匹配的文献", "No items match this search")
                     } else {
-                        "This view has no items"
+                        tr!("此视图暂无文献", "This view has no items")
                     }),
             )
             .child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::colors().muted))
                     .child(if has_query {
-                        "Try a shorter query, a tag, or an author name."
+                        tr!(
+                            "试试更短的关键词、标签或作者名。",
+                            "Try a shorter query, a tag, or an author name."
+                        )
                     } else {
-                        "Pick another collection or reload the Zotero library."
+                        tr!(
+                            "选择其他合集，或重新载入书库。",
+                            "Pick another collection or reload the library."
+                        )
                     }),
             );
         if has_query {
@@ -1705,8 +1944,8 @@ impl OpenLiterature {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::MUTED))
-                            .child("to clear the search"),
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!("清除搜索", "to clear the search")),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.query.clear();
@@ -1727,8 +1966,8 @@ impl OpenLiterature {
             .justify_between()
             .px(px(14.))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(ui::section_label("Details"));
+            .border_color(rgb(theme::colors().border))
+            .child(ui::section_label(tr!("详情", "DETAILS")));
 
         if let Some(item) = self.selected_item() {
             let url = if !item.url.is_empty() {
@@ -1747,10 +1986,10 @@ impl OpenLiterature {
                     .items_center()
                     .justify_center()
                     .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx)))
-                    .child(ui::icon("copy", 13., theme::MUTED)),
+                    .child(ui::icon("copy", 13., theme::colors().muted)),
             );
             if !url.is_empty() {
                 buttons = buttons.child(
@@ -1761,12 +2000,12 @@ impl OpenLiterature {
                         .items_center()
                         .justify_center()
                         .rounded_sm()
-                        .hover(|style| style.bg(rgb(theme::HOVER)))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_url(url.clone(), cx);
                         }))
-                        .child(ui::icon("external-link", 13., theme::MUTED)),
+                        .child(ui::icon("external-link", 13., theme::colors().muted)),
                 );
             }
             header = header.child(buttons);
@@ -1777,9 +2016,9 @@ impl OpenLiterature {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::colors().panel))
             .border_l_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::colors().border))
             .child(header);
 
         let Some(item) = self.selected_item() else {
@@ -1791,19 +2030,19 @@ impl OpenLiterature {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .child(ui::icon("book-open", 28., theme::FAINT))
+                    .child(ui::icon("book-open", 28., theme::colors().faint))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(theme::MUTED))
-                            .child("Select an item to preview"),
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!("选择一条文献进行预览", "Select an item to preview")),
                     )
                     .child(
                         div()
                             .text_size(px(9.5))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
-                            .child("↑ ↓ NAVIGATE   ENTER OPEN"),
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("↑ ↓ 导航   Enter 打开", "↑ ↓ NAVIGATE   ENTER OPEN")),
                     ),
             );
         };
@@ -1835,14 +2074,14 @@ impl OpenLiterature {
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::colors().muted))
                             .child(item_type_label(&item.item_type).to_uppercase()),
                     )
                     .child(
                         div()
                             .text_size(px(9.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
+                            .text_color(rgb(theme::colors().faint))
                             .child(item.year_label()),
                     ),
             )
@@ -1851,14 +2090,14 @@ impl OpenLiterature {
                     .text_size(px(18.))
                     .line_height(px(23.))
                     .font_weight(theme::semibold())
-                    .text_color(rgb(theme::TEXT_STRONG))
+                    .text_color(rgb(theme::colors().text_strong))
                     .child(item.title.clone()),
             )
             .child(
                 div()
                     .text_size(px(11.5))
                     .line_height(px(16.))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::colors().text))
                     .child(item.authors_line()),
             );
 
@@ -1873,8 +2112,12 @@ impl OpenLiterature {
                 div()
                     .text_size(px(10.5))
                     .line_height(px(15.))
-                    .text_color(rgb(theme::MUTED))
-                    .child(format!("Editors: {names}")),
+                    .text_color(rgb(theme::colors().muted))
+                    .child(if i18n::is_zh() {
+                        format!("编辑：{names}")
+                    } else {
+                        format!("Editors: {names}")
+                    }),
             );
         }
 
@@ -1884,7 +2127,7 @@ impl OpenLiterature {
                 div()
                     .text_size(px(10.5))
                     .line_height(px(15.))
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::colors().muted))
                     .child(publication),
             );
         }
@@ -1900,14 +2143,14 @@ impl OpenLiterature {
                     .flex()
                     .items_center()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::colors().elevated))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::colors().border))
                     .text_size(px(9.5))
                     .font_family(theme::MONO)
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::colors().accent))
                     .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::ACCENT)))
+                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_url(url.clone(), cx);
                     }))
@@ -1924,14 +2167,14 @@ impl OpenLiterature {
                     .flex()
                     .items_center()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::colors().elevated))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::colors().border))
                     .text_size(px(9.5))
                     .font_family(theme::MONO)
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::colors().accent))
                     .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::ACCENT)))
+                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_url(url.clone(), cx);
                     }))
@@ -1942,10 +2185,10 @@ impl OpenLiterature {
             for (index, tag) in item.tags.iter().enumerate() {
                 let tag_name = tag.clone();
                 links = links.child(
-                    ui::chip(tag, theme::MUTED)
+                    ui::chip(tag, theme::colors().muted)
                         .id(ElementId::named_usize("detail-tag", index))
                         .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::ACCENT)))
+                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_filter(ViewFilter::Tag(tag_name.clone()), cx);
                         })),
@@ -1960,37 +2203,37 @@ impl OpenLiterature {
 
         content = content
             .child(ui::divider())
-            .child(ui::section_label("Abstract"))
+            .child(ui::section_label(tr!("摘要", "ABSTRACT")))
             .child(
                 div()
                     .text_size(px(11.5))
                     .line_height(px(18.))
                     .text_color(rgb(if item.abstract_note.is_empty() {
-                        theme::FAINT
+                        theme::colors().faint
                     } else {
-                        theme::TEXT
+                        theme::colors().text
                     }))
                     .child(if item.abstract_note.is_empty() {
-                        "No abstract available.".to_string()
+                        tr!("暂无摘要。", "No abstract available.").to_string()
                     } else {
                         item.abstract_note.clone()
                     }),
             )
             .child(ui::divider())
-            .child(ui::section_label("Metadata"));
+            .child(ui::section_label(tr!("元数据", "METADATA")));
 
         let mut metadata: Vec<(String, String)> = Vec::new();
         if !item.volume.is_empty() {
-            metadata.push(("Volume".into(), item.volume.clone()));
+            metadata.push((tr!("卷", "Volume").into(), item.volume.clone()));
         }
         if !item.issue.is_empty() {
-            metadata.push(("Issue".into(), item.issue.clone()));
+            metadata.push((tr!("期", "Issue").into(), item.issue.clone()));
         }
         if !item.pages.is_empty() {
-            metadata.push(("Pages".into(), item.pages.clone()));
+            metadata.push((tr!("页码", "Pages").into(), item.pages.clone()));
         }
         if !item.publisher.is_empty() {
-            metadata.push(("Publisher".into(), item.publisher.clone()));
+            metadata.push((tr!("出版社", "Publisher").into(), item.publisher.clone()));
         }
         if !item.issn.is_empty() {
             metadata.push(("ISSN".into(), item.issn.clone()));
@@ -1999,16 +2242,22 @@ impl OpenLiterature {
             metadata.push(("ISBN".into(), item.isbn.clone()));
         }
         if !item.language.is_empty() {
-            metadata.push(("Language".into(), item.language.clone()));
+            metadata.push((tr!("语言", "Language").into(), item.language.clone()));
         }
         if !item.date.is_empty() {
-            metadata.push(("Date".into(), item.date.clone()));
+            metadata.push((tr!("日期", "Date").into(), item.date.clone()));
         }
         if !item.key.is_empty() {
-            metadata.push(("Zotero key".into(), item.key.clone()));
+            metadata.push((tr!("文献标识", "Item key").into(), item.key.clone()));
         }
-        metadata.push(("Added".into(), friendly_date(&item.date_added)));
-        metadata.push(("Modified".into(), friendly_date(&item.date_modified)));
+        metadata.push((
+            tr!("添加时间", "Added").into(),
+            friendly_date(&item.date_added),
+        ));
+        metadata.push((
+            tr!("修改时间", "Modified").into(),
+            friendly_date(&item.date_modified),
+        ));
         for (label, value) in &item.extra {
             metadata.push((label.clone(), value.clone()));
         }
@@ -2026,7 +2275,7 @@ impl OpenLiterature {
                             .flex_shrink_0()
                             .text_size(px(8.5))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::FAINT))
+                            .text_color(rgb(theme::colors().faint))
                             .child(label.to_uppercase()),
                     )
                     .child(
@@ -2034,7 +2283,7 @@ impl OpenLiterature {
                             .flex_1()
                             .text_size(px(10.5))
                             .line_height(px(15.))
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::colors().text))
                             .child(value),
                     ),
             );
@@ -2043,13 +2292,13 @@ impl OpenLiterature {
 
         content = content
             .child(ui::divider())
-            .child(ui::section_label("Attachments"));
+            .child(ui::section_label(tr!("附件", "ATTACHMENTS")));
         if item.attachments.is_empty() {
             content = content.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(theme::FAINT))
-                    .child("No attachments."),
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("暂无附件。", "No attachments.")),
             );
         } else {
             for attachment in item.attachments.iter() {
@@ -2064,33 +2313,33 @@ impl OpenLiterature {
                         .gap_2()
                         .px(px(6.))
                         .rounded_sm()
-                        .hover(|style| style.bg(rgb(theme::HOVER)))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_attachment(path.clone(), cx);
                         }))
-                        .child(ui::icon("file-text", 13., theme::RED))
+                        .child(ui::icon("file-text", 13., theme::colors().red))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_size(px(10.5))
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::colors().text))
                                 .child(file_name),
                         )
                         .child(
                             div()
                                 .text_size(px(8.5))
                                 .font_family(theme::MONO)
-                                .text_color(rgb(theme::FAINT))
+                                .text_color(rgb(theme::colors().faint))
                                 .child(format!(
                                     "{} · {}",
                                     attachment.kind_label(),
                                     if attachment.link_mode == 2 {
-                                        "LINKED".to_string()
+                                        tr!("已链接", "LINKED").to_string()
                                     } else {
-                                        attachment_path_label(attachment.path.as_deref())
+                                        i18n::attachment_path_label(attachment.path.as_deref())
                                     }
                                 )),
                         ),
@@ -2101,7 +2350,7 @@ impl OpenLiterature {
         if !item.notes.is_empty() {
             content = content
                 .child(ui::divider())
-                .child(ui::section_label("Notes"));
+                .child(ui::section_label(tr!("笔记", "NOTES")));
             for note in item.notes.iter() {
                 content = content.child(
                     div()
@@ -2113,14 +2362,14 @@ impl OpenLiterature {
                             div()
                                 .text_size(px(10.))
                                 .font_family(theme::MONO)
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::colors().muted))
                                 .child(note.title.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .line_height(px(16.))
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::colors().text))
                                 .child(note.text.clone()),
                         ),
                 );
@@ -2132,9 +2381,9 @@ impl OpenLiterature {
 
     fn render_status_bar(&self, _cx: &mut Context<Self>) -> Div {
         let source_color = if self.library.source.is_demo() {
-            theme::YELLOW
+            theme::colors().yellow
         } else {
-            theme::GREEN
+            theme::colors().green
         };
         let mut right = div()
             .flex()
@@ -2144,14 +2393,14 @@ impl OpenLiterature {
                 div()
                     .text_size(px(9.))
                     .font_family(theme::MONO)
-                    .text_color(rgb(theme::FAINT))
+                    .text_color(rgb(theme::colors().faint))
                     .child("RUST · GPUI"),
             )
             .child(
                 div()
                     .text_size(px(9.))
                     .font_family(theme::MONO)
-                    .text_color(rgb(theme::FAINT))
+                    .text_color(rgb(theme::colors().faint))
                     .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
             );
         if let Some(message) = &self.status_message {
@@ -2159,12 +2408,12 @@ impl OpenLiterature {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(ui::dot(theme::ACCENT))
+                .child(ui::dot(theme::colors().accent))
                 .child(
                     div()
                         .text_size(px(9.5))
                         .font_family(theme::MONO)
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::colors().accent))
                         .child(message.clone()),
                 );
         }
@@ -2175,31 +2424,39 @@ impl OpenLiterature {
             .items_center()
             .gap_2()
             .px(px(12.))
-            .bg(rgb(0x151517))
+            .bg(rgb(theme::colors().statusbar_bg))
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::colors().border))
             .text_size(px(9.5))
             .font_family(theme::MONO)
-            .text_color(rgb(theme::MUTED))
+            .text_color(rgb(theme::colors().muted))
             .child(ui::dot(source_color))
             .child(
                 div()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::colors().muted))
                     .child(self.library.source.label()),
             )
-            .child(div().w(px(1.)).h(px(10.)).bg(rgb(theme::BORDER)))
+            .child(div().w(px(1.)).h(px(10.)).bg(rgb(theme::colors().border)))
             .child(
                 div()
-                    .text_color(rgb(theme::FAINT))
+                    .text_color(rgb(theme::colors().faint))
                     .child(format_count(self.library.stats.items)),
             )
-            .child(div().text_color(rgb(theme::FAINT)).child("ITEMS"))
             .child(
                 div()
-                    .text_color(rgb(theme::FAINT))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("文献", "ITEMS")),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().faint))
                     .child(format_count(self.library.stats.collections)),
             )
-            .child(div().text_color(rgb(theme::FAINT)).child("COLLECTIONS"))
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("合集", "COLLECTIONS")),
+            )
             .child(div().flex_1())
             .child(right)
     }
@@ -2216,9 +2473,9 @@ impl OpenLiterature {
             .max_h(px(430.))
             .flex()
             .flex_col()
-            .bg(rgb(theme::ELEVATED))
+            .bg(rgb(theme::colors().elevated))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::colors().border))
             .rounded_lg()
             .shadow_lg()
             .overflow_hidden()
@@ -2230,8 +2487,8 @@ impl OpenLiterature {
                     .gap_2()
                     .px(px(14.))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(ui::icon("command", 14., theme::ACCENT))
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("command", 14., theme::colors().accent))
                     .child(
                         div()
                             .flex_1()
@@ -2246,7 +2503,8 @@ impl OpenLiterature {
             PaletteMode::Commands => {
                 let commands = self.filtered_commands(&query);
                 if commands.is_empty() {
-                    results = results.child(palette_empty("No matching commands"));
+                    results =
+                        results.child(palette_empty(tr!("没有匹配的命令", "No matching commands")));
                 } else {
                     for (index, command) in commands.iter().enumerate() {
                         let selected = index == palette.index;
@@ -2268,11 +2526,11 @@ impl OpenLiterature {
                                 .gap_2()
                                 .rounded_sm()
                                 .bg(if selected {
-                                    rgb(theme::SELECTION)
+                                    rgb(theme::colors().selection)
                                 } else {
                                     rgba(0x00000000)
                                 })
-                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_palette(window, cx);
@@ -2282,9 +2540,9 @@ impl OpenLiterature {
                                     "command",
                                     13.,
                                     if selected {
-                                        theme::ACCENT
+                                        theme::colors().accent
                                     } else {
-                                        theme::MUTED
+                                        theme::colors().muted
                                     },
                                 ))
                                 .child(
@@ -2297,15 +2555,15 @@ impl OpenLiterature {
                                             div()
                                                 .truncate()
                                                 .text_size(px(11.5))
-                                                .text_color(rgb(theme::TEXT_STRONG))
-                                                .child(command.name),
+                                                .text_color(rgb(theme::colors().text_strong))
+                                                .child(command.name()),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
                                                 .text_size(px(9.5))
-                                                .text_color(rgb(theme::MUTED))
-                                                .child(command.detail),
+                                                .text_color(rgb(theme::colors().muted))
+                                                .child(command.detail()),
                                         ),
                                 )
                                 .child(shortcut),
@@ -2316,7 +2574,8 @@ impl OpenLiterature {
             PaletteMode::QuickOpen => {
                 let matches = self.palette_item_matches(&query);
                 if matches.is_empty() {
-                    results = results.child(palette_empty("No matching items"));
+                    results =
+                        results.child(palette_empty(tr!("没有匹配的文献", "No matching items")));
                 } else {
                     for (index, item_index) in matches.iter().enumerate() {
                         let item = &self.library.items[*item_index];
@@ -2340,11 +2599,11 @@ impl OpenLiterature {
                                 .gap_2()
                                 .rounded_sm()
                                 .bg(if selected {
-                                    rgb(theme::SELECTION)
+                                    rgb(theme::colors().selection)
                                 } else {
                                     rgba(0x00000000)
                                 })
-                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_palette(window, cx);
@@ -2365,18 +2624,18 @@ impl OpenLiterature {
                                             div()
                                                 .truncate()
                                                 .text_size(px(11.5))
-                                                .text_color(rgb(theme::TEXT_STRONG))
+                                                .text_color(rgb(theme::colors().text_strong))
                                                 .child(item.title.clone()),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
                                                 .text_size(px(9.5))
-                                                .text_color(rgb(theme::MUTED))
+                                                .text_color(rgb(theme::colors().muted))
                                                 .child(meta),
                                         ),
                                 )
-                                .child(ui::icon("chevron-right", 11., theme::FAINT)),
+                                .child(ui::icon("chevron-right", 11., theme::colors().faint)),
                         );
                     }
                 }
@@ -2390,31 +2649,31 @@ impl OpenLiterature {
                 .gap_2()
                 .px(px(12.))
                 .border_t_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::colors().border))
                 .child(ui::keycap("↑↓"))
                 .child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::MUTED))
-                        .child("navigate"),
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("导航", "navigate")),
                 )
                 .child(ui::keycap("↵"))
                 .child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::MUTED))
-                        .child("select"),
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("选择", "select")),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
                         .text_size(px(9.))
                         .font_family(theme::MONO)
-                        .text_color(rgb(theme::FAINT))
+                        .text_color(rgb(theme::colors().faint))
                         .child(if palette.mode == PaletteMode::Commands {
-                            "COMMAND PALETTE"
+                            tr!("命令面板", "COMMAND PALETTE")
                         } else {
-                            "QUICK OPEN"
+                            tr!("快速打开", "QUICK OPEN")
                         }),
                 ),
         );
@@ -2470,15 +2729,23 @@ fn apply_windows_titlebar_theme(window: &Window) {
     const DWMWA_TEXT_COLOR: u32 = 36;
 
     // COLORREF is 0x00BBGGRR.
-    let dark: u32 = 1;
-    let caption: u32 = 0x00201e1e;
-    let border: u32 = 0x00352f2f;
-    let text: u32 = 0x00dad6d6;
+    let colorref = |color: u32| -> u32 {
+        let red = (color >> 16) & 0xff;
+        let green = (color >> 8) & 0xff;
+        let blue = color & 0xff;
+        red | (green << 8) | (blue << 16)
+    };
+    let light = theme::is_light_mode();
+    let palette = theme::colors();
+    let immersive_dark: u32 = if light { 0 } else { 1 };
+    let caption = colorref(palette.titlebar_bg);
+    let border = colorref(palette.border);
+    let text = colorref(palette.titlebar_text);
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as _,
+            &immersive_dark as *const _ as _,
             4,
         );
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as _, 4);
@@ -2497,16 +2764,8 @@ fn palette_empty(text: &str) -> Div {
         .items_center()
         .justify_center()
         .text_size(px(10.5))
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::colors().muted))
         .child(text.to_string())
-}
-
-fn attachment_path_label(path: Option<&std::path::Path>) -> String {
-    match path {
-        Some(path) if path.exists() => "ON DISK".to_string(),
-        Some(_) => "MISSING".to_string(),
-        None => "REMOTE".to_string(),
-    }
 }
 
 fn format_count(count: usize) -> String {

@@ -2,7 +2,7 @@
 name = "openliterature"
 version = "0.1.0"
 edition = "2024"
-description = "A Zed-inspired literature manager for local Zotero libraries, built with Rust and GPUI."
+description = "A Zed-inspired local literature manager built with Rust and GPUI."
 license = "Apache-2.0"
 
 [dependencies]

@@ -272,7 +272,7 @@
     {
       "key": "demo-puckett-2017",
       "type": "book",
-      "title": "Zotero: A Guide for Librarians, Researchers, and Educators",
+      "title": "Personal Information Management: A Practical Guide",
       "creators": [
         {"first": "Jason", "last": "Puckett"}
       ],
@@ -280,24 +280,24 @@
       "publication": "Association of College and Research Libraries",
       "publisher": "ACRL",
       "isbn": "978-0838989036",
-      "abstract_note": "A practical guide to Zotero's library model, collection organization, citation workflows, and collaboration features, with examples for researchers and librarians.",
-      "tags": ["Zotero", "tooling", "citation"],
+      "abstract_note": "A practical guide to organizing personal research collections: metadata, folder structures, citation workflows, and lightweight collaboration for researchers and librarians.",
+      "tags": ["literature-management", "tooling", "citation"],
       "collections": ["HCI & Tools/Literature Management"],
       "added": "2026-12-06 16:43:28",
       "modified": "2026-12-06 16:43:28",
-      "attachments": ["puckett-zotero-guide.pdf"]
+      "attachments": ["puckett-pim-guide.pdf"]
     },
     {
-      "key": "demo-bbt-2024",
+      "key": "demo-citation-keys-2024",
       "type": "webpage",
-      "title": "Better BibTeX for Zotero",
+      "title": "Citation Key Management for Research Workflows",
       "creators": [
         {"first": "Emiliano", "last": "Heyns"}
       ],
       "date": "2024-09-12",
-      "url": "https://retorque.re/zotero-better-bibtex/",
-      "abstract_note": "Better BibTeX makes it easy to manage stable citation keys, export BibTeX and BibLaTeX, and keep exported libraries up to date.",
-      "tags": ["Zotero", "tooling", "citation", "BibTeX"],
+      "url": "https://example.org/citation-keys",
+      "abstract_note": "An overview of stable citation keys, BibTeX and BibLaTeX export, and keeping exported libraries synchronized with a local collection.",
+      "tags": ["citation", "tooling", "BibTeX"],
       "collections": ["HCI & Tools/Literature Management"],
       "added": "2026-12-05 10:08:51",
       "modified": "2026-12-05 10:08:51"
@@ -507,18 +507,18 @@
       "attachments": ["zhang-2025-survey-generation.pdf"]
     },
     {
-      "key": "demo-zotero-report",
+      "key": "demo-storage-report",
       "type": "report",
-      "title": "Zotero Data Model and Storage Layout",
+      "title": "SQLite Storage Layout for Desktop Library Managers",
       "creators": [
-        {"first": "Zotero", "last": "Developers"}
+        {"first": "Open", "last": "Literature Team"}
       ],
       "date": "2023-08-01",
-      "publication": "Zotero Technical Documentation",
-      "publisher": "Corporation for Digital Scholarship",
-      "url": "https://www.zotero.org/support/dev/data_model",
-      "abstract_note": "Technical notes on the Zotero data model: items, fields, creators, collections, tags, attachments, notes, and the SQLite storage layout used by the desktop client.",
-      "tags": ["Zotero", "tooling", "database"],
+      "publication": "OpenLiterature Technical Notes",
+      "publisher": "OpenLiterature",
+      "url": "https://example.org/technical-notes/storage-layout",
+      "abstract_note": "Technical notes on a local library data model: items, fields, creators, collections, tags, attachments, notes, and the SQLite storage layout used by desktop clients.",
+      "tags": ["tooling", "database", "storage"],
       "collections": ["HCI & Tools/Literature Management"],
       "added": "2026-11-24 09:31:22",
       "modified": "2026-11-24 09:31:22"

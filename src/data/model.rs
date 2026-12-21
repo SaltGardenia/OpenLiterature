@@ -7,31 +7,26 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug)]
 pub enum LibrarySource {
-    Zotero {
+    Local {
         data_dir: PathBuf,
         database: PathBuf,
     },
-    Demo {
-        reason: String,
-    },
+    Demo,
 }
 
 impl LibrarySource {
     pub fn is_demo(&self) -> bool {
-        matches!(self, LibrarySource::Demo { .. })
+        matches!(self, LibrarySource::Demo)
     }
 
     pub fn label(&self) -> &'static str {
-        match self {
-            LibrarySource::Zotero { .. } => "Zotero library",
-            LibrarySource::Demo { .. } => "Sample library",
-        }
+        crate::i18n::source_label(self.is_demo())
     }
 
     pub fn detail(&self) -> String {
         match self {
-            LibrarySource::Zotero { database, .. } => database.display().to_string(),
-            LibrarySource::Demo { reason } => reason.clone(),
+            LibrarySource::Local { database, .. } => database.display().to_string(),
+            LibrarySource::Demo => crate::i18n::source_detail(true).to_string(),
         }
     }
 }
@@ -322,7 +317,7 @@ impl Item {
     pub fn creator_summary(&self, max: usize) -> String {
         let authors = self.authors();
         if authors.is_empty() {
-            return "Unknown author".to_string();
+            return crate::i18n::unknown_author().to_string();
         }
         let mut names: Vec<String> = authors
             .iter()
@@ -330,7 +325,7 @@ impl Item {
             .map(|creator| creator.inline_name())
             .collect();
         if authors.len() > max {
-            names.push("et al.".to_string());
+            names.push(crate::i18n::et_al().to_string());
         }
         names.join(", ")
     }
@@ -338,7 +333,7 @@ impl Item {
     pub fn authors_line(&self) -> String {
         let authors = self.authors();
         if authors.is_empty() {
-            return "Unknown author".to_string();
+            return crate::i18n::unknown_author().to_string();
         }
         authors
             .iter()
@@ -393,7 +388,7 @@ impl Item {
     }
 
     pub fn type_label(&self) -> &'static str {
-        item_type_label(&self.item_type)
+        crate::i18n::item_type_label(&self.item_type)
     }
 
     pub fn has_pdf(&self) -> bool {
@@ -404,7 +399,7 @@ impl Item {
 
     pub fn citation(&self) -> String {
         let names = if self.creators.is_empty() {
-            "Unknown author".to_string()
+            crate::i18n::unknown_author().to_string()
         } else {
             let mut names: Vec<String> = self
                 .creators
@@ -413,7 +408,7 @@ impl Item {
                 .map(Creator::citation_name)
                 .collect();
             if self.creators.len() > 3 {
-                names.push("et al.".to_string());
+                names.push(crate::i18n::et_al().to_string());
             }
             names.join(" ")
         };
@@ -469,12 +464,7 @@ impl SortMode {
     }
 
     pub fn short_label(self) -> &'static str {
-        match self {
-            SortMode::Added => "Added",
-            SortMode::Title => "Title",
-            SortMode::Year => "Year",
-            SortMode::Author => "Author",
-        }
+        crate::i18n::sort_label(self)
     }
 }
 
@@ -490,17 +480,7 @@ pub enum ViewFilter {
 
 impl ViewFilter {
     pub fn title(&self, library: &Library) -> String {
-        match self {
-            ViewFilter::All => "All Items".to_string(),
-            ViewFilter::Recent => "Recently Added".to_string(),
-            ViewFilter::WithPdf => "With PDFs".to_string(),
-            ViewFilter::Unfiled => "Unfiled".to_string(),
-            ViewFilter::Collection(id) => library
-                .collection(*id)
-                .map(|collection| collection.name.clone())
-                .unwrap_or_else(|| "Collection".to_string()),
-            ViewFilter::Tag(tag) => format!("#{tag}"),
-        }
+        crate::i18n::filter_title(self, library)
     }
 }
 
@@ -714,35 +694,6 @@ impl Library {
     }
 }
 
-pub fn item_type_label(item_type: &str) -> &'static str {
-    match item_type {
-        "journalArticle" => "Journal Article",
-        "conferencePaper" => "Conference Paper",
-        "book" => "Book",
-        "bookSection" => "Book Section",
-        "thesis" => "Thesis",
-        "report" => "Report",
-        "preprint" => "Preprint",
-        "webpage" => "Web Page",
-        "blogPost" => "Blog Post",
-        "manuscript" => "Manuscript",
-        "newspaperArticle" => "Newspaper",
-        "magazineArticle" => "Magazine",
-        "dataset" => "Dataset",
-        "presentation" => "Presentation",
-        "patent" => "Patent",
-        "statute" => "Statute",
-        "note" => "Note",
-        "attachment" => "Attachment",
-        "letter" => "Letter",
-        "interview" => "Interview",
-        "film" => "Film",
-        "artwork" => "Artwork",
-        "software" => "Software",
-        _ => "Item",
-    }
-}
-
 pub fn year_from_date(date: &str) -> Option<i32> {
     let bytes = date.as_bytes();
     let mut index = 0;
@@ -759,24 +710,7 @@ pub fn year_from_date(date: &str) -> Option<i32> {
 }
 
 pub fn friendly_date(raw: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    if raw.len() >= 10 {
-        let year = &raw[0..4];
-        let month = raw[5..7].parse::<usize>().ok();
-        let day = raw[8..10].parse::<u32>().ok();
-        if let (Some(month), Some(day)) = (month, day) {
-            if (1..=12).contains(&month) {
-                return format!("{} {}, {}", MONTHS[month - 1], day, year);
-            }
-        }
-    }
-    if raw.is_empty() {
-        "—".to_string()
-    } else {
-        raw.to_string()
-    }
+    crate::i18n::format_date(raw)
 }
 
 pub fn humanize_field(field: &str) -> String {
@@ -794,7 +728,7 @@ pub fn humanize_field(field: &str) -> String {
     output
 }
 
-/// Zotero notes are HTML fragments. Convert them to readable plain text while
+/// Notes are stored as HTML fragments. Convert them to readable plain text while
 /// keeping paragraph boundaries, which is enough for the preview pane.
 pub fn strip_html(input: &str) -> String {
     let mut text = String::with_capacity(input.len());
@@ -893,7 +827,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_years_from_zotero_dates() {
+    fn parses_years_from_dates() {
         assert_eq!(year_from_date("2017-06-12"), Some(2017));
         assert_eq!(year_from_date("2023-05-01 2023-05-01"), Some(2023));
         assert_eq!(year_from_date("n.d."), None);
@@ -910,7 +844,7 @@ mod tests {
 
     #[test]
     fn demo_library_search_finds_lora() {
-        let library = crate::data::demo::load("test".to_string());
+        let library = crate::data::demo::load();
         let matches = library.filtered_indices(&ViewFilter::All, "lora", SortMode::Title);
         let titles: Vec<&str> = matches
             .iter()
@@ -922,7 +856,7 @@ mod tests {
 
     #[test]
     fn demo_library_filters_by_collection_and_tag() {
-        let library = crate::data::demo::load("test".to_string());
+        let library = crate::data::demo::load();
         let collection = library
             .collections
             .iter()

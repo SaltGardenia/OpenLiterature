@@ -10,12 +10,12 @@ use crate::data::model::{
 
 const DEMO_JSON: &str = include_str!("../../assets/demo/library.json");
 
-/// Build the in-memory library used when no Zotero database is available.
+/// Build the in-memory library used when no local database is available.
 ///
-/// The data goes through the exact same `Library` model as a real Zotero
-/// library. A handful of small PDFs are generated in the temp directory so
-/// attachment rows are not dead ends in the preview.
-pub fn load(reason: String) -> Library {
+/// The data goes through the exact same `Library` model as a real library. A
+/// handful of small PDFs are generated in the temp directory so attachment
+/// rows are not dead ends in the preview.
+pub fn load() -> Library {
     let file: DemoLibraryFile = serde_json::from_str(DEMO_JSON).unwrap_or_else(|error| {
         eprintln!("failed to parse bundled demo library: {error}");
         DemoLibraryFile::default()
@@ -67,7 +67,7 @@ pub fn load(reason: String) -> Library {
             .enumerate()
             .map(|(note_index, text)| Note {
                 id: id * 1000 + 500 + note_index as i64,
-                title: format!("Note {}", note_index + 1),
+                title: crate::i18n::note_title(note_index),
                 text,
                 html: String::new(),
             })
@@ -125,7 +125,7 @@ pub fn load(reason: String) -> Library {
         items,
         collections,
         tags: Vec::new(),
-        source: LibrarySource::Demo { reason },
+        source: LibrarySource::Demo,
         stats: Default::default(),
     }
     .finish()
@@ -256,7 +256,7 @@ fn placeholder_item() -> Item {
         id: 1,
         key: "demo-placeholder".to_string(),
         item_type: "journalArticle".to_string(),
-        title: "Add a Zotero library to get started".to_string(),
+        title: "添加本地书库以开始使用".to_string(),
         creators: vec![Creator {
             first_name: "Open".to_string(),
             last_name: "Literature".to_string(),
@@ -266,9 +266,9 @@ fn placeholder_item() -> Item {
         date: "2026".to_string(),
         publication: "OpenLiterature".to_string(),
         abstract_note:
-            "Set ZOTERO_DATA_DIR or run with --zotero-data <path> to load a local Zotero database."
+            "使用 --library <路径> 指定本地书库数据库，或把 library.sqlite 放入应用数据目录。"
                 .to_string(),
-        tags: vec!["Zotero".to_string()],
+        tags: vec!["本地书库".to_string()],
         date_added: "2026-01-01 00:00:00".to_string(),
         date_modified: "2026-01-01 00:00:00".to_string(),
         ..Item::default()

@@ -15,7 +15,7 @@ pub fn section_label(text: &str) -> Div {
         .text_size(px(9.5))
         .font_family(theme::MONO)
         .font_weight(theme::medium())
-        .text_color(rgb(theme::FAINT))
+        .text_color(rgb(theme::colors().faint))
         .child(text.to_uppercase())
 }
 
@@ -27,11 +27,11 @@ pub fn keycap(text: &str) -> Div {
         .items_center()
         .rounded(px(3.))
         .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::PANEL))
+        .border_color(rgb(theme::colors().border))
+        .bg(rgb(theme::colors().panel))
         .text_size(px(9.))
         .font_family(theme::MONO)
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::colors().muted))
         .child(text.to_string())
 }
 
@@ -42,9 +42,9 @@ pub fn chip(text: &str, color: u32) -> Div {
         .flex()
         .items_center()
         .rounded(px(4.))
-        .bg(rgb(theme::ELEVATED))
+        .bg(rgb(theme::colors().elevated))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::colors().border))
         .text_size(px(10.))
         .text_color(rgb(color))
         .child(text.to_string())
@@ -55,5 +55,8 @@ pub fn dot(color: u32) -> Div {
 }
 
 pub fn divider() -> Div {
-    div().h(px(1.)).w_full().bg(rgb(theme::BORDER_SOFT))
+    div()
+        .h(px(1.))
+        .w_full()
+        .bg(rgb(theme::colors().border_soft))
 }

@@ -11,7 +11,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, prelude::*, px, relative, rgb, rgba, size,
+    fill, prelude::*, px, relative, rgb, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -549,7 +549,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            let placeholder_color: gpui::Hsla = rgb(theme::MUTED).into();
+            let placeholder_color: gpui::Hsla = rgb(theme::colors().muted).into();
             (input.placeholder.clone(), placeholder_color)
         } else {
             (content, style.color)
@@ -620,7 +620,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x6ea8fe33),
+                    theme::accent().opacity(0.22),
                 )),
                 None,
             )

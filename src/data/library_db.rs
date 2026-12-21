@@ -13,119 +13,87 @@ use crate::data::model::{
     strip_html, truncate_chars,
 };
 
-const ZOTERO_DB: &str = "zotero.sqlite";
+const LIBRARY_DB: &str = "library.sqlite";
 
-/// Find a Zotero data directory. An explicit path wins; then the
-/// `ZOTERO_DATA_DIR` environment variable, then the standard locations and the
-/// `dataDir` preference in any local Zotero profile.
+/// Find the library database. An explicit file or directory wins; then the
+/// `OPENLITERATURE_LIBRARY` environment variable, then the default data
+/// folders used by the application.
 pub fn locate(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit {
-        return resolve_data_dir(path);
+        return resolve_database(path);
     }
 
-    if let Ok(value) = std::env::var("ZOTERO_DATA_DIR") {
-        if let Some(path) = resolve_data_dir(Path::new(&value)) {
+    if let Ok(value) = std::env::var("OPENLITERATURE_LIBRARY") {
+        if let Some(path) = resolve_database(Path::new(&value)) {
             return Some(path);
         }
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Zotero"));
-        candidates.push(home.join("Documents").join("Zotero"));
-        candidates.push(home.join("OneDrive").join("Zotero"));
+    if let Some(data_dir) = dirs::data_dir() {
+        candidates.push(data_dir.join("OpenLiterature").join(LIBRARY_DB));
+    }
+    if let Some(documents) = dirs::document_dir() {
+        candidates.push(documents.join("OpenLiterature").join(LIBRARY_DB));
+    }
+    if let Ok(current) = std::env::current_dir() {
+        candidates.push(current.join(LIBRARY_DB));
     }
 
-    if let Some(config) = dirs::config_dir() {
-        let profiles = config.join("Zotero").join("Zotero").join("Profiles");
-        if let Ok(entries) = fs::read_dir(&profiles) {
-            for entry in entries.flatten() {
-                let prefs = entry.path().join("prefs.js");
-                if let Some(path) = prefs_data_dir(&prefs) {
-                    candidates.push(path);
-                }
-            }
-        }
-    }
-
-    candidates
-        .into_iter()
-        .find(|path| path.join(ZOTERO_DB).is_file())
+    candidates.into_iter().find(|path| path.is_file())
 }
 
-fn resolve_data_dir(path: &Path) -> Option<PathBuf> {
+fn resolve_database(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
-        if path.file_name().and_then(|name| name.to_str()) == Some(ZOTERO_DB) {
-            return path.parent().map(Path::to_path_buf);
-        }
-        return None;
+        return Some(path.to_path_buf());
     }
-    if path.join(ZOTERO_DB).is_file() {
-        Some(path.to_path_buf())
-    } else {
-        None
-    }
+    let candidate = path.join(LIBRARY_DB);
+    candidate.is_file().then_some(candidate)
 }
 
-fn prefs_data_dir(prefs: &Path) -> Option<PathBuf> {
-    let contents = fs::read_to_string(prefs).ok()?;
-    for line in contents.lines() {
-        if !line.contains("extensions.zotero.dataDir") {
-            continue;
-        }
-        let (_, rest) = line.split_once(',')?;
-        let rest = rest.trim();
-        let rest = rest.strip_prefix('"')?;
-        let end = rest.rfind("\");").or_else(|| rest.rfind("\")"))?;
-        let encoded = &rest[..end];
-        let decoded = encoded.replace("\\\\", "\\").replace("\\\"", "\"");
-        let candidate = PathBuf::from(decoded);
-        if candidate.join(ZOTERO_DB).is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-pub fn load(data_dir: &Path) -> Result<Library> {
-    let database = data_dir.join(ZOTERO_DB);
+pub fn load(database: &Path) -> Result<Library> {
     if !database.is_file() {
         return Err(anyhow!(
-            "Zotero database not found at {}",
+            "library database not found at {}",
             database.display()
         ));
     }
+    let data_dir = database.parent().unwrap_or_else(|| Path::new("."));
 
-    match load_once(&database, data_dir) {
+    match load_once(database, data_dir) {
         Ok(library) => Ok(library),
         Err(first_error) => {
-            // Zotero keeps the database open in WAL mode. A read-only
-            // connection usually works, but if a writer holds an exclusive
-            // lock we take a consistent-enough snapshot and query that.
+            // The database may be held open in WAL mode by another process. A
+            // read-only connection usually works, but if a writer holds an
+            // exclusive lock we take a consistent-enough snapshot and query it.
             let temp = tempfile::tempdir().context("creating a temporary database copy")?;
+            let file_name = database
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(LIBRARY_DB);
             for suffix in ["", "-wal", "-shm"] {
                 let source = PathBuf::from(format!("{}{suffix}", database.display()));
                 if source.is_file() {
-                    let file_name = format!("{ZOTERO_DB}{suffix}");
-                    fs::copy(&source, temp.path().join(file_name))
+                    let target = temp.path().join(format!("{file_name}{suffix}"));
+                    fs::copy(&source, target)
                         .with_context(|| format!("copying {}", source.display()))?;
                 }
             }
-            let copied = temp.path().join(ZOTERO_DB);
+            let copied = temp.path().join(file_name);
             load_once(&copied, data_dir)
                 .map(|mut library| {
-                    if let LibrarySource::Zotero {
+                    if let LibrarySource::Local {
                         database: source_database,
                         ..
                     } = &mut library.source
                     {
-                        *source_database = database.clone();
+                        *source_database = database.to_path_buf();
                     }
                     library
                 })
                 .map_err(|second_error| {
                     anyhow!(
-                        "could not read the Zotero database ({first_error}); the snapshot copy also failed ({second_error})"
+                        "could not read the library database ({first_error}); the snapshot copy also failed ({second_error})"
                     )
                 })
         }
@@ -417,7 +385,7 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
         items: all_items,
         collections,
         tags: Vec::new(),
-        source: LibrarySource::Zotero {
+        source: LibrarySource::Local {
             data_dir: data_dir.to_path_buf(),
             database: database.to_path_buf(),
         },
@@ -472,9 +440,9 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn loads_a_minimal_zotero_library() {
+    fn loads_a_minimal_library() {
         let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join(ZOTERO_DB);
+        let database = dir.path().join(LIBRARY_DB);
         let connection = Connection::open(&database).unwrap();
         connection
             .execute_batch(
@@ -555,7 +523,7 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let library = load(dir.path()).unwrap();
+        let library = load(&database).unwrap();
         assert_eq!(library.items.len(), 1);
         assert_eq!(library.stats.items, 1);
         let item = &library.items[0];
