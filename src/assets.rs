@@ -1,0 +1,55 @@
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{App, AssetSource, SharedString};
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let bytes: &'static [u8] = match path {
+            "icons/book-open.svg" => include_bytes!("../assets/icons/book-open.svg"),
+            "icons/library.svg" => include_bytes!("../assets/icons/library.svg"),
+            "icons/clock.svg" => include_bytes!("../assets/icons/clock.svg"),
+            "icons/paperclip.svg" => include_bytes!("../assets/icons/paperclip.svg"),
+            "icons/folder.svg" => include_bytes!("../assets/icons/folder.svg"),
+            "icons/folder-open.svg" => include_bytes!("../assets/icons/folder-open.svg"),
+            "icons/tag.svg" => include_bytes!("../assets/icons/tag.svg"),
+            "icons/search.svg" => include_bytes!("../assets/icons/search.svg"),
+            "icons/refresh.svg" => include_bytes!("../assets/icons/refresh.svg"),
+            "icons/panel-left.svg" => include_bytes!("../assets/icons/panel-left.svg"),
+            "icons/panel-right.svg" => include_bytes!("../assets/icons/panel-right.svg"),
+            "icons/chevron-right.svg" => include_bytes!("../assets/icons/chevron-right.svg"),
+            "icons/chevron-down.svg" => include_bytes!("../assets/icons/chevron-down.svg"),
+            "icons/file-text.svg" => include_bytes!("../assets/icons/file-text.svg"),
+            "icons/file.svg" => include_bytes!("../assets/icons/file.svg"),
+            "icons/external-link.svg" => include_bytes!("../assets/icons/external-link.svg"),
+            "icons/copy.svg" => include_bytes!("../assets/icons/copy.svg"),
+            "icons/command.svg" => include_bytes!("../assets/icons/command.svg"),
+            "icons/x.svg" => include_bytes!("../assets/icons/x.svg"),
+            "icons/arrow-up.svg" => include_bytes!("../assets/icons/arrow-up.svg"),
+            "icons/arrow-down.svg" => include_bytes!("../assets/icons/arrow-down.svg"),
+            "icons/check.svg" => include_bytes!("../assets/icons/check.svg"),
+            "icons/database.svg" => include_bytes!("../assets/icons/database.svg"),
+            "icons/info.svg" => include_bytes!("../assets/icons/info.svg"),
+            _ => return Ok(None),
+        };
+        Ok(Some(Cow::Borrowed(bytes)))
+    }
+
+    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+pub fn load_fonts(cx: &App) -> Result<()> {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Lilex-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Lilex-Bold.ttf")),
+    ];
+    cx.text_system().add_fonts(fonts)?;
+    Ok(())
+}
