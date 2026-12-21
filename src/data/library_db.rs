@@ -756,7 +756,7 @@ pub fn create_manual_item(root: &Path, title: &str) -> Result<(String, PathBuf)>
     Ok((key, folder))
 }
 
-fn current_date_string() -> String {
+pub(crate) fn current_date_string() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let days = SystemTime::now()
@@ -950,6 +950,313 @@ fn field_or_insert(
         params![value],
     )?;
     Ok(transaction.last_insert_rowid())
+}
+
+/// Editable metadata for an existing item.
+#[derive(Clone, Debug, Default)]
+pub struct ItemFields {
+    pub item_type: String,
+    pub title: String,
+    pub creators: Vec<(String, String)>,
+    pub date: String,
+    pub publication: String,
+    pub volume: String,
+    pub issue: String,
+    pub pages: String,
+    pub doi: String,
+    pub url: String,
+    pub isbn: String,
+    pub issn: String,
+    pub publisher: String,
+    pub language: String,
+    pub abstract_note: String,
+    pub tags: Vec<String>,
+}
+
+impl ItemFields {
+    pub fn from_item(item: &Item) -> Self {
+        Self {
+            item_type: item.item_type.clone(),
+            title: item.title.clone(),
+            creators: item
+                .creators
+                .iter()
+                .map(|creator| (creator.first_name.clone(), creator.last_name.clone()))
+                .collect(),
+            date: item.date.clone(),
+            publication: item.publication.clone(),
+            volume: item.volume.clone(),
+            issue: item.issue.clone(),
+            pages: item.pages.clone(),
+            doi: item.doi.clone(),
+            url: item.url.clone(),
+            isbn: item.isbn.clone(),
+            issn: item.issn.clone(),
+            publisher: item.publisher.clone(),
+            language: item.language.clone(),
+            abstract_note: item.abstract_note.clone(),
+            tags: item.tags.clone(),
+        }
+    }
+}
+
+/// Rewrite an item's metadata both in the SQLite index and in metadata.json.
+pub fn update_item(root: &Path, item_id: i64, key: &str, fields: &ItemFields) -> Result<()> {
+    let database = root.join(LIBRARY_DB);
+    let mut connection = Connection::open(&database)
+        .with_context(|| format!("opening {} for writing", database.display()))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+
+    let type_id = field_or_insert(
+        &transaction,
+        "itemTypes",
+        "itemTypeID",
+        "typeName",
+        &fields.item_type,
+    )?;
+    transaction.execute(
+        "UPDATE items SET itemTypeID = ?1, dateModified = datetime('now') WHERE itemID = ?2",
+        params![type_id, item_id],
+    )?;
+
+    transaction.execute("DELETE FROM itemData WHERE itemID = ?1", params![item_id])?;
+    let values: [(&str, &str); 13] = [
+        ("title", &fields.title),
+        ("abstractNote", &fields.abstract_note),
+        ("date", &fields.date),
+        ("publicationTitle", &fields.publication),
+        ("volume", &fields.volume),
+        ("issue", &fields.issue),
+        ("pages", &fields.pages),
+        ("DOI", &fields.doi),
+        ("url", &fields.url),
+        ("ISBN", &fields.isbn),
+        ("ISSN", &fields.issn),
+        ("publisher", &fields.publisher),
+        ("language", &fields.language),
+    ];
+    for (name, value) in values {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let field_id = field_or_insert(&transaction, "fields", "fieldID", "fieldName", name)?;
+        transaction.execute(
+            "INSERT INTO itemDataValues (value) VALUES (?1)",
+            params![value],
+        )?;
+        let value_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT OR REPLACE INTO itemData (itemID, fieldID, valueID) VALUES (?1, ?2, ?3)",
+            params![item_id, field_id, value_id],
+        )?;
+    }
+
+    transaction.execute(
+        "DELETE FROM itemCreators WHERE itemID = ?1",
+        params![item_id],
+    )?;
+    let author_type: i64 = transaction.query_row(
+        "SELECT creatorTypeID FROM creatorTypes WHERE creatorType = 'author'",
+        [],
+        |row| row.get(0),
+    )?;
+    for (order, (first, last)) in fields.creators.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO creators (firstName, lastName, fieldMode) VALUES (?1, ?2, 0)",
+            params![first, last],
+        )?;
+        let creator_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT INTO itemCreators (itemID, creatorID, creatorTypeID, orderIndex) VALUES (?1, ?2, ?3, ?4)",
+            params![item_id, creator_id, author_type, order as i64],
+        )?;
+    }
+
+    transaction.execute("DELETE FROM itemTags WHERE itemID = ?1", params![item_id])?;
+    for tag in &fields.tags {
+        if tag.trim().is_empty() {
+            continue;
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+            params![tag],
+        )?;
+        let tag_id: i64 = transaction.query_row(
+            "SELECT tagID FROM tags WHERE name = ?1",
+            params![tag],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO itemTags (itemID, tagID, type) VALUES (?1, ?2, 0)",
+            params![item_id, tag_id],
+        )?;
+    }
+    transaction.commit()?;
+    drop(connection);
+
+    write_item_metadata(root, key, fields)
+}
+
+fn write_item_metadata(root: &Path, key: &str, fields: &ItemFields) -> Result<()> {
+    let folder = root.join("items").join(key);
+    fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    let path = folder.join("metadata.json");
+    let mut metadata: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !metadata.is_object() {
+        metadata = serde_json::json!({});
+    }
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert("key".into(), key.into());
+        object.insert("type".into(), fields.item_type.clone().into());
+        object.insert("title".into(), fields.title.clone().into());
+        object.insert(
+            "creators".into(),
+            serde_json::json!(
+                fields
+                    .creators
+                    .iter()
+                    .map(|(first, last)| serde_json::json!({ "first": first, "last": last }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        object.insert("date".into(), fields.date.clone().into());
+        object.insert("publication".into(), fields.publication.clone().into());
+        object.insert("volume".into(), fields.volume.clone().into());
+        object.insert("issue".into(), fields.issue.clone().into());
+        object.insert("pages".into(), fields.pages.clone().into());
+        object.insert("doi".into(), fields.doi.clone().into());
+        object.insert("url".into(), fields.url.clone().into());
+        object.insert("isbn".into(), fields.isbn.clone().into());
+        object.insert("issn".into(), fields.issn.clone().into());
+        object.insert("publisher".into(), fields.publisher.clone().into());
+        object.insert("language".into(), fields.language.clone().into());
+        object.insert("abstract_note".into(), fields.abstract_note.clone().into());
+        object.insert("tags".into(), serde_json::json!(fields.tags));
+        object.entry("notes").or_insert_with(|| "notes.md".into());
+        object.entry("pdf").or_insert(serde_json::Value::Null);
+    }
+    fs::write(&path, serde_json::to_string_pretty(&metadata)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Delete an item's index rows and its on-disk folder.
+pub fn remove_item(root: &Path, item_id: i64, key: &str) -> Result<()> {
+    let database = root.join(LIBRARY_DB);
+    if database.is_file() {
+        let mut connection = Connection::open(&database)
+            .with_context(|| format!("opening {} for writing", database.display()))?;
+        connection.execute_batch(SCHEMA)?;
+        let transaction = connection.transaction()?;
+        let mut attachment_ids: Vec<i64> = Vec::new();
+        {
+            let mut statement = transaction
+                .prepare("SELECT itemID FROM itemAttachments WHERE parentItemID = ?1")?;
+            let rows = statement.query_map(params![item_id], |row| row.get(0))?;
+            for row in rows {
+                attachment_ids.push(row?);
+            }
+        }
+        for attachment_id in attachment_ids {
+            for table in ["itemData", "itemCreators", "itemTags"] {
+                transaction.execute(
+                    &format!("DELETE FROM {table} WHERE itemID = ?1"),
+                    params![attachment_id],
+                )?;
+            }
+            transaction.execute(
+                "DELETE FROM itemAttachments WHERE itemID = ?1",
+                params![attachment_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM items WHERE itemID = ?1",
+                params![attachment_id],
+            )?;
+        }
+        for table in ["itemData", "itemCreators", "itemTags"] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE itemID = ?1"),
+                params![item_id],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM itemAttachments WHERE parentItemID = ?1",
+            params![item_id],
+        )?;
+        transaction.execute("DELETE FROM items WHERE itemID = ?1", params![item_id])?;
+        transaction.commit()?;
+    }
+    let folder = root.join("items").join(key);
+    if folder.is_dir() {
+        fs::remove_dir_all(&folder).with_context(|| format!("removing {}", folder.display()))?;
+    }
+    Ok(())
+}
+
+/// Rename an item key in the index so a renamed folder stays attached.
+pub fn rename_item_key(root: &Path, old_key: &str, new_key: &str) -> Result<()> {
+    if old_key == new_key {
+        return Ok(());
+    }
+    let database = root.join(LIBRARY_DB);
+    if database.is_file() {
+        let mut connection = Connection::open(&database)
+            .with_context(|| format!("opening {} for writing", database.display()))?;
+        connection.execute_batch(SCHEMA)?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE items SET key = ?1 WHERE key = ?2",
+            params![new_key, old_key],
+        )?;
+        let old_attachment_key = format!("{old_key}-pdf");
+        let new_attachment_key = format!("{new_key}-pdf");
+        transaction.execute(
+            "UPDATE items SET key = ?1 WHERE key = ?2",
+            params![new_attachment_key, old_attachment_key],
+        )?;
+        let old_prefix = format!("items/{old_key}/");
+        let new_prefix = format!("items/{new_key}/");
+        transaction.execute(
+            "UPDATE itemAttachments SET path = ?1 || substr(path, ?2) WHERE path LIKE ?3",
+            params![
+                new_prefix,
+                old_prefix.len() as i64 + 1,
+                format!("{old_prefix}%")
+            ],
+        )?;
+        transaction.commit()?;
+    }
+    let metadata_path = root.join("items").join(new_key).join("metadata.json");
+    if let Ok(text) = fs::read_to_string(&metadata_path) {
+        if let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(object) = metadata.as_object_mut() {
+                object.insert("key".into(), new_key.into());
+                fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop the index row for a file removed from an item folder.
+pub fn remove_file_record(root: &Path, key: &str, relative: &str) -> Result<()> {
+    let database = root.join(LIBRARY_DB);
+    if !database.is_file() {
+        return Ok(());
+    }
+    let mut connection = Connection::open(&database)
+        .with_context(|| format!("opening {} for writing", database.display()))?;
+    connection.execute_batch(SCHEMA)?;
+    let stored = format!("items/{key}/{}", relative.replace('\\', "/"));
+    connection.execute(
+        "DELETE FROM itemAttachments WHERE path = ?1",
+        params![stored],
+    )?;
+    Ok(())
 }
 
 /// Attach on-disk notes and arbitrary files from each item's folder.

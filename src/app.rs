@@ -6,17 +6,17 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
-    FontWeight, KeyBinding, KeyDownEvent, PathPromptOptions, Render, ScrollHandle, ScrollStrategy,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, PathPromptOptions, Render,
+    ScrollHandle, ScrollStrategy, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 
 use crate::{
     assets, config,
     data::{
-        self,
+        self, library_db,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
     i18n::{self, item_type_label, tr},
@@ -24,6 +24,7 @@ use crate::{
     ui::{
         self,
         note_workspace::{NoteEvent, NoteWorkspace},
+        pdf_workspace::{PdfEvent, PdfWorkspace},
         text_input::TextInput,
     },
 };
@@ -293,13 +294,104 @@ enum PageKind {
     Library,
     Item(i64),
     Note { item_id: i64, path: PathBuf },
+    Pdf { item_id: i64, path: PathBuf },
+}
+
+enum TabContent {
+    Note {
+        entity: Entity<NoteWorkspace>,
+        subscription: gpui::Subscription,
+    },
+    Pdf {
+        entity: Entity<PdfWorkspace>,
+        subscription: gpui::Subscription,
+    },
 }
 
 struct Tab {
     id: u64,
     kind: PageKind,
-    note: Option<Entity<NoteWorkspace>>,
-    note_subscription: Option<gpui::Subscription>,
+    content: Option<TabContent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditField {
+    Title,
+    Authors,
+    ItemType,
+    Date,
+    Publication,
+    Volume,
+    Issue,
+    Pages,
+    Doi,
+    Url,
+    Publisher,
+    Language,
+    Tags,
+    Issn,
+    Isbn,
+    Abstract,
+}
+
+const ITEM_TYPE_CHOICES: &[&str] = &[
+    "journalArticle",
+    "conferencePaper",
+    "preprint",
+    "book",
+    "bookSection",
+    "thesis",
+    "report",
+    "dataset",
+    "webpage",
+    "manuscript",
+    "patent",
+    "note",
+];
+
+struct FieldEditor {
+    item_id: i64,
+    field: EditField,
+    input: Entity<TextInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineKind {
+    NewItem,
+    NewFolder,
+    NewFile,
+    Rename,
+}
+
+struct InlineEdit {
+    parent: PathBuf,
+    path: Option<PathBuf>,
+    kind: InlineKind,
+    input: Entity<TextInput>,
+}
+
+struct TreeMenu {
+    position: gpui::Point<gpui::Pixels>,
+    path: PathBuf,
+    is_dir: bool,
+    item_id: Option<i64>,
+    item_key: Option<String>,
+}
+
+struct MetadataFetch {
+    item_id: i64,
+    input: Entity<TextInput>,
+    busy: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct PendingDelete {
+    path: PathBuf,
+    is_dir: bool,
+    item_id: Option<i64>,
+    item_key: Option<String>,
+    item_folder: Option<PathBuf>,
 }
 
 struct FsDialog {
@@ -348,12 +440,57 @@ struct OpenLiterature {
     import_busy: bool,
     import_error: Option<String>,
     settings_open: bool,
+    field_editor: Option<FieldEditor>,
+    metadata_fetch: Option<MetadataFetch>,
+    pending_delete: Option<PendingDelete>,
+    inline_edit: Option<InlineEdit>,
+    tree_menu: Option<TreeMenu>,
+    quick_add_busy: bool,
+    settings_path_input: Entity<TextInput>,
+    settings_path_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteMode {
     Commands,
     QuickOpen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeAction {
+    Open,
+    NewItem,
+    NewFolder,
+    NewFile,
+    NewMarkdown,
+    Rename,
+    Delete,
+    Reveal,
+}
+
+#[derive(Clone)]
+struct TreeDrag {
+    path: PathBuf,
+}
+
+struct TreeDragChip {
+    label: String,
+}
+
+impl Render for TreeDragChip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .shadow_sm()
+            .text_size(px(10.5))
+            .text_color(rgb(theme::colors().text))
+            .child(self.label.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -558,11 +695,17 @@ impl OpenLiterature {
             TextInput::with_content(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"), "", cx)
         });
         let new_item_input = cx.new(|cx| TextInput::new(tr!("文献标题", "Paper title"), cx));
+        let settings_path_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("书库文件夹路径", "Library folder path"),
+                library_root.display().to_string(),
+                cx,
+            )
+        });
         let tabs = vec![Tab {
             id: 1,
             kind: PageKind::Library,
-            note: None,
-            note_subscription: None,
+            content: None,
         }];
         let mut expanded_dirs = HashSet::new();
         expanded_dirs.insert(library_root.clone());
@@ -636,6 +779,14 @@ impl OpenLiterature {
             import_busy: false,
             import_error: None,
             settings_open: false,
+            field_editor: None,
+            metadata_fetch: None,
+            pending_delete: None,
+            inline_edit: None,
+            tree_menu: None,
+            quick_add_busy: false,
+            settings_path_input,
+            settings_path_error: None,
         }
     }
 
@@ -659,8 +810,7 @@ impl OpenLiterature {
         self.tabs.push(Tab {
             id,
             kind: PageKind::Item(item_id),
-            note: None,
-            note_subscription: None,
+            content: None,
         });
         self.active_tab = Some(id);
         self.selected = Some(item_id);
@@ -684,8 +834,7 @@ impl OpenLiterature {
         self.tabs.push(Tab {
             id,
             kind: PageKind::Library,
-            note: None,
-            note_subscription: None,
+            content: None,
         });
         self.active_tab = Some(id);
         self.tab_scroll.scroll_to_bottom();
@@ -702,8 +851,7 @@ impl OpenLiterature {
             self.tabs.push(Tab {
                 id,
                 kind: PageKind::Home,
-                note: None,
-                note_subscription: None,
+                content: None,
             });
             self.active_tab = Some(id);
         }
@@ -803,13 +951,67 @@ impl OpenLiterature {
                 item_id,
                 path: note_path,
             },
-            note: Some(workspace.clone()),
-            note_subscription: Some(subscription),
+            content: Some(TabContent::Note {
+                entity: workspace,
+                subscription,
+            }),
         });
         self.active_tab = Some(id);
         self.search_menu_open = false;
         self.tab_scroll.scroll_to_bottom();
-        workspace.update(cx, |workspace, cx| workspace.ensure_pdf(cx));
+        cx.notify();
+    }
+
+    fn open_pdf_path(
+        &mut self,
+        item_id: i64,
+        pdf_path: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.kind
+                == PageKind::Pdf {
+                    item_id,
+                    path: pdf_path.clone(),
+                }
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), cx));
+        let subscription = cx.subscribe(&workspace, |this, workspace, event: &PdfEvent, cx| {
+            if matches!(event, PdfEvent::Closed) {
+                this.close_tab_for_pdf_entity(workspace.entity_id(), cx);
+            }
+        });
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Pdf {
+                item_id,
+                path: pdf_path,
+            },
+            content: Some(TabContent::Pdf {
+                entity: workspace,
+                subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        self.tab_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -833,10 +1035,12 @@ impl OpenLiterature {
             return;
         };
         let tab = self.tabs.remove(index);
-        if let Some(workspace) = &tab.note {
-            workspace.update(cx, |workspace, cx| workspace.save(cx));
+        match tab.content {
+            Some(TabContent::Note { entity, .. }) => {
+                entity.update(cx, |workspace, cx| workspace.save(cx));
+            }
+            Some(TabContent::Pdf { .. }) | None => {}
         }
-        drop(tab.note_subscription);
         if self.active_tab == Some(id) {
             self.active_tab = self
                 .tabs
@@ -849,9 +1053,22 @@ impl OpenLiterature {
 
     fn close_tab_for_note_entity(&mut self, entity_id: gpui::EntityId, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|tab| {
-            tab.note
-                .as_ref()
-                .is_some_and(|note| note.entity_id() == entity_id)
+            matches!(
+                &tab.content,
+                Some(TabContent::Note { entity, .. }) if entity.entity_id() == entity_id
+            )
+        }) {
+            let id = tab.id;
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn close_tab_for_pdf_entity(&mut self, entity_id: gpui::EntityId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.content,
+                Some(TabContent::Pdf { entity, .. }) if entity.entity_id() == entity_id
+            )
         }) {
             let id = tab.id;
             self.close_tab_inner(id, cx);
@@ -897,6 +1114,11 @@ impl OpenLiterature {
                     file_name.to_string()
                 }
             }
+            PageKind::Pdf { path, .. } => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "PDF".to_string()),
         }
     }
 
@@ -906,6 +1128,7 @@ impl OpenLiterature {
             PageKind::Library => "search",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
+            PageKind::Pdf { .. } => "file-text",
         }
     }
 
@@ -1706,10 +1929,819 @@ impl OpenLiterature {
         self.set_language(i18n::lang().next(), cx);
     }
 
+    fn start_field_edit(
+        &mut self,
+        item_id: i64,
+        field: EditField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.library.items.iter().find(|item| item.id == item_id) else {
+            return;
+        };
+        let value = field_value(item, field);
+        let placeholder = field_label(field);
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::with_content(placeholder, &value, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
+                })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.field_editor = Some(FieldEditor {
+            item_id,
+            field,
+            input,
+        });
+        if field != EditField::ItemType {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_field_edit(&mut self, cx: &mut Context<Self>) {
+        self.field_editor = None;
+        cx.notify();
+    }
+
+    fn submit_field_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.field_editor.take() else {
+            return;
+        };
+        let value = editor.input.read(cx).content().to_string();
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == editor.item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut fields = library_db::ItemFields::from_item(&item);
+        apply_field(&mut fields, editor.field, &value);
+        self.save_item_fields(editor.item_id, fields, cx);
+    }
+
+    fn save_item_fields(
+        &mut self,
+        item_id: i64,
+        fields: library_db::ItemFields,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        match library_db::update_item(&self.library_root, item_id, &item.key, &fields) {
+            Ok(()) => {
+                self.selected = Some(item_id);
+                self.reload(cx);
+                self.set_status(tr!("条目信息已保存", "Item metadata saved"), cx);
+            }
+            Err(error) => {
+                self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+            }
+        }
+    }
+
+    fn open_metadata_fetch(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.library.items.iter().find(|item| item.id == item_id) else {
+            return;
+        };
+        let seed = if !item.doi.is_empty() {
+            item.doi.clone()
+        } else if !item.url.is_empty() {
+            item.url.clone()
+        } else {
+            String::new()
+        };
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"),
+                &seed,
+                cx,
+            )
+            .on_submit(move |_, app| {
+                let _ = submit.update(app, |this, cx| this.submit_metadata_fetch(cx));
+            })
+            .on_cancel(move |_, app| {
+                let _ = cancel.update_in(app, |this, window, cx| {
+                    this.close_metadata_fetch(window, cx);
+                });
+            })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.metadata_fetch = Some(MetadataFetch {
+            item_id,
+            input,
+            busy: false,
+            error: None,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_metadata_fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.metadata_fetch.as_ref().is_some_and(|fetch| fetch.busy) {
+            return;
+        }
+        self.metadata_fetch = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn submit_metadata_fetch(&mut self, cx: &mut Context<Self>) {
+        let Some(fetch) = self.metadata_fetch.as_mut() else {
+            return;
+        };
+        if fetch.busy {
+            return;
+        }
+        let identifier = fetch.input.read(cx).content().trim().to_string();
+        if identifier.is_empty() {
+            fetch.error = Some(
+                tr!(
+                    "请输入 arXiv ID、DOI 或链接。",
+                    "Enter an arXiv ID, DOI or URL."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let item_id = fetch.item_id;
+        fetch.busy = true;
+        fetch.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { data::import::fetch_metadata(&identifier) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(fetch) = this.metadata_fetch.as_mut() {
+                    fetch.busy = false;
+                    if let Err(error) = &result {
+                        fetch.error = Some(format!("{error:#}"));
+                    }
+                }
+                if let Ok(metadata) = result {
+                    let Some(item) = this
+                        .library
+                        .items
+                        .iter()
+                        .find(|item| item.id == item_id)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let mut fields = library_db::ItemFields::from_item(&item);
+                    fields.item_type = metadata.item_type;
+                    fields.title = metadata.title;
+                    fields.creators = metadata.creators;
+                    fields.date = metadata.date;
+                    fields.publication = metadata.publication;
+                    fields.volume = metadata.volume;
+                    fields.issue = metadata.issue;
+                    fields.pages = metadata.pages;
+                    fields.doi = metadata.doi;
+                    fields.url = metadata.url;
+                    fields.publisher = metadata.publisher;
+                    fields.abstract_note = metadata.abstract_note;
+                    if !metadata.tags.is_empty() {
+                        fields.tags = metadata.tags;
+                    }
+                    this.metadata_fetch = None;
+                    this.save_item_fields(item_id, fields, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn create_item_note(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let path = next_markdown_path(&item.folder);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(error) = fs::write(&path, format!("# {}\n\n", item.title)) {
+            self.set_status(format!("{}: {error}", tr!("创建失败", "Create failed")), cx);
+            return;
+        }
+        self.reload(cx);
+        self.open_note_path(item_id, path, window, cx);
+    }
+
+    fn request_delete(&mut self, pending: PendingDelete, cx: &mut Context<Self>) {
+        self.pending_delete = Some(pending);
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.pending_delete = None;
+        cx.notify();
+    }
+
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        let result = if let (Some(item_id), Some(key)) = (pending.item_id, &pending.item_key) {
+            library_db::remove_item(&self.library_root, item_id, key)
+        } else if pending.is_dir {
+            fs::remove_dir_all(&pending.path).map_err(|error| anyhow::anyhow!("删除失败：{error}"))
+        } else {
+            fs::remove_file(&pending.path).map_err(|error| anyhow::anyhow!("删除失败：{error}"))
+        };
+        if let Err(error) = result {
+            self.set_status(format!("{error:#}"), cx);
+            cx.notify();
+            return;
+        }
+        if pending.item_id.is_none() {
+            if let (Some(key), Some(folder)) = (&pending.item_key, &pending.item_folder) {
+                let relative = pending
+                    .path
+                    .strip_prefix(folder)
+                    .unwrap_or(&pending.path)
+                    .display()
+                    .to_string();
+                let _ = library_db::remove_file_record(&self.library_root, key, &relative);
+            }
+        }
+        if let Some(item_id) = pending.item_id {
+            self.close_tabs_for_item(item_id, cx);
+        }
+        self.close_tabs_for_path(&pending.path, cx);
+        self.reload(cx);
+        self.set_status(tr!("已删除", "Deleted"), cx);
+    }
+
+    fn close_tabs_for_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| match &tab.kind {
+                PageKind::Item(id) => *id == item_id,
+                PageKind::Note { item_id: id, .. } | PageKind::Pdf { item_id: id, .. } => {
+                    *id == item_id
+                }
+                _ => false,
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn close_tabs_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| match &tab.kind {
+                PageKind::Note { path: open, .. } | PageKind::Pdf { path: open, .. } => {
+                    open == path || open.starts_with(path)
+                }
+                _ => false,
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn start_inline_create(
+        &mut self,
+        kind: InlineKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = match kind {
+            InlineKind::NewItem => {
+                let items = self.library_root.join("items");
+                let _ = fs::create_dir_all(&items);
+                items
+            }
+            InlineKind::NewFolder | InlineKind::NewFile => {
+                if self.selected_dir.is_dir() {
+                    self.selected_dir.clone()
+                } else {
+                    self.library_root.clone()
+                }
+            }
+            InlineKind::Rename => return,
+        };
+        let placeholder = match kind {
+            InlineKind::NewItem => tr!("文献标题", "Paper title"),
+            InlineKind::NewFolder => tr!("文件夹名称", "Folder name"),
+            InlineKind::NewFile => tr!("文件名（如 notes.md）", "File name (e.g. notes.md)"),
+            InlineKind::Rename => tr!("新名称", "New name"),
+        };
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::new(placeholder, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
+                })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.expanded_dirs.insert(parent.clone());
+        self.inline_edit = Some(InlineEdit {
+            parent,
+            path: None,
+            kind,
+            input,
+        });
+        self.tree_menu = None;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn start_inline_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::with_content(tr!("新名称", "New name"), &name, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
+                })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.expanded_dirs.insert(parent.clone());
+        self.inline_edit = Some(InlineEdit {
+            parent,
+            path: Some(path),
+            kind: InlineKind::Rename,
+            input,
+        });
+        self.tree_menu = None;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
+        self.inline_edit = None;
+        cx.notify();
+    }
+
+    fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_edit.as_ref() else {
+            return;
+        };
+        let kind = edit.kind;
+        let parent = edit.parent.clone();
+        let path = edit.path.clone();
+        let name = edit.input.read(cx).content().trim().to_string();
+        if name.is_empty() {
+            self.set_status(tr!("请输入名称。", "Enter a name."), cx);
+            return;
+        }
+        if kind != InlineKind::NewItem
+            && name
+                .chars()
+                .any(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            self.set_status(
+                tr!(
+                    "名称不能包含路径分隔符或特殊字符。",
+                    "The name cannot contain a path separator or special characters."
+                ),
+                cx,
+            );
+            return;
+        }
+
+        if kind == InlineKind::Rename {
+            let Some(old_path) = path else {
+                return;
+            };
+            let new_path = parent.join(&name);
+            if old_path == new_path {
+                self.inline_edit = None;
+                cx.notify();
+                return;
+            }
+            if new_path.exists() {
+                self.set_status(
+                    tr!(
+                        "同名文件或文件夹已存在。",
+                        "A file or folder with this name already exists."
+                    ),
+                    cx,
+                );
+                return;
+            }
+            let is_item = old_path.join("metadata.json").is_file();
+            let old_key = old_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            let new_key = new_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            if let Err(error) = fs::rename(&old_path, &new_path) {
+                self.set_status(format!("{error}"), cx);
+                return;
+            }
+            if is_item {
+                let _ = library_db::rename_item_key(&self.library_root, &old_key, &new_key);
+                self.close_tabs_for_path(&old_path, cx);
+                self.reload(cx);
+                if let Some(item) = self
+                    .library
+                    .items
+                    .iter()
+                    .find(|item| item.folder == new_path)
+                    .map(|item| item.id)
+                {
+                    self.selected = Some(item);
+                }
+            } else {
+                self.close_tabs_for_path(&old_path, cx);
+                self.reload(cx);
+            }
+            if self.selected_dir == old_path || self.selected_dir.starts_with(&old_path) {
+                self.selected_dir = new_path.clone();
+            }
+            self.inline_edit = None;
+            self.set_status(tr!("已重命名", "Renamed"), cx);
+            return;
+        }
+
+        let target = parent.join(&name);
+        if target.exists() {
+            self.set_status(
+                tr!(
+                    "同名文件或文件夹已存在。",
+                    "A file or folder with this name already exists."
+                ),
+                cx,
+            );
+            return;
+        }
+        let result = match kind {
+            InlineKind::NewItem => {
+                library_db::create_manual_item(&self.library_root, &name).map(|(_, folder)| folder)
+            }
+            InlineKind::NewFolder => fs::create_dir_all(&target)
+                .map(|_| target.clone())
+                .map_err(|error| anyhow::anyhow!("{error}")),
+            InlineKind::NewFile => {
+                let open = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target);
+                match open {
+                    Ok(_) => {
+                        if target
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                        {
+                            let _ = fs::write(&target, format!("# {}\n\n", name));
+                        }
+                        Ok(target.clone())
+                    }
+                    Err(error) => Err(anyhow::anyhow!("{error}")),
+                }
+            }
+            InlineKind::Rename => unreachable!(),
+        };
+
+        match result {
+            Ok(created) => {
+                self.inline_edit = None;
+                self.expanded_dirs.insert(parent.clone());
+                self.selected_dir = if created.is_dir() {
+                    created.clone()
+                } else {
+                    parent.clone()
+                };
+                self.reload(cx);
+                if kind == InlineKind::NewItem {
+                    if let Some(item) = self
+                        .library
+                        .items
+                        .iter()
+                        .find(|item| item.folder == created)
+                        .map(|item| item.id)
+                    {
+                        self.selected = Some(item);
+                        self.open_item_tab(item, cx);
+                    }
+                }
+                self.set_status(
+                    if i18n::is_zh() {
+                        format!("已创建 {name}")
+                    } else {
+                        format!("Created {name}")
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+            }
+        }
+    }
+
+    fn open_tree_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        path: PathBuf,
+        is_dir: bool,
+        item_id: Option<i64>,
+        item_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_menu = Some(TreeMenu {
+            position,
+            path,
+            is_dir,
+            item_id,
+            item_key,
+        });
+        cx.notify();
+    }
+
+    fn close_tree_menu(&mut self, cx: &mut Context<Self>) {
+        self.tree_menu = None;
+        cx.notify();
+    }
+
+    fn move_tree_path(&mut self, source: PathBuf, target: PathBuf, cx: &mut Context<Self>) {
+        if !source.exists() || !target.is_dir() {
+            return;
+        }
+        if source == target || target.starts_with(&source) {
+            return;
+        }
+        if source.join("metadata.json").is_file() {
+            self.set_status(
+                tr!(
+                    "条目文件夹不能移动，请在条目页中管理文件。",
+                    "Item folders cannot be moved; manage their files from the item page."
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(name) = source.file_name().map(ToOwned::to_owned) else {
+            return;
+        };
+        let destination = target.join(name);
+        if destination.exists() {
+            self.set_status(
+                tr!(
+                    "目标位置已有同名文件。",
+                    "A file with this name already exists there."
+                ),
+                cx,
+            );
+            return;
+        }
+        match fs::rename(&source, &destination) {
+            Ok(()) => {
+                self.close_tabs_for_path(&source, cx);
+                self.selected_dir = target.clone();
+                self.expanded_dirs.insert(target);
+                self.reload(cx);
+                self.set_status(tr!("已移动", "Moved"), cx);
+            }
+            Err(error) => {
+                self.set_status(format!("{error}"), cx);
+            }
+        }
+    }
+
+    fn quick_add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let pdfs: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        if pdfs.is_empty() {
+            self.set_status(tr!("请选择 PDF 文件。", "Please choose PDF files."), cx);
+            return;
+        }
+        if self.quick_add_busy {
+            return;
+        }
+        let root = self.library_root.clone();
+        self.quick_add_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    pdfs.into_iter()
+                        .map(|path| data::import::import_local_pdf(&root, &path))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.quick_add_busy = false;
+                let mut last_folder = None;
+                let mut errors = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(summary) => last_folder = Some(summary.folder),
+                        Err(error) => errors.push(format!("{error:#}")),
+                    }
+                }
+                this.reload(cx);
+                if let Some(folder) = last_folder {
+                    if let Some(item) = this
+                        .library
+                        .items
+                        .iter()
+                        .find(|item| item.folder == folder)
+                        .map(|item| item.id)
+                    {
+                        this.selected = Some(item);
+                        this.open_item_tab(item, cx);
+                    }
+                }
+                if let Some(error) = errors.first() {
+                    this.set_status(error.clone(), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_pdfs(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr!("选择 PDF 文件", "Choose PDF files").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.quick_add_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn browse_settings_library(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("选择书库文件夹", "Choose a library folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.first() {
+                    let path = path.display().to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings_path_input
+                            .update(cx, |input, cx| input.replace_content(path, cx));
+                        this.settings_path_error = None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_settings_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_path_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.settings_path_error =
+                Some(tr!("请输入书库文件夹路径。", "Enter a library folder path.").to_string());
+            cx.notify();
+            return;
+        }
+        let path = PathBuf::from(raw);
+        if let Err(error) = fs::create_dir_all(&path) {
+            self.settings_path_error = Some(format!("{error}"));
+            cx.notify();
+            return;
+        }
+        let loaded = data::load(Some(&path), false);
+        if !matches!(loaded.library.source, LibrarySource::Local { .. }) {
+            self.settings_path_error = Some(
+                tr!(
+                    "无法打开该文件夹作为书库。",
+                    "This folder could not be opened as a library."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+        if let Err(error) = config::save_library_root(&path) {
+            self.settings_path_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.library_root = path.clone();
+        self.library = loaded.library;
+        self.notice = loaded.notice;
+        self.startup.demo = false;
+        self.startup.library = None;
+        self.startup.add = None;
+        self.query.clear();
+        self.filter = ViewFilter::All;
+        self.selected = None;
+        self.expanded_dirs.clear();
+        let items = path.join("items");
+        self.expanded_dirs.insert(path.clone());
+        if items.is_dir() {
+            self.expanded_dirs.insert(items.clone());
+        }
+        self.selected_dir = items;
+        self.settings_path_error = None;
+        self.settings_open = false;
+        self.onboarding = false;
+        self.search_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        self.ensure_library_tab(cx);
+        self.refilter(cx);
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.set_status(tr!("已切换书库文件夹", "Library folder switched"), cx);
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.import_open = false;
         self.palette = None;
+        self.settings_path_error = None;
+        let path = self.library_root.display().to_string();
+        self.settings_path_input
+            .update(cx, |input, cx| input.replace_content(path, cx));
         let focus = self.focus_handle.clone();
         window.focus(&focus, cx);
         cx.notify();
@@ -1900,17 +2932,10 @@ impl OpenLiterature {
             CommandAction::OpenDataFolder => self.open_data_folder(cx),
             CommandAction::OpenSettings => self.open_settings(window, cx),
             CommandAction::OpenImport => self.open_import(window, cx),
-            CommandAction::OpenNote => self.open_note_for_selected(window, cx),
+            CommandAction::OpenNote => self.toggle_or_open_note(window, cx),
             CommandAction::SaveNote => {
-                if let Some(active) = self.active_tab {
-                    if let Some(workspace) = self
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.id == active)
-                        .and_then(|tab| tab.note.clone())
-                    {
-                        workspace.update(cx, |workspace, cx| workspace.save(cx));
-                    }
+                if let Some(workspace) = self.active_note() {
+                    workspace.update(cx, |workspace, cx| workspace.save(cx));
                 }
             }
             CommandAction::NewItem => self.open_new_item(window, cx),
@@ -2051,19 +3076,30 @@ impl OpenLiterature {
     }
 
     fn open_note_action(&mut self, _: &OpenNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_or_open_note(window, cx);
+    }
+
+    fn toggle_or_open_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.active_note() {
+            workspace.update(cx, |workspace, cx| workspace.toggle_mode(cx));
+            return;
+        }
         self.open_note_for_selected(window, cx);
     }
 
-    fn save_note_action(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.active_tab else {
-            return;
-        };
-        let Some(workspace) = self
-            .tabs
+    fn active_note(&self) -> Option<Entity<NoteWorkspace>> {
+        let active = self.active_tab?;
+        self.tabs
             .iter()
             .find(|tab| tab.id == active)
-            .and_then(|tab| tab.note.clone())
-        else {
+            .and_then(|tab| match &tab.content {
+                Some(TabContent::Note { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+    }
+
+    fn save_note_action(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.active_note() else {
             return;
         };
         workspace.update(cx, |workspace, cx| workspace.save(cx));
@@ -2092,6 +3128,16 @@ impl OpenLiterature {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_menu.is_some() {
+            self.tree_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.inline_edit.is_some() {
+            self.inline_edit = None;
+            cx.notify();
+            return;
+        }
         if self.search_menu_open {
             self.search_menu_open = false;
             cx.notify();
@@ -2262,7 +3308,10 @@ impl OpenLiterature {
         let workspaces: Vec<_> = self
             .tabs
             .iter()
-            .filter_map(|tab| tab.note.clone())
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Note { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
             .collect();
         for workspace in workspaces {
             workspace.update(cx, |workspace, cx| workspace.save(cx));
@@ -2351,6 +3400,15 @@ impl Render for OpenLiterature {
         }
         if self.fs_dialog.is_some() {
             root = root.child(self.render_fs_dialog(cx));
+        }
+        if self.metadata_fetch.is_some() {
+            root = root.child(self.render_metadata_fetch(cx));
+        }
+        if self.pending_delete.is_some() {
+            root = root.child(self.render_delete_confirm(cx));
+        }
+        if self.tree_menu.is_some() {
+            root = root.child(self.render_tree_menu(cx));
         }
         if self.settings_open {
             root = root.child(self.render_settings_dialog(cx));
@@ -2515,30 +3573,6 @@ impl OpenLiterature {
                     .pr(px(8.))
                     .child(
                         div()
-                            .id("add-paper")
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px(px(9.))
-                            .rounded_sm()
-                            .bg(rgb(theme::colors().accent))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_item(window, cx);
-                            }))
-                            .child(ui::icon("plus", 11., theme::colors().bg))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().bg))
-                                    .child(tr!("新建文献", "New paper")),
-                            ),
-                    )
-                    .child(
-                        div()
                             .h(px(24.))
                             .flex()
                             .items_center()
@@ -2591,7 +3625,7 @@ impl OpenLiterature {
                     ))
                     .child(self.icon_button(
                         "toggle-details",
-                        "sparkles",
+                        "panel-right",
                         self.show_details,
                         cx,
                         |this, _, _, cx| {
@@ -2634,6 +3668,198 @@ impl OpenLiterature {
             ))
     }
 
+    fn run_tree_action(
+        &mut self,
+        action: TreeAction,
+        path: PathBuf,
+        is_dir: bool,
+        item_id: Option<i64>,
+        item_key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TreeAction::Open => {
+                if let Some(item_id) = item_id {
+                    self.open_item_tab(item_id, cx);
+                } else if is_dir {
+                    self.selected_dir = path.clone();
+                    self.expanded_dirs.insert(path);
+                    cx.notify();
+                } else {
+                    cx.open_with_system(&path);
+                }
+            }
+            TreeAction::NewItem => {
+                self.selected_dir = path;
+                self.start_inline_create(InlineKind::NewItem, window, cx);
+            }
+            TreeAction::NewFolder => {
+                self.selected_dir = path;
+                self.start_inline_create(InlineKind::NewFolder, window, cx);
+            }
+            TreeAction::NewFile => {
+                self.selected_dir = path;
+                self.start_inline_create(InlineKind::NewFile, window, cx);
+            }
+            TreeAction::NewMarkdown => {
+                if let Some(item_id) = item_id {
+                    self.create_item_note(item_id, window, cx);
+                }
+            }
+            TreeAction::Rename => {
+                self.start_inline_rename(path, window, cx);
+            }
+            TreeAction::Delete => {
+                self.request_delete(
+                    PendingDelete {
+                        path: path.clone(),
+                        is_dir,
+                        item_id,
+                        item_key,
+                        item_folder: item_id.map(|_| path),
+                    },
+                    cx,
+                );
+            }
+            TreeAction::Reveal => {
+                cx.open_with_system(&path);
+            }
+        }
+    }
+
+    fn render_tree_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.tree_menu else {
+            return div();
+        };
+        let is_dir = menu.is_dir;
+        let item_id = menu.item_id;
+        let mut entries: Vec<(TreeAction, &'static str, &'static str, bool)> = Vec::new();
+        entries.push((TreeAction::Open, "folder-open", tr!("打开", "Open"), false));
+        if is_dir && item_id.is_some() {
+            entries.push((
+                TreeAction::NewMarkdown,
+                "file-plus",
+                tr!("新建 Markdown", "New Markdown"),
+                false,
+            ));
+        }
+        if is_dir && item_id.is_none() {
+            entries.push((
+                TreeAction::NewItem,
+                "plus",
+                tr!("新建文献", "New paper"),
+                false,
+            ));
+            entries.push((
+                TreeAction::NewFolder,
+                "folder-plus",
+                tr!("新建文件夹", "New folder"),
+                false,
+            ));
+            entries.push((
+                TreeAction::NewFile,
+                "file-plus",
+                tr!("新建文件", "New file"),
+                false,
+            ));
+        }
+        entries.push((TreeAction::Rename, "pencil", tr!("重命名", "Rename"), false));
+        entries.push((TreeAction::Delete, "trash", tr!("删除", "Delete"), true));
+        entries.push((
+            TreeAction::Reveal,
+            "external-link",
+            tr!("在资源管理器中显示", "Show in Explorer"),
+            false,
+        ));
+
+        let mut panel = div()
+            .id("tree-menu")
+            .occlude()
+            .absolute()
+            .left(menu.position.x)
+            .top(menu.position.y)
+            .w(px(196.))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg();
+        for (index, (action, icon, label, danger)) in entries.into_iter().enumerate() {
+            let path = menu.path.clone();
+            let key = menu.item_key.clone();
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("tree-menu-item", index))
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tree_menu = None;
+                        this.run_tree_action(
+                            action,
+                            path.clone(),
+                            is_dir,
+                            item_id,
+                            key.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(ui::icon(
+                        icon,
+                        12.,
+                        if danger {
+                            theme::colors().red
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(if danger {
+                                theme::colors().red
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.tree_menu = None;
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("tree-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| this.close_tree_menu(cx))),
+            )
+            .child(panel)
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let mut rows: Vec<AnyElement> = Vec::new();
         self.collect_folder_rows(&self.library_root, 0, &mut rows, cx);
@@ -2654,21 +3880,21 @@ impl OpenLiterature {
                 "plus",
                 false,
                 cx,
-                |this, _, window, cx| this.open_new_item(window, cx),
+                |this, _, window, cx| this.start_inline_create(InlineKind::NewItem, window, cx),
             ))
             .child(self.icon_button(
                 "sidebar-new-folder",
                 "folder-plus",
                 false,
                 cx,
-                |this, _, window, cx| this.open_fs_dialog(true, window, cx),
+                |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
             ))
             .child(self.icon_button(
                 "sidebar-new-file",
                 "file-plus",
                 false,
                 cx,
-                |this, _, window, cx| this.open_fs_dialog(false, window, cx),
+                |this, _, window, cx| this.start_inline_create(InlineKind::NewFile, window, cx),
             ))
             .child(
                 self.icon_button("sidebar-refresh", "refresh", false, cx, |this, _, _, cx| {
@@ -2685,76 +3911,159 @@ impl OpenLiterature {
             .to_string();
         let root_expanded = self.expanded_dirs.contains(&self.library_root);
         let root_selected = self.selected_dir == self.library_root;
+        let root_path = self.library_root.clone();
+        let root_menu = self.library_root.clone();
+        let mut root_row = div()
+            .id("tree-root")
+            .h(px(26.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(6.))
+            .rounded_sm()
+            .bg(if root_selected {
+                rgb(theme::colors().active)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+            .on_drop(cx.listener({
+                let target = root_path.clone();
+                move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.selected_dir = this.library_root.clone();
+                if !this.expanded_dirs.remove(&this.library_root) {
+                    this.expanded_dirs.insert(this.library_root.clone());
+                }
+                this.tree_menu = None;
+                cx.notify();
+            }))
+            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.open_tree_menu(event.position(), root_menu.clone(), true, None, None, cx);
+            }))
+            .child(ui::icon(
+                if root_expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().faint,
+            ))
+            .child(ui::icon(
+                if root_expanded {
+                    "folder-open"
+                } else {
+                    "folder"
+                },
+                13.,
+                theme::colors().accent,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(root_name),
+            );
         let mut tree = div()
             .id("sidebar-tree-scroll")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .p(px(6.))
-            .child(
-                div()
-                    .id("tree-root")
-                    .h(px(26.))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px(px(6.))
-                    .rounded_sm()
-                    .bg(if root_selected {
-                        rgb(theme::colors().active)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selected_dir = this.library_root.clone();
-                        if !this.expanded_dirs.remove(&this.library_root) {
-                            this.expanded_dirs.insert(this.library_root.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(ui::icon(
-                        if root_expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        9.,
-                        theme::colors().faint,
-                    ))
-                    .child(ui::icon(
-                        if root_expanded {
-                            "folder-open"
-                        } else {
-                            "folder"
-                        },
-                        13.,
-                        theme::colors().accent,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(11.5))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(root_name),
-                    ),
-            );
+            .child(root_row);
         if root_expanded {
+            if self.inline_edit.as_ref().is_some_and(|edit| {
+                edit.parent == self.library_root && edit.kind != InlineKind::Rename
+            }) {
+                tree = tree.child(self.render_inline_row(0, cx));
+            }
             for row in rows {
                 tree = tree.child(row);
             }
         }
 
-        let source_color = if self.library.source.is_demo() {
-            theme::colors().yellow
-        } else {
-            theme::colors().green
-        };
+        let mut quick = div()
+            .id("sidebar-quick-add")
+            .h(px(58.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .border_t_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().panel))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_pdfs(cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.quick_add_paths(paths.paths().to_vec(), cx);
+            }))
+            .child(
+                div()
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().selection))
+                    .child(ui::icon(
+                        if self.quick_add_busy {
+                            "refresh"
+                        } else {
+                            "download"
+                        },
+                        15.,
+                        theme::colors().accent,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(if self.quick_add_busy {
+                                tr!("正在导入 PDF…", "Importing PDF…")
+                            } else {
+                                tr!("快速添加 PDF", "Quick add PDF")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "点击选择，或把 PDF 拖到这里",
+                                "CLICK TO CHOOSE OR DROP A PDF"
+                            )),
+                    ),
+            )
+            .child(ui::icon("plus", 12., theme::colors().faint));
+
         div()
             .w(theme::SIDEBAR_W)
             .h_full()
@@ -2765,44 +4074,90 @@ impl OpenLiterature {
             .border_color(rgb(theme::colors().border))
             .child(header)
             .child(tree)
+            .child(quick)
+    }
+
+    fn render_inline_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(edit) = &self.inline_edit else {
+            return div().into_any_element();
+        };
+        let input = edit.input.clone();
+        let icon = match edit.kind {
+            InlineKind::NewItem => "plus",
+            InlineKind::NewFolder => "folder-plus",
+            InlineKind::NewFile => "file-plus",
+            InlineKind::Rename => {
+                if edit.path.as_ref().is_some_and(|path| path.is_dir()) {
+                    "folder"
+                } else {
+                    "file"
+                }
+            }
+        };
+        div()
+            .id("tree-inline-row")
+            .h(px(25.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6. + depth as f32 * 12.))
+            .pr(px(6.))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.commit_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(ui::icon(icon, 12., theme::colors().accent))
             .child(
                 div()
-                    .id("sidebar-source")
-                    .h(px(44.))
+                    .h(px(22.))
+                    .flex_1()
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(theme::colors().border))
+                    .px(px(6.))
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .child(input),
+            )
+            .child(
+                div()
+                    .id("tree-inline-confirm")
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_data_folder(cx)))
-                    .child(ui::dot(source_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme::colors().text))
-                                    .child(self.library.source.label()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(8.5))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(self.library.source.detail()),
-                            ),
-                    )
-                    .child(ui::icon("database", 13., theme::colors().faint)),
+                    .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edit(cx)))
+                    .child(ui::icon("check", 10., theme::colors().accent)),
             )
+            .child(
+                div()
+                    .id("tree-inline-cancel")
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_inline_edit(cx)))
+                    .child(ui::icon("x", 9., theme::colors().faint)),
+            )
+            .into_any_element()
     }
 
     fn collect_folder_rows(
@@ -2818,35 +4173,48 @@ impl OpenLiterature {
         let mut children: Vec<PathBuf> = read_dir
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
+            .filter(|path| path.is_dir() || path.is_file())
             .filter(|path| {
-                !path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with('.'))
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    return false;
+                };
+                if name.starts_with('.') {
+                    return false;
+                }
+                if path.is_file()
+                    && (name == "metadata.json"
+                        || name.ends_with(".sqlite")
+                        || name.ends_with(".sqlite-wal")
+                        || name.ends_with(".sqlite-shm"))
+                {
+                    return false;
+                }
+                true
             })
             .collect();
         children.sort_by(|a, b| {
-            a.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase()
-                .cmp(
-                    &b.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_lowercase(),
-                )
+            let a_dir = a.is_dir();
+            let b_dir = b.is_dir();
+            b_dir.cmp(&a_dir).then_with(|| {
+                a.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(
+                        &b.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase(),
+                    )
+            })
         });
 
         for child in children {
-            let is_item = child.join("metadata.json").is_file();
-            let item_id = self
-                .library
-                .items
-                .iter()
-                .find(|item| item.folder == child)
-                .map(|item| item.id);
+            let is_dir = child.is_dir();
+            let is_item = is_dir && child.join("metadata.json").is_file();
+            let item = self.library.items.iter().find(|item| item.folder == child);
+            let item_id = item.map(|item| item.id);
+            let item_key = item.map(|item| item.key.clone());
             let active_item = item_id.is_some_and(|id| {
                 self.selected == Some(id)
                     || self.active_tab.is_some_and(|tab_id| {
@@ -2856,16 +4224,28 @@ impl OpenLiterature {
                         })
                     })
             });
-            let expanded = !is_item && self.expanded_dirs.contains(&child);
+            let expanded = is_dir && !is_item && self.expanded_dirs.contains(&child);
             let name = child
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or("folder")
+                .unwrap_or("file")
                 .to_string();
             let selected = self.selected_dir == child;
+            let name_for_click = name.clone();
             let row_path = child.clone();
             let toggle_path = child.clone();
             let row_id = format!("tree-{}", child.display());
+            let menu_path = child.clone();
+            let menu_item_id = item_id;
+            let menu_item_key = item_key.clone();
+            let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
+                edit.kind == InlineKind::Rename && edit.path.as_ref() == Some(&child)
+            });
+
+            if renaming {
+                rows.push(self.render_inline_row(depth, cx));
+                continue;
+            }
 
             let mut row = div()
                 .id(ElementId::Name(row_id.into()))
@@ -2879,54 +4259,139 @@ impl OpenLiterature {
                 .rounded_sm()
                 .bg(if active_item {
                     rgb(theme::colors().selection)
-                } else if selected {
+                } else if selected && is_dir {
                     rgb(theme::colors().active)
                 } else {
                     rgba(0x00000000)
                 })
                 .hover(|style| style.bg(rgb(theme::colors().hover)))
                 .cursor_pointer()
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.open_tree_menu(
+                        event.position(),
+                        menu_path.clone(),
+                        is_dir,
+                        menu_item_id,
+                        menu_item_key.clone(),
+                        cx,
+                    );
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_dir = row_path.clone();
+                    this.tree_menu = None;
                     if let Some(item_id) = item_id {
                         this.open_item_tab(item_id, cx);
-                    } else {
+                    } else if is_dir {
                         if !this.expanded_dirs.remove(&toggle_path) {
                             this.expanded_dirs.insert(toggle_path.clone());
                         }
                         cx.notify();
+                    } else {
+                        cx.open_with_system(&row_path);
+                        this.set_status(
+                            if i18n::is_zh() {
+                                format!("已打开 {name_for_click}")
+                            } else {
+                                format!("Opened {name_for_click}")
+                            },
+                            cx,
+                        );
                     }
                 }));
 
-            if is_item {
-                row = row.child(div().w(px(9.)));
+            if is_dir {
+                if !is_item {
+                    let drag_path = child.clone();
+                    row = row
+                        .drag_over::<TreeDrag>(|style, _, _, _| {
+                            style.bg(rgb(theme::colors().selection))
+                        })
+                        .on_drop(cx.listener({
+                            let target = child.clone();
+                            move |this, drag: &TreeDrag, _, cx| {
+                                cx.stop_propagation();
+                                this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                            }
+                        }))
+                        .on_drag(
+                            TreeDrag {
+                                path: drag_path.clone(),
+                            },
+                            move |drag, _, _, cx| {
+                                let label = drag
+                                    .path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("folder")
+                                    .to_string();
+                                cx.new(|_| TreeDragChip { label })
+                            },
+                        );
+                } else {
+                    row = row
+                        .drag_over::<TreeDrag>(|style, _, _, _| {
+                            style.bg(rgb(theme::colors().selection))
+                        })
+                        .on_drop(cx.listener({
+                            let target = child.clone();
+                            move |this, drag: &TreeDrag, _, cx| {
+                                cx.stop_propagation();
+                                this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                            }
+                        }));
+                }
             } else {
-                row = row.child(ui::icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
+                let drag_path = child.clone();
+                row = row.on_drag(
+                    TreeDrag {
+                        path: drag_path.clone(),
                     },
-                    9.,
-                    theme::colors().faint,
-                ));
+                    move |drag, _, _, cx| {
+                        let label = drag
+                            .path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        cx.new(|_| TreeDragChip { label })
+                    },
+                );
             }
+
+            if is_dir {
+                if !is_item {
+                    row = row.child(ui::icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        9.,
+                        theme::colors().faint,
+                    ));
+                } else {
+                    row = row.child(div().w(px(9.)));
+                }
+            } else {
+                row = row.child(div().w(px(9.)));
+            }
+            let icon_name = if is_item {
+                "file-text"
+            } else if is_dir {
+                if expanded { "folder-open" } else { "folder" }
+            } else {
+                "file-text"
+            };
             row = row
                 .child(ui::icon(
-                    if is_item {
-                        "file-text"
-                    } else if expanded {
-                        "folder-open"
-                    } else {
-                        "folder"
-                    },
+                    icon_name,
                     12.,
                     if active_item {
                         theme::colors().accent
-                    } else if is_item {
-                        theme::colors().muted
-                    } else {
+                    } else if is_dir {
                         theme::colors().faint
+                    } else {
+                        theme::colors().muted
                     },
                 ))
                 .child(
@@ -2944,7 +4409,14 @@ impl OpenLiterature {
                 );
             rows.push(row.into_any_element());
 
-            if expanded && !is_item {
+            if self
+                .inline_edit
+                .as_ref()
+                .is_some_and(|edit| edit.parent == child && edit.kind != InlineKind::Rename)
+            {
+                rows.push(self.render_inline_row(depth + 1, cx));
+            }
+            if expanded {
                 self.collect_folder_rows(&child, depth + 1, rows, cx);
             }
         }
@@ -2952,10 +4424,17 @@ impl OpenLiterature {
 
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let active = self.active_tab.and_then(|id| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| (tab.kind.clone(), tab.note.clone()))
+            self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
+                let note = match &tab.content {
+                    Some(TabContent::Note { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                let pdf = match &tab.content {
+                    Some(TabContent::Pdf { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                (tab.kind.clone(), note, pdf)
+            })
         });
         let mut workspace = div()
             .flex()
@@ -2966,18 +4445,28 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().bg));
         workspace = workspace.child(self.render_tab_bar(cx));
         let content: AnyElement = match active {
-            Some((PageKind::Home, _)) => self.render_home_page(cx).into_any_element(),
-            Some((PageKind::Library, _)) => self.render_library_page(window, cx).into_any_element(),
-            Some((PageKind::Item(item_id), _)) => self
+            Some((PageKind::Home, _, _)) => self.render_home_page(cx).into_any_element(),
+            Some((PageKind::Library, _, _)) => {
+                self.render_library_page(window, cx).into_any_element()
+            }
+            Some((PageKind::Item(item_id), _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
-            Some((PageKind::Note { .. }, Some(note))) => div()
+            Some((PageKind::Note { .. }, Some(note), _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
                 .h_full()
                 .child(note)
+                .into_any_element(),
+            Some((PageKind::Pdf { .. }, _, Some(pdf))) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(pdf)
                 .into_any_element(),
             _ => self.render_home_page(cx).into_any_element(),
         };
@@ -3125,236 +4614,7 @@ impl OpenLiterature {
             .flex_1()
             .min_h(px(0.))
             .h_full()
-            .child(self.render_search_facets(cx))
             .child(self.render_library_results(window, cx))
-    }
-
-    fn render_search_facets(&self, cx: &mut Context<Self>) -> Div {
-        let panel = div()
-            .w(px(196.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::colors().panel))
-            .border_r_1()
-            .border_color(rgb(theme::colors().border))
-            .child(
-                div()
-                    .h(px(38.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .child(ui::section_label(tr!("筛选", "FILTERS")))
-                    .child(
-                        div()
-                            .id("facet-reset")
-                            .text_size(px(9.))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgb(theme::colors().accent)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.query.clear();
-                                this.search_input
-                                    .update(cx, |input, cx| input.clear(window, cx));
-                                this.filter = ViewFilter::All;
-                                this.refilter(cx);
-                            }))
-                            .child(tr!("重置", "RESET")),
-                    ),
-            );
-
-        let mut scroll = div()
-            .id("search-facet-scroll")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .p(px(8.))
-            .flex()
-            .flex_col()
-            .gap_1();
-
-        if !self.query.trim().is_empty() {
-            scroll = scroll.child(
-                div()
-                    .mb(px(4.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().selection))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(ui::icon("search", 11., theme::colors().accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme::colors().text))
-                            .child(self.query.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("facet-clear-query")
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.query.clear();
-                                this.search_input
-                                    .update(cx, |input, cx| input.clear(window, cx));
-                                this.refilter(cx);
-                            }))
-                            .child(ui::icon("x", 9., theme::colors().muted)),
-                    ),
-            );
-        }
-
-        let facets = [
-            (
-                ViewFilter::All,
-                tr!("全部文献", "All Items").to_string(),
-                self.library.stats.items,
-            ),
-            (
-                ViewFilter::Recent,
-                tr!("最近添加", "Recently Added").to_string(),
-                self.library.stats.items.min(50),
-            ),
-            (
-                ViewFilter::WithPdf,
-                tr!("含 PDF", "With PDFs").to_string(),
-                self.library.stats.with_pdf,
-            ),
-            (
-                ViewFilter::Unfiled,
-                tr!("未分类", "Unfiled").to_string(),
-                self.library.stats.unfiled,
-            ),
-        ];
-        for (index, (filter, label, count)) in facets.into_iter().enumerate() {
-            let active = self.filter == filter;
-            let click_filter = filter.clone();
-            scroll = scroll.child(
-                div()
-                    .id(ElementId::named_usize("facet-row", index))
-                    .h(px(26.))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(8.))
-                    .rounded_sm()
-                    .bg(if active {
-                        rgb(theme::colors().active)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_filter(click_filter.clone(), cx);
-                    }))
-                    .child(div().w(px(2.)).h(px(13.)).bg(if active {
-                        rgb(theme::colors().accent)
-                    } else {
-                        rgba(0x00000000)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgb(if active {
-                                theme::colors().text_strong
-                            } else {
-                                theme::colors().text
-                            }))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(format_count(count)),
-                    ),
-            );
-        }
-
-        if !self.library.tags.is_empty() {
-            scroll = scroll.child(div().h(px(8.))).child(
-                div()
-                    .px(px(8.))
-                    .pb(px(4.))
-                    .child(ui::section_label(tr!("标签", "TAGS"))),
-            );
-            for (index, tag) in self.library.tags.iter().enumerate() {
-                let active = matches!(&self.filter, ViewFilter::Tag(name) if name == &tag.name);
-                let tag_name = tag.name.clone();
-                scroll = scroll.child(
-                    div()
-                        .id(ElementId::named_usize("facet-tag", index))
-                        .h(px(24.))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(8.))
-                        .rounded_sm()
-                        .bg(if active {
-                            rgb(theme::colors().active)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(|style| style.bg(rgb(theme::colors().hover)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_tag_filter(tag_name.clone(), cx);
-                        }))
-                        .child(ui::icon(
-                            "tag",
-                            10.,
-                            if active {
-                                theme::colors().accent
-                            } else {
-                                theme::colors().faint
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(rgb(if active {
-                                    theme::colors().text_strong
-                                } else {
-                                    theme::colors().muted
-                                }))
-                                .child(tag.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(8.5))
-                                .font_family(theme::MONO)
-                                .text_color(rgb(theme::colors().faint))
-                                .child(format_count(tag.count)),
-                        ),
-                );
-            }
-        }
-
-        panel.child(scroll)
     }
 
     fn render_library_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -3436,53 +4696,42 @@ impl OpenLiterature {
             head = head.child(clear_query);
         }
 
-        head = head
-            .child(
-                div()
-                    .id("sort-button")
-                    .h(px(24.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sort = this.sort.next();
-                        this.refilter(cx);
-                    }))
-                    .child(ui::icon(
-                        if self.sort == SortMode::Added {
-                            "arrow-down"
-                        } else {
-                            "arrow-up"
-                        },
-                        11.,
-                        theme::colors().muted,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().muted))
-                            .child(format!(
-                                "{} · {}",
-                                tr!("排序", "SORT"),
-                                self.sort.short_label().to_uppercase()
-                            )),
-                    ),
-            )
-            .child(self.icon_button(
-                "tab-toggle-details",
-                "sparkles",
-                self.show_details,
-                cx,
-                |this, _, _, cx| {
-                    this.show_details = !this.show_details;
-                    cx.notify();
-                },
-            ));
+        head = head.child(
+            div()
+                .id("sort-button")
+                .h(px(24.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sort = this.sort.next();
+                    this.refilter(cx);
+                }))
+                .child(ui::icon(
+                    if self.sort == SortMode::Added {
+                        "arrow-down"
+                    } else {
+                        "arrow-up"
+                    },
+                    11.,
+                    theme::colors().muted,
+                ))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(format!(
+                            "{} · {}",
+                            tr!("排序", "SORT"),
+                            self.sort.short_label().to_uppercase()
+                        )),
+                ),
+        );
 
         let mut results = div()
             .flex()
@@ -3876,6 +5125,7 @@ impl OpenLiterature {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_item(item_id, window, cx);
+                                    this.open_item_tab(item_id, cx);
                                 }))
                                 .child(div().w(px(3.)).h(px(20.)).rounded_sm().bg(rgb(type_color)))
                                 .child(
@@ -4019,6 +5269,193 @@ impl OpenLiterature {
             );
         }
         state
+    }
+
+    fn render_field_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.field_editor else {
+            return div().into_any_element();
+        };
+        if editor.field == EditField::ItemType {
+            return self.render_item_type_editor(editor.item_id, cx);
+        }
+        let input = editor.input.clone();
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().bg))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.submit_field_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_field_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(div().flex_1().min_w(px(0.)).child(input))
+            .child(
+                div()
+                    .id("field-save")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_field_edit(cx)))
+                    .child(ui::icon("check", 11., theme::colors().accent)),
+            )
+            .child(
+                div()
+                    .id("field-cancel")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
+                    .child(ui::icon("x", 10., theme::colors().muted)),
+            )
+            .into_any_element()
+    }
+
+    fn render_item_type_editor(&self, item_id: i64, cx: &mut Context<Self>) -> AnyElement {
+        let current = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| item.item_type.clone())
+            .unwrap_or_default();
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .p(px(3.))
+            .child(
+                div()
+                    .id("type-edit-cancel")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
+                    .child(ui::icon("x", 10., theme::colors().muted)),
+            );
+        for item_type in ITEM_TYPE_CHOICES {
+            let selected = current == *item_type;
+            let item_type = item_type.to_string();
+            let choice = item_type.clone();
+            chips = chips.child(
+                div()
+                    .id(ElementId::Name(format!("type-choice-{choice}").into()))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border
+                    }))
+                    .bg(rgb(if selected {
+                        theme::colors().selection
+                    } else {
+                        theme::colors().elevated
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_item_type(item_id, item_type.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(item_type_label(&choice)),
+                    ),
+            );
+        }
+        chips.into_any_element()
+    }
+
+    fn apply_item_type(&mut self, item_id: i64, item_type: String, cx: &mut Context<Self>) {
+        self.field_editor = None;
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        if item.item_type == item_type {
+            cx.notify();
+            return;
+        }
+        let mut fields = library_db::ItemFields::from_item(&item);
+        fields.item_type = item_type;
+        self.save_item_fields(item_id, fields, cx);
+    }
+
+    fn editable_field(
+        &self,
+        item_id: i64,
+        field: EditField,
+        inner: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self
+            .field_editor
+            .as_ref()
+            .is_some_and(|editor| editor.item_id == item_id && editor.field == field)
+        {
+            return self.render_field_editor(cx);
+        }
+        let field_id = format!("edit-{field:?}-{item_id}");
+        div()
+            .id(ElementId::Name(field_id.into()))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_field_edit(item_id, field, window, cx);
+            }))
+            .child(div().flex_1().min_w(px(0.)).child(inner))
+            .child(ui::icon("pencil", 10., theme::colors().faint))
+            .into_any_element()
     }
 
     fn render_item_page(
@@ -4195,19 +5632,29 @@ impl OpenLiterature {
                     .child(actions),
             )
             .child(
-                div()
-                    .text_size(px(24.))
-                    .line_height(px(30.))
-                    .font_weight(theme::semibold())
-                    .text_color(rgb(theme::colors().text_strong))
-                    .child(item.title.clone()),
+                self.editable_field(
+                    item_id,
+                    EditField::Title,
+                    div()
+                        .text_size(px(24.))
+                        .line_height(px(30.))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(item.title.clone()),
+                    cx,
+                ),
             )
             .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(rgb(theme::colors().text))
-                    .child(item.authors_line()),
+                self.editable_field(
+                    item_id,
+                    EditField::Authors,
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::colors().text))
+                        .child(item.authors_line()),
+                    cx,
+                ),
             );
 
         let editors = item.editors();
@@ -4230,14 +5677,26 @@ impl OpenLiterature {
         }
 
         let publication = item.publication_line();
-        if !publication.is_empty() {
-            inner = inner.child(
+        let publication_text = if publication.is_empty() {
+            tr!("添加来源", "Add publication").to_string()
+        } else {
+            publication
+        };
+        inner = inner.child(
+            self.editable_field(
+                item_id,
+                EditField::Publication,
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(theme::colors().muted))
-                    .child(publication),
-            );
-        }
+                    .text_color(rgb(if item.publication.is_empty() {
+                        theme::colors().faint
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .child(publication_text),
+                cx,
+            ),
+        );
 
         let mut links = div().flex().flex_wrap().gap_1();
         if !item.doi.is_empty() {
@@ -4318,6 +5777,31 @@ impl OpenLiterature {
                         .child(format_count(files.len())),
                 )
                 .child(div().flex_1())
+                .child(
+                    div()
+                        .id("item-new-note")
+                        .h(px(22.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.create_item_note(item_id, window, cx);
+                        }))
+                        .child(ui::icon("file-plus", 11., theme::colors().accent))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(tr!("新建 Markdown", "NEW MARKDOWN")),
+                        ),
+                )
                 .child(
                     div()
                         .id("item-folder-open-inline")
@@ -4415,7 +5899,7 @@ impl OpenLiterature {
                                     );
                                 }
                                 "pdf" => {
-                                    this.open_note_workspace(item_id, window, cx);
+                                    this.open_pdf_path(item_id, path_for_click.clone(), window, cx);
                                 }
                                 _ => {
                                     cx.open_with_system(&path_for_click);
@@ -4446,6 +5930,36 @@ impl OpenLiterature {
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(kind),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::named_usize("item-file-delete", index))
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().warning_bg)))
+                                .on_click(cx.listener({
+                                    let path = path.clone();
+                                    let key = item.key.clone();
+                                    let folder = item.folder.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.request_delete(
+                                            PendingDelete {
+                                                path: path.clone(),
+                                                is_dir: false,
+                                                item_id: None,
+                                                item_key: Some(key.clone()),
+                                                item_folder: Some(folder.clone()),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(ui::icon("trash", 11., theme::colors().faint)),
                         ),
                 );
             }
@@ -4455,92 +5969,213 @@ impl OpenLiterature {
             .child(ui::divider())
             .child(ui::section_label(tr!("摘要", "ABSTRACT")))
             .child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(18.))
-                    .text_color(rgb(if item.abstract_note.is_empty() {
-                        theme::colors().faint
-                    } else {
-                        theme::colors().text
-                    }))
-                    .child(if item.abstract_note.is_empty() {
-                        tr!("暂无摘要。", "No abstract available.").to_string()
-                    } else {
-                        item.abstract_note.clone()
-                    }),
+                self.editable_field(
+                    item_id,
+                    EditField::Abstract,
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(18.))
+                        .text_color(rgb(if item.abstract_note.is_empty() {
+                            theme::colors().faint
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(if item.abstract_note.is_empty() {
+                            tr!("暂无摘要，点击添加。", "No abstract. Click to add.").to_string()
+                        } else {
+                            item.abstract_note.clone()
+                        }),
+                    cx,
+                ),
             )
             .child(ui::divider())
-            .child(ui::section_label(tr!("元数据", "METADATA")));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("元数据", "METADATA")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("fetch-metadata")
+                            .h(px(22.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_metadata_fetch(item_id, window, cx);
+                            }))
+                            .child(ui::icon("download", 11., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("抓取元数据", "FETCH METADATA")),
+                            ),
+                    ),
+            );
 
-        let mut metadata: Vec<(String, String)> = Vec::new();
-        if !item.volume.is_empty() {
-            metadata.push((tr!("卷", "Volume").into(), item.volume.clone()));
-        }
-        if !item.issue.is_empty() {
-            metadata.push((tr!("期", "Issue").into(), item.issue.clone()));
-        }
-        if !item.pages.is_empty() {
-            metadata.push((tr!("页码", "Pages").into(), item.pages.clone()));
-        }
-        if !item.publisher.is_empty() {
-            metadata.push((tr!("出版社", "Publisher").into(), item.publisher.clone()));
-        }
-        if !item.issn.is_empty() {
-            metadata.push(("ISSN".into(), item.issn.clone()));
-        }
-        if !item.isbn.is_empty() {
-            metadata.push(("ISBN".into(), item.isbn.clone()));
-        }
-        if !item.language.is_empty() {
-            metadata.push((tr!("语言", "Language").into(), item.language.clone()));
-        }
-        if !item.date.is_empty() {
-            metadata.push((tr!("日期", "Date").into(), item.date.clone()));
-        }
-        if !item.key.is_empty() {
-            metadata.push((tr!("文献标识", "Item key").into(), item.key.clone()));
-        }
+        let mut metadata: Vec<(Option<EditField>, String, String)> = Vec::new();
         metadata.push((
+            Some(EditField::ItemType),
+            tr!("类型", "Type").into(),
+            item_type_label(&item.item_type).to_string(),
+        ));
+        metadata.push((
+            Some(EditField::Date),
+            tr!("日期", "Date").into(),
+            item.date.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Volume),
+            tr!("卷", "Volume").into(),
+            item.volume.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Issue),
+            tr!("期", "Issue").into(),
+            item.issue.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Pages),
+            tr!("页码", "Pages").into(),
+            item.pages.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Publication),
+            tr!("来源", "Publication").into(),
+            item.publication.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Publisher),
+            tr!("出版社", "Publisher").into(),
+            item.publisher.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Language),
+            tr!("语言", "Language").into(),
+            item.language.clone(),
+        ));
+        metadata.push((Some(EditField::Doi), "DOI".into(), item.doi.clone()));
+        metadata.push((Some(EditField::Url), "URL".into(), item.url.clone()));
+        metadata.push((
+            Some(EditField::Tags),
+            tr!("标签", "Tags").into(),
+            item.tags.join(", "),
+        ));
+        metadata.push((Some(EditField::Issn), "ISSN".into(), item.issn.clone()));
+        metadata.push((Some(EditField::Isbn), "ISBN".into(), item.isbn.clone()));
+        metadata.push((None, tr!("文献标识", "Item key").into(), item.key.clone()));
+        metadata.push((
+            None,
             tr!("文件夹", "Folder").into(),
             item.folder.display().to_string(),
         ));
         metadata.push((
+            None,
             tr!("添加时间", "Added").into(),
             friendly_date(&item.date_added),
         ));
         metadata.push((
+            None,
             tr!("修改时间", "Modified").into(),
             friendly_date(&item.date_modified),
         ));
         for (label, value) in &item.extra {
-            metadata.push((label.clone(), value.clone()));
+            metadata.push((None, label.clone(), value.clone()));
         }
 
         let mut meta_rows = div().flex().flex_col().gap_2();
-        for (label, value) in metadata {
-            meta_rows = meta_rows.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(96.))
-                            .flex_shrink_0()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(label.to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
-                            .text_color(rgb(theme::colors().text))
-                            .child(value),
-                    ),
-            );
+        for (field, label, value) in metadata {
+            let editing = field.is_some_and(|field| {
+                self.field_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.item_id == item_id && editor.field == field)
+            });
+            let label_element = div()
+                .w(px(96.))
+                .flex_shrink_0()
+                .text_size(px(8.5))
+                .font_family(theme::MONO)
+                .text_color(rgb(theme::colors().faint))
+                .child(label.to_uppercase());
+            if editing {
+                meta_rows = meta_rows.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(label_element)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.render_field_editor(cx)),
+                        ),
+                );
+                continue;
+            }
+            let empty = value.trim().is_empty();
+            let display = if empty {
+                tr!("—", "—").to_string()
+            } else {
+                value
+            };
+            let value_row = div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .line_height(px(15.))
+                        .text_color(rgb(if empty {
+                            theme::colors().faint
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(display),
+                );
+            if let Some(field) = field {
+                let field_id = format!("meta-field-{field:?}-{item_id}");
+                meta_rows = meta_rows.child(
+                    div()
+                        .id(ElementId::Name(field_id.into()))
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_field_edit(item_id, field, window, cx);
+                        }))
+                        .child(label_element)
+                        .child(value_row.child(ui::icon("pencil", 9., theme::colors().faint))),
+                );
+            } else {
+                meta_rows = meta_rows.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(label_element)
+                        .child(value_row),
+                );
+            }
         }
         inner = inner.child(meta_rows);
 
@@ -5049,6 +6684,387 @@ impl OpenLiterature {
             .child(panel)
     }
 
+    fn render_metadata_fetch(&self, cx: &mut Context<Self>) -> Div {
+        let Some(fetch) = &self.metadata_fetch else {
+            return div();
+        };
+        let item_title = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == fetch.item_id)
+            .map(|item| item.title.clone())
+            .unwrap_or_default();
+        let input = fetch.input.clone();
+        let busy = fetch.busy;
+        let mut panel = div()
+            .id("metadata-fetch-panel")
+            .occlude()
+            .mt(px(110.))
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("download", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("抓取元数据", "Fetch metadata")),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(if item_title.is_empty() {
+                                tr!(
+                                    "输入 arXiv ID、DOI 或论文链接，用抓取结果覆盖当前字段。",
+                                    "Enter an arXiv ID, DOI or paper URL to replace the current fields."
+                                )
+                                .to_string()
+                            } else {
+                                format!(
+                                    "{}「{}」",
+                                    tr!("为", "Fetch metadata for"),
+                                    item_title
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(input),
+                    )
+                    .child({
+                        let mut row = div().flex().items_center().gap_2();
+                        if let Some(error) = &fetch.error {
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().red))
+                                    .child(error.clone()),
+                            );
+                        } else {
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(if busy {
+                                        tr!("正在抓取…", "FETCHING…")
+                                    } else {
+                                        tr!("支持 arXiv ID、DOI 或链接", "ARXIV ID, DOI OR URL")
+                                    }),
+                            );
+                        }
+                        row.child(
+                            div()
+                                .id("metadata-fetch-cancel")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(theme::colors().border))
+                                .bg(rgb(theme::colors().panel_alt))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_metadata_fetch(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(tr!("取消", "Cancel")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("metadata-fetch-confirm")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(5.))
+                                .bg(if busy {
+                                    rgb(theme::colors().panel_alt)
+                                } else {
+                                    rgb(theme::colors().accent)
+                                })
+                                .cursor_pointer()
+                                .when(!busy, |element| {
+                                    element.hover(|style| style.opacity(0.9))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_metadata_fetch(cx);
+                                }))
+                                .child(ui::icon(
+                                    "download",
+                                    12.,
+                                    if busy {
+                                        theme::colors().muted
+                                    } else {
+                                        theme::colors().bg
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(theme::semibold())
+                                        .text_color(rgb(if busy {
+                                            theme::colors().muted
+                                        } else {
+                                            theme::colors().bg
+                                        }))
+                                        .child(if busy {
+                                            tr!("抓取中…", "Fetching…")
+                                        } else {
+                                            tr!("抓取", "Fetch")
+                                        }),
+                                ),
+                        )
+                    }),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("MetadataFetch")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.submit_metadata_fetch(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.close_metadata_fetch(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("metadata-fetch-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_metadata_fetch(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_delete_confirm(&self, cx: &mut Context<Self>) -> Div {
+        let Some(pending) = &self.pending_delete else {
+            return div();
+        };
+        let is_dir = pending.is_dir;
+        let display = pending.path.display().to_string();
+        let name = pending
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.confirm_delete(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_delete(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("delete-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
+            )
+            .child(
+                div()
+                    .id("delete-panel")
+                    .occlude()
+                    .mt(px(140.))
+                    .w(px(460.))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(theme::colors().elevated))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(46.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(ui::icon("trash", 14., theme::colors().red))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(if is_dir {
+                                        tr!("删除文件夹", "Delete folder")
+                                    } else {
+                                        tr!("删除文件", "Delete file")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p(px(18.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(format!("{}「{}」？", tr!("确定删除", "Delete"), name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(display),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().yellow))
+                                    .child(tr!("此操作不可撤销。", "This cannot be undone.")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("delete-cancel")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().border))
+                                            .bg(rgb(theme::colors().panel_alt))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_delete(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(tr!("取消", "Cancel")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("delete-confirm")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme::colors().warning_bg))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().warning_border))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_delete(cx);
+                                            }))
+                                            .child(ui::icon("trash", 12., theme::colors().red))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(theme::colors().red))
+                                                    .child(tr!("删除", "Delete")),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn render_fs_dialog(&self, cx: &mut Context<Self>) -> Div {
         let Some(dialog) = &self.fs_dialog else {
             return div();
@@ -5549,52 +7565,108 @@ impl OpenLiterature {
                             ),
                     )
                     .child(ui::divider())
-                    .child(ui::section_label(tr!("书库", "LIBRARY")))
+                    .child(ui::section_label(tr!("书库文件夹", "LIBRARY FOLDER")))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(6.))
-                            .bg(rgb(theme::colors().panel_alt))
-                            .border_1()
-                            .border_color(rgb(theme::colors().border_soft))
                             .child(ui::icon("folder-open", 14., theme::colors().muted))
                             .child(
                                 div()
+                                    .h(px(34.))
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().text))
-                                    .child(self.library_root.display().to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .px(px(9.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::colors().bg))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().accent))
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.apply_settings_library(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.settings_path_input.clone()),
                             )
                             .child(
                                 div()
-                                    .id("settings-open-folder")
-                                    .h(px(24.))
-                                    .px(px(8.))
+                                    .id("settings-browse-folder")
+                                    .h(px(34.))
+                                    .px(px(10.))
                                     .flex()
                                     .items_center()
-                                    .rounded_sm()
+                                    .gap_1()
+                                    .rounded(px(6.))
                                     .border_1()
                                     .border_color(rgb(theme::colors().border))
-                                    .bg(rgb(theme::colors().elevated))
+                                    .bg(rgb(theme::colors().panel_alt))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_data_folder(cx);
+                                        this.browse_settings_library(cx);
+                                    }))
+                                    .child(ui::icon("folder", 12., theme::colors().muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("浏览", "Browse")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-apply-folder")
+                                    .h(px(34.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::colors().accent))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_settings_library(window, cx);
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(theme::colors().text))
-                                            .child(tr!("打开文件夹", "Open folder")),
+                                            .text_size(px(10.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(tr!("应用", "Apply")),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(if self.settings_path_error.is_some() {
+                                theme::colors().red
+                            } else {
+                                theme::colors().faint
+                            }))
+                            .child(if let Some(error) = &self.settings_path_error {
+                                error.clone()
+                            } else {
+                                tr!(
+                                    "切换后会在新文件夹中创建或载入书库；当前打开的标签页会关闭。",
+                                    "Switching creates or opens a library there; open tabs will be closed."
+                                )
+                                .to_string()
+                            }),
                     )
                     .child(
                         div()
@@ -6199,6 +8271,118 @@ fn apply_windows_titlebar_theme(window: &Window) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_windows_titlebar_theme(_window: &Window) {}
+
+fn field_label(field: EditField) -> &'static str {
+    match field {
+        EditField::Title => tr!("标题", "Title"),
+        EditField::Authors => tr!("作者", "Authors"),
+        EditField::ItemType => tr!("类型", "Type"),
+        EditField::Date => tr!("日期", "Date"),
+        EditField::Publication => tr!("来源", "Publication"),
+        EditField::Volume => tr!("卷", "Volume"),
+        EditField::Issue => tr!("期", "Issue"),
+        EditField::Pages => tr!("页码", "Pages"),
+        EditField::Doi => "DOI",
+        EditField::Url => "URL",
+        EditField::Publisher => tr!("出版社", "Publisher"),
+        EditField::Language => tr!("语言", "Language"),
+        EditField::Tags => tr!("标签", "Tags"),
+        EditField::Issn => "ISSN",
+        EditField::Isbn => "ISBN",
+        EditField::Abstract => tr!("摘要", "Abstract"),
+    }
+}
+
+fn field_value(item: &Item, field: EditField) -> String {
+    match field {
+        EditField::Title => item.title.clone(),
+        EditField::Authors => item
+            .creators
+            .iter()
+            .map(|creator| {
+                if creator.first_name.is_empty() {
+                    creator.last_name.clone()
+                } else {
+                    format!("{} {}", creator.first_name, creator.last_name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        EditField::ItemType => item.item_type.clone(),
+        EditField::Date => item.date.clone(),
+        EditField::Publication => item.publication.clone(),
+        EditField::Volume => item.volume.clone(),
+        EditField::Issue => item.issue.clone(),
+        EditField::Pages => item.pages.clone(),
+        EditField::Doi => item.doi.clone(),
+        EditField::Url => item.url.clone(),
+        EditField::Publisher => item.publisher.clone(),
+        EditField::Language => item.language.clone(),
+        EditField::Tags => item.tags.join(", "),
+        EditField::Issn => item.issn.clone(),
+        EditField::Isbn => item.isbn.clone(),
+        EditField::Abstract => item.abstract_note.clone(),
+    }
+}
+
+fn apply_field(fields: &mut library_db::ItemFields, field: EditField, value: &str) {
+    let value = value.trim();
+    match field {
+        EditField::Title => fields.title = value.to_string(),
+        EditField::ItemType => fields.item_type = value.to_string(),
+        EditField::Authors => {
+            fields.creators = value
+                .split([',', ';', '，'])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(split_creator_name)
+                .collect()
+        }
+        EditField::Date => fields.date = value.to_string(),
+        EditField::Publication => fields.publication = value.to_string(),
+        EditField::Volume => fields.volume = value.to_string(),
+        EditField::Issue => fields.issue = value.to_string(),
+        EditField::Pages => fields.pages = value.to_string(),
+        EditField::Doi => fields.doi = value.to_string(),
+        EditField::Url => fields.url = value.to_string(),
+        EditField::Publisher => fields.publisher = value.to_string(),
+        EditField::Language => fields.language = value.to_string(),
+        EditField::Tags => {
+            fields.tags = value
+                .split([',', ';', '，'])
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+        EditField::Issn => fields.issn = value.to_string(),
+        EditField::Isbn => fields.isbn = value.to_string(),
+        EditField::Abstract => fields.abstract_note = value.to_string(),
+    }
+}
+
+fn split_creator_name(name: &str) -> (String, String) {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    match name.rsplit_once(' ') {
+        Some((first, last)) => (first.to_string(), last.to_string()),
+        None => (String::new(), name),
+    }
+}
+
+fn next_markdown_path(folder: &Path) -> PathBuf {
+    let base = folder.join("note.md");
+    if !base.exists() {
+        return base;
+    }
+    let mut index = 2;
+    loop {
+        let path = folder.join(format!("note-{index}.md"));
+        if !path.exists() {
+            return path;
+        }
+        index += 1;
+    }
+}
 
 fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
     fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {

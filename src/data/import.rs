@@ -161,6 +161,173 @@ pub fn import(root: &Path, raw_identifier: &str) -> Result<ImportSummary> {
     })
 }
 
+/// Metadata fetched for an existing item without downloading a PDF.
+#[derive(Clone, Debug, Default)]
+pub struct FetchedMetadata {
+    pub item_type: String,
+    pub title: String,
+    pub creators: Vec<(String, String)>,
+    pub date: String,
+    pub publication: String,
+    pub volume: String,
+    pub issue: String,
+    pub pages: String,
+    pub doi: String,
+    pub url: String,
+    pub publisher: String,
+    pub abstract_note: String,
+    pub tags: Vec<String>,
+}
+
+/// Fetch metadata for an arXiv ID, DOI or URL.
+pub fn fetch_metadata(raw_identifier: &str) -> Result<FetchedMetadata> {
+    let (identifier, value) = parse_identifier(raw_identifier)?;
+    let agent = http_agent();
+    let paper = match identifier {
+        Identifier::Arxiv => fetch_arxiv(&agent, &value)?,
+        Identifier::Doi => fetch_crossref(&agent, &value)?,
+    };
+    Ok(FetchedMetadata {
+        item_type: paper.item_type,
+        title: paper.title,
+        creators: paper.authors,
+        date: paper.date,
+        publication: paper.publication,
+        volume: paper.volume,
+        issue: paper.issue,
+        pages: paper.pages,
+        doi: paper.doi,
+        url: paper.url,
+        publisher: paper.publisher,
+        abstract_note: paper.abstract_note,
+        tags: paper.tags,
+    })
+}
+
+/// Create a new library item from a local PDF file.
+pub fn import_local_pdf(root: &Path, source: &Path) -> Result<ImportSummary> {
+    let data = fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+    if !data.starts_with(b"%PDF") {
+        bail!("该文件不是 PDF：{}", source.display());
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("paper")
+        .trim()
+        .to_string();
+    let title = if stem.is_empty() {
+        "未命名文献".to_string()
+    } else {
+        stem.replace(['_', '-'], " ")
+    };
+
+    library_db::ensure_library(root)?;
+    let base = {
+        let slug = slugify(&title);
+        if slug.is_empty() {
+            "local-pdf".to_string()
+        } else {
+            truncate(&slug, 64)
+        }
+    };
+    let mut key = base.clone();
+    let mut counter = 2;
+    while root.join("items").join(&key).exists() {
+        key = format!("{base}-{counter}");
+        counter += 1;
+    }
+
+    let folder = root.join("items").join(&key);
+    let images = folder.join("images");
+    fs::create_dir_all(&images).with_context(|| format!("creating {}", folder.display()))?;
+    let pdf_path = folder.join("paper.pdf");
+    fs::write(&pdf_path, &data).with_context(|| format!("writing {}", pdf_path.display()))?;
+
+    let mut cover = None;
+    let mut pdf_page_count = 0;
+    if let Ok((image, page_count)) = pdf::render_cover(&pdf_path, &images) {
+        cover = Some(image);
+        pdf_page_count = page_count;
+    }
+
+    let date = library_db::current_date_string();
+    let paper = Paper {
+        arxiv_id: None,
+        title: title.clone(),
+        authors: Vec::new(),
+        date: date.clone(),
+        publication: String::new(),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi: String::new(),
+        url: String::new(),
+        publisher: String::new(),
+        abstract_note: String::new(),
+        item_type: "manuscript".to_string(),
+        tags: Vec::new(),
+        pdf_url: String::new(),
+    };
+
+    let note = notes_template(&paper, cover.as_deref());
+    let note_path = folder.join("notes.md");
+    fs::write(&note_path, note).with_context(|| format!("writing {}", note_path.display()))?;
+    let metadata = serde_json::json!({
+        "key": key,
+        "type": "manuscript",
+        "title": title,
+        "creators": [],
+        "date": date,
+        "publication": "",
+        "volume": "",
+        "issue": "",
+        "pages": "",
+        "doi": "",
+        "url": "",
+        "publisher": "",
+        "abstract_note": "",
+        "tags": [],
+        "pdf": "paper.pdf",
+        "notes": "notes.md",
+    });
+    fs::write(
+        folder.join("metadata.json"),
+        serde_json::to_string_pretty(&metadata)?,
+    )
+    .with_context(|| format!("writing metadata for {key}"))?;
+
+    let record = library_db::NewItemRecord {
+        key: key.clone(),
+        item_type: "manuscript".to_string(),
+        title: title.clone(),
+        creators: Vec::new(),
+        date,
+        publication: String::new(),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi: String::new(),
+        url: String::new(),
+        isbn: String::new(),
+        issn: String::new(),
+        publisher: String::new(),
+        language: String::new(),
+        abstract_note: String::new(),
+        tags: Vec::new(),
+        pdf_relative_path: Some(format!("items/{key}/paper.pdf")),
+    };
+    library_db::add_item(root, &record)?;
+
+    Ok(ImportSummary {
+        key,
+        title,
+        folder,
+        pdf_path: Some(pdf_path),
+        page_count: pdf_page_count,
+    })
+}
+
 fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))

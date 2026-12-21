@@ -4,7 +4,7 @@
 //! operations and grapheme-aware cursor movement. The visual style is left to
 //! the caller: the input paints only its text, caret and selection.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
@@ -67,6 +67,8 @@ pub struct TextInput {
     last_layout: Option<gpui::ShapedLine>,
     last_bounds: Option<gpui::Bounds<Pixels>>,
     is_selecting: bool,
+    on_submit: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_cancel: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 impl TextInput {
@@ -81,7 +83,21 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            on_submit: None,
+            on_cancel: None,
         }
+    }
+
+    /// Run a callback when Enter is pressed inside this input.
+    pub fn on_submit(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_submit = Some(Rc::new(callback));
+        self
+    }
+
+    /// Run a callback when Escape is pressed inside this input.
+    pub fn on_cancel(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cancel = Some(Rc::new(callback));
+        self
     }
 
     pub fn with_content(
@@ -726,6 +742,22 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .when_some(self.on_submit.clone(), |element, callback| {
+                element.capture_key_down(move |event, window, cx| {
+                    if event.keystroke.key == "enter" {
+                        callback(window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .when_some(self.on_cancel.clone(), |element, callback| {
+                element.capture_key_down(move |event, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        callback(window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .child(TextElement { input: cx.entity() })
     }
 }
