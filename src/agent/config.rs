@@ -10,6 +10,31 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Trim model IDs, drop empty entries and remove duplicates without reordering
+/// the list. A provider can expose many models, so callers must never reduce an
+/// edit to the single model that happens to be active.
+pub fn normalize_model_ids(models: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = Vec::new();
+    for model in models {
+        let model = model.trim();
+        if !model.is_empty() && seen.insert(model.to_string()) {
+            normalized.push(model.to_string());
+        }
+    }
+    normalized
+}
+
+/// Append a model if it is new. Returns whether the list changed.
+pub fn push_model_id(models: &mut Vec<String>, model: &str) -> bool {
+    let model = model.trim();
+    if model.is_empty() || models.iter().any(|existing| existing == model) {
+        return false;
+    }
+    models.push(model.to_string());
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
@@ -63,6 +88,18 @@ impl ProviderConfig {
     }
 
     pub fn clear_context_limit(&mut self, model: &str) {
+        self.context_limits.remove(model);
+    }
+
+    /// Add one model to this provider without touching the models it already
+    /// has. Returns false for blank or duplicate IDs.
+    pub fn add_model(&mut self, model: &str) -> bool {
+        push_model_id(&mut self.models, model)
+    }
+
+    /// Remove a single model and its context override. Other models stay.
+    pub fn remove_model(&mut self, model: &str) {
+        self.models.retain(|existing| existing != model);
         self.context_limits.remove(model);
     }
 }
@@ -561,5 +598,53 @@ mod tests {
         assert!(!config.upsert_imported(refreshed));
         assert_eq!(config.providers.len(), 1);
         assert_eq!(config.providers[0].models.len(), 2);
+    }
+
+    #[test]
+    fn normalize_model_ids_preserves_order_and_drops_duplicates() {
+        let models = normalize_model_ids([
+            " alpha ".to_string(),
+            String::new(),
+            "beta".to_string(),
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+        ]);
+        assert_eq!(models, ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn adding_a_model_keeps_the_existing_models() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["alpha".into()],
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        assert!(provider.add_model(" beta "));
+        assert!(!provider.add_model("alpha"));
+        assert!(!provider.add_model("   "));
+        assert_eq!(provider.models, ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn removing_a_model_keeps_the_others_and_clears_its_context_limit() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["alpha".into(), "beta".into()],
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        provider.set_context_limit("alpha", 64_000);
+        provider.remove_model("alpha");
+        assert_eq!(provider.models, ["beta"]);
+        assert_eq!(provider.context_limit_for("alpha"), None);
+        assert_eq!(provider.context_limit_for("beta"), None);
     }
 }

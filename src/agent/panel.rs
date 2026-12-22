@@ -2,8 +2,10 @@
 //! provider management embedded in the Settings page.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,8 +14,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, EventEmitter, Focusable, IntoElement, KeyDownEvent,
-    Render, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px, rems, rgb, rgba,
+    Anchor, AnyElement, Bounds, Context, Div, ElementId, EventEmitter, Focusable, IntoElement,
+    KeyDownEvent, Pixels, Render, ScrollHandle, SharedString, Stateful, Window, anchored, div,
+    point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_component::{
     highlighter::HighlightTheme,
@@ -99,7 +102,8 @@ struct ProviderForm {
     name: gpui::Entity<TextInput>,
     base_url: gpui::Entity<TextInput>,
     api_key: gpui::Entity<TextInput>,
-    models: gpui::Entity<TextInput>,
+    models: Vec<String>,
+    model_input: gpui::Entity<TextInput>,
     error: Option<String>,
 }
 
@@ -160,6 +164,9 @@ pub struct AgentPanel {
     compaction_cooldown: u64,
     steps: u32,
     model_menu: bool,
+    /// Window-space bounds of the composer's model pill. The menu attaches to
+    /// this instead of floating at a fixed corner of the sidebar.
+    model_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     expanded_reasoning: HashSet<u64>,
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
@@ -236,6 +243,7 @@ impl AgentPanel {
             compaction_cooldown: 0,
             steps: 0,
             model_menu: false,
+            model_button_bounds: Rc::new(Cell::new(None)),
             expanded_reasoning: HashSet::new(),
             expanded_tools: HashSet::new(),
             provider_form: None,
@@ -1052,7 +1060,7 @@ impl AgentPanel {
                 (
                     provider.name.clone(),
                     provider.base_url.clone(),
-                    provider.models.join(", "),
+                    provider.models.clone(),
                 )
             })
             .unwrap_or_default();
@@ -1077,8 +1085,8 @@ impl AgentPanel {
         });
         let models_input = cx.new(|cx| {
             TextInput::with_content(
-                tr!("模型 ID，逗号分隔", "Model ids, comma separated"),
-                models,
+                tr!("模型 ID，如 deepseek-chat", "Model id, e.g. deepseek-chat"),
+                "",
                 cx,
             )
         });
@@ -1087,7 +1095,8 @@ impl AgentPanel {
             name: name_input,
             base_url: base_input,
             api_key: key_input,
-            models: models_input,
+            models,
+            model_input: models_input,
             error: None,
         });
         cx.notify();
@@ -1101,17 +1110,7 @@ impl AgentPanel {
         let name = form.name.read(cx).content().trim().to_string();
         let base_url = form.base_url.read(cx).content().trim().to_string();
         let api_key = form.api_key.read(cx).content().trim().to_string();
-        let models: Vec<String> = form
-            .models
-            .read(cx)
-            .content()
-            .split([',', ';', '\n'])
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        let mut models = models;
-        models.dedup();
+        let models = config::normalize_model_ids(form.models.iter().cloned());
         if name.is_empty() {
             self.set_form_error(tr!("请填写供应商名称", "Provider name is required"), cx);
             return;
@@ -1169,6 +1168,40 @@ impl AgentPanel {
             Err(error) => {
                 self.set_form_error(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
                 return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_provider_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.provider_form else {
+            return;
+        };
+        let raw = form.model_input.read(cx).content().to_string();
+        if raw.trim().is_empty() {
+            form.error = Some(tr!("请填写模型 ID", "Enter a model id").to_string());
+            cx.notify();
+            return;
+        }
+        let mut added = false;
+        for model in raw.split([',', ';', '\n']) {
+            added |= config::push_model_id(&mut form.models, model);
+        }
+        if added {
+            form.model_input
+                .update(cx, |input, cx| input.clear(window, cx));
+            form.error = None;
+        } else {
+            form.error = Some(tr!("该模型已在列表中", "That model is already listed").to_string());
+        }
+        cx.notify();
+    }
+
+    fn remove_provider_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            if index < form.models.len() {
+                form.models.remove(index);
+                form.error = None;
             }
         }
         cx.notify();
@@ -2136,44 +2169,55 @@ impl AgentPanel {
                     .pb(px(4.))
                     .child(
                         div()
-                            .id("agent-model-pill")
-                            .h(px(22.))
-                            .max_w(px(230.))
-                            .px(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.model_menu = !this.model_menu;
-                                cx.notify();
-                            }))
-                            .child(ui::icon(
-                                "sparkles",
-                                9.,
-                                if configured {
-                                    theme::colors().accent
-                                } else {
-                                    theme::colors().yellow
-                                },
-                            ))
+                            .on_children_prepainted({
+                                let bounds = self.model_button_bounds.clone();
+                                move |children, _, _| {
+                                    if let Some(child) = children.first() {
+                                        bounds.set(Some(*child));
+                                    }
+                                }
+                            })
                             .child(
                                 div()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_size(px(8.5))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(if configured {
-                                        theme::colors().muted
-                                    } else {
-                                        theme::colors().yellow
+                                    .id("agent-model-pill")
+                                    .h(px(22.))
+                                    .max_w(px(230.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model_menu = !this.model_menu;
+                                        cx.notify();
                                     }))
-                                    .child(self.provider_label()),
-                            )
-                            .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                                    .child(ui::icon(
+                                        "sparkles",
+                                        9.,
+                                        if configured {
+                                            theme::colors().accent
+                                        } else {
+                                            theme::colors().yellow
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(8.5))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(if configured {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().yellow
+                                            }))
+                                            .child(self.provider_label()),
+                                    )
+                                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                            ),
                     )
                     .child(div().flex_1())
                     .child({
@@ -2286,8 +2330,8 @@ impl AgentPanel {
     fn model_menu(&mut self, cx: &mut Context<Self>) -> Div {
         let mut menu = div()
             .id("agent-model-menu")
-            .w(px(300.))
-            .max_h(px(330.))
+            .w(px(360.))
+            .max_h(px(380.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -2470,25 +2514,35 @@ impl AgentPanel {
                         .child(tr!("管理供应商…", "Manage providers…")),
                 ),
         );
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(
-                div()
-                    .id("agent-model-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(rgba(0x00000022))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_menu = false;
-                        cx.notify();
-                    })),
-            )
-            .child(div().absolute().top(px(38.)).right(px(8.)).child(menu))
+        let backdrop = div().absolute().top_0().left_0().size_full().child(
+            div()
+                .id("agent-model-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(rgba(0x00000022))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.model_menu = false;
+                    cx.notify();
+                })),
+        );
+        let target = self.model_button_bounds.get();
+        match target {
+            Some(target) => backdrop.child(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .attach(target, Anchor::TopLeft)
+                    .offset(point(px(0.), px(-8.)))
+                    .child(menu),
+            ),
+            None => backdrop.child(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(point(px(16.), px(64.)))
+                    .child(menu),
+            ),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2521,10 +2575,20 @@ impl AgentPanel {
                 .bg(rgb(theme::colors().panel_alt))
                 .border_1()
                 .border_color(rgb(theme::colors().accent))
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
                         "enter" => {
-                            this.save_provider_form(cx);
+                            let in_model_input = this.provider_form.as_ref().is_some_and(|form| {
+                                form.model_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window)
+                            });
+                            if in_model_input {
+                                this.add_provider_model(window, cx);
+                            } else {
+                                this.save_provider_form(cx);
+                            }
                             cx.stop_propagation();
                         }
                         "escape" => {
@@ -2549,10 +2613,7 @@ impl AgentPanel {
                 .child(self.provider_field(tr!("名称", "NAME"), form.name.clone()))
                 .child(self.provider_field(tr!("Base URL", "BASE URL"), form.base_url.clone()))
                 .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
-                .child(self.provider_field(
-                    tr!("模型（逗号分隔）", "MODELS (COMMA SEPARATED)"),
-                    form.models.clone(),
-                ));
+                .child(self.provider_models_field(form, cx));
             if let Some(error) = &form.error {
                 panel = panel.child(
                     div()
@@ -3083,6 +3144,128 @@ impl AgentPanel {
                         )
                     )),
             )
+    }
+
+    fn provider_models_field(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("模型列表", "MODELS")))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(form.models.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(form.model_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("agent-provider-add-model")
+                            .h(px(30.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .tooltip(ui::tooltip(tr!(
+                                "添加模型，不会影响已有模型",
+                                "Add a model without replacing the existing ones"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_provider_model(window, cx);
+                            }))
+                            .child(ui::icon("plus", 9., theme::colors().bg))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("添加模型", "Add model")),
+                            ),
+                    ),
+            );
+        if form.models.is_empty() {
+            section = section.child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "还没有模型。一个供应商可以添加多个模型，至少添加一个后才能保存。",
+                        "No models yet. A provider can own many models; add at least one to save."
+                    )),
+            );
+        } else {
+            for (index, model) in form.models.iter().enumerate() {
+                section = section.child(
+                    div()
+                        .h(px(27.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .bg(rgb(theme::colors().bg))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(9.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().text))
+                                .child(model.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-provider-model-remove-{index}").into(),
+                                ))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("移除该模型", "Remove this model")))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_provider_model(index, cx);
+                                }))
+                                .child(ui::icon("trash", 9., theme::colors().muted)),
+                        ),
+                );
+            }
+        }
+        section
     }
 
     fn provider_field(&self, label: &str, input: gpui::Entity<TextInput>) -> Div {
