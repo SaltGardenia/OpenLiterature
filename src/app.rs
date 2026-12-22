@@ -1007,7 +1007,6 @@ impl OpenLiterature {
         });
         cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
             AgentEvent::LibraryChanged => this.reload_silent(cx),
-            AgentEvent::OpenItem(id) => this.open_item_tab(*id, cx),
             AgentEvent::OpenSettings => {
                 this.pending_open_settings = true;
                 cx.notify();
@@ -3952,6 +3951,8 @@ impl OpenLiterature {
             "panel-right" => tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
             "table" => tr!("总览页", "Overview"),
             "network" => tr!("关系图", "Graph"),
+            "file-text" => tr!("模板", "Templates"),
+            "sparkles" => tr!("提示词", "Prompts"),
             "refresh" => tr!("刷新", "Refresh"),
             "plus" => tr!("新建文献", "New item"),
             "folder-plus" => tr!("新建文件夹", "New folder"),
@@ -4105,6 +4106,7 @@ impl Render for OpenLiterature {
             cx.notify();
         }
         let mut body = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
@@ -4112,12 +4114,16 @@ impl Render for OpenLiterature {
             .overflow_hidden();
         if self.show_sidebar {
             body = body.child(self.render_sidebar(cx));
-            body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
         }
         body = body.child(self.render_workspace(window, cx));
         if self.show_details {
-            body = body.child(self.render_panel_resize_handle(ResizePanel::Agent, cx));
             body = body.child(self.agent.clone());
+        }
+        if self.show_sidebar {
+            body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
+        }
+        if self.show_details {
+            body = body.child(self.render_panel_resize_handle(ResizePanel::Agent, cx));
         }
 
         let mut root = div()
@@ -4252,14 +4258,10 @@ impl OpenLiterature {
                     .pl(px(14.))
                     .pr(px(14.))
                     .child(
-                        div()
+                        gpui::img("branding/icon-256.png".to_string())
                             .size(px(24.))
                             .rounded(px(6.))
-                            .bg(rgb(theme::colors().accent))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(ui::icon("book-open", 15., theme::colors().bg)),
+                            .overflow_hidden(),
                     )
                     .child(
                         div()
@@ -4302,7 +4304,7 @@ impl OpenLiterature {
                     ))
                     .child(self.icon_button(
                         "open-templates",
-                        "file-plus",
+                        "file-text",
                         self.active_tab.is_some_and(|id| {
                             self.tabs
                                 .iter()
@@ -4310,6 +4312,17 @@ impl OpenLiterature {
                         }),
                         cx,
                         |this, _, _, cx| this.open_templates_tab(cx),
+                    ))
+                    .child(self.icon_button(
+                        "open-prompts",
+                        "sparkles",
+                        self.active_tab.is_some_and(|id| {
+                            self.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
+                        }),
+                        cx,
+                        |this, _, _, cx| this.open_prompts_tab(cx),
                     )),
             )
             .child(
@@ -4385,17 +4398,6 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .pr(px(8.))
-                    .child(self.icon_button(
-                        "open-prompts",
-                        "sparkles",
-                        self.active_tab.is_some_and(|id| {
-                            self.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
-                        }),
-                        cx,
-                        |this, _, _, cx| this.open_prompts_tab(cx),
-                    ))
                     .child(self.icon_button(
                         "open-settings",
                         "settings",
@@ -5030,14 +5032,15 @@ impl OpenLiterature {
             ResizePanel::Sidebar => "sidebar-resize-handle",
             ResizePanel::Agent => "agent-resize-handle",
         };
-        div()
+        let mut handle = div()
             .id(id)
+            .absolute()
+            .top_0()
             .w(px(8.))
             .h_full()
-            .flex_shrink_0()
             .occlude()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -5049,8 +5052,12 @@ impl OpenLiterature {
                     cx.stop_propagation();
                     cx.notify();
                 }),
-            )
-            .into_any_element()
+            );
+        handle = match panel {
+            ResizePanel::Sidebar => handle.left(px(self.sidebar_width - 4.)),
+            ResizePanel::Agent => handle.right(px(self.agent_width - 4.)),
+        };
+        handle.into_any_element()
     }
 
     fn render_panel_resize_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5459,6 +5466,15 @@ impl OpenLiterature {
                     .is_some_and(|name| name.eq_ignore_ascii_case("items"))
             {
                 self.collect_folder_rows(&child, depth, rows, cx);
+                continue;
+            }
+            // Templates have their own page; keep them out of the library tree.
+            if dir == self.library_root
+                && child.is_dir()
+                && child
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("templates"))
+            {
                 continue;
             }
             let is_dir = child.is_dir();
