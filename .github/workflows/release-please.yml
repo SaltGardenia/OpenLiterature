@@ -277,14 +277,18 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          # macOS artifacts also contain the unpacked OpenLiterature.app
+          # directory; checksum and upload only the installer files.
+          sha256sum *.exe *.dmg *.deb *.tar.gz > SHA256SUMS
 
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          gh release upload "$TAG_NAME" dist/* --clobber --repo "${{ github.repository }}"
+          gh release upload "$TAG_NAME" \
+            dist/*.exe dist/*.dmg dist/*.deb dist/*.tar.gz dist/SHA256SUMS \
+            --clobber --repo "${{ github.repository }}"
 
   deploy-site:
     needs: [release-please]
