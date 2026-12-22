@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -658,6 +658,24 @@ struct FsDialog {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct TreeEntry {
+    path: PathBuf,
+    depth: usize,
+    name: String,
+    display_name: String,
+    is_dir: bool,
+    is_item: bool,
+    item_id: Option<i64>,
+    item_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum TreeRow {
+    Entry(TreeEntry),
+    InlineCreate { depth: usize },
+}
+
 struct OpenLiterature {
     library: Library,
     notice: Option<data::Notice>,
@@ -680,6 +698,7 @@ struct OpenLiterature {
     startup: StartupOptions,
     status_message: Option<String>,
     status_generation: u64,
+    reload_generation: u64,
     onboarding: bool,
     library_root: PathBuf,
     onboarding_input: Entity<TextInput>,
@@ -692,6 +711,9 @@ struct OpenLiterature {
     selected_dir: PathBuf,
     tree_selection: HashSet<PathBuf>,
     tree_anchor: Option<PathBuf>,
+    tree_rows: Vec<TreeRow>,
+    tree_dirty: bool,
+    tree_scroll: UniformListScrollHandle,
     new_item_open: bool,
     new_item_input: Entity<TextInput>,
     new_item_error: Option<String>,
@@ -1006,7 +1028,7 @@ impl OpenLiterature {
             )
         });
         cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
-            AgentEvent::LibraryChanged => this.reload_silent(cx),
+            AgentEvent::LibraryChanged => this.schedule_reload(cx),
             AgentEvent::OpenSettings => {
                 this.pending_open_settings = true;
                 cx.notify();
@@ -1077,6 +1099,7 @@ impl OpenLiterature {
             startup,
             status_message: None,
             status_generation: 0,
+            reload_generation: 0,
             onboarding,
             library_root,
             onboarding_input,
@@ -1089,6 +1112,9 @@ impl OpenLiterature {
             selected_dir,
             tree_selection: HashSet::new(),
             tree_anchor: None,
+            tree_rows: Vec::new(),
+            tree_dirty: true,
+            tree_scroll: UniformListScrollHandle::new(),
             new_item_open: false,
             new_item_input,
             new_item_error: None,
@@ -1776,14 +1802,10 @@ impl OpenLiterature {
                     cx.notify();
                     return;
                 }
-                self.notice = library.items.is_empty().then(|| {
-                    data::Notice::new(
-                        "书库已创建。点击右上角“添加文献”，用 arXiv ID 或 DOI 导入第一篇论文。",
-                        "Library created. Use “Add paper” in the toolbar to import a paper by arXiv ID or DOI.",
-                    )
-                });
+                self.notice = None;
                 self.library = library;
                 self.library_root = root;
+                self.tree_dirty = true;
                 self.onboarding = false;
                 self.onboarding_error = None;
                 self.query.clear();
@@ -2397,6 +2419,7 @@ impl OpenLiterature {
         };
         self.library = loaded.library;
         self.notice = loaded.notice;
+        self.tree_dirty = true;
         if let ViewFilter::Collection(id) = self.filter {
             if self.library.collection(id).is_none() {
                 self.filter = ViewFilter::All;
@@ -2416,6 +2439,25 @@ impl OpenLiterature {
         );
     }
 
+    /// Coalesce bursts of library mutations (for example a batch import) into
+    /// one reload so the UI thread is not re-reading the whole database for
+    /// every added paper.
+    fn schedule_reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+        let generation = self.reload_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reload_generation == generation {
+                    this.reload_silent(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Refresh the in-memory library after an agent mutation without replacing
     /// the status line the agent is using for progress.
     fn reload_silent(&mut self, cx: &mut Context<Self>) {
@@ -2426,6 +2468,7 @@ impl OpenLiterature {
         };
         self.library = loaded.library;
         self.notice = loaded.notice;
+        self.tree_dirty = true;
         if let ViewFilter::Collection(id) = self.filter {
             if self.library.collection(id).is_none() {
                 self.filter = ViewFilter::All;
@@ -2972,6 +3015,7 @@ impl OpenLiterature {
             input,
         });
         self.tree_menu = None;
+        self.tree_dirty = true;
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -3006,16 +3050,19 @@ impl OpenLiterature {
             input,
         });
         self.tree_menu = None;
+        self.tree_dirty = true;
         window.focus(&focus, cx);
         cx.notify();
     }
 
     fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
         self.inline_edit = None;
+        self.tree_dirty = true;
         cx.notify();
     }
 
     fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
+        self.tree_dirty = true;
         let Some(edit) = self.inline_edit.as_ref() else {
             return;
         };
@@ -3394,6 +3441,7 @@ impl OpenLiterature {
         self.library_root = path.clone();
         self.library = loaded.library;
         self.notice = loaded.notice;
+        self.tree_dirty = true;
         self.startup.demo = false;
         self.startup.library = None;
         self.startup.add = None;
@@ -5100,9 +5148,10 @@ impl OpenLiterature {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let mut rows: Vec<AnyElement> = Vec::new();
-        self.collect_folder_rows(&self.library_root, 0, &mut rows, cx);
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.tree_dirty {
+            self.rebuild_tree_rows();
+        }
 
         let mut header = div()
             .h(px(36.))
@@ -5151,9 +5200,10 @@ impl OpenLiterature {
         };
         let mut tree = div()
             .id("sidebar-tree-scroll")
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll()
             .p(px(6.))
             .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
             .on_drop(cx.listener({
@@ -5163,16 +5213,27 @@ impl OpenLiterature {
                     this.move_tree_path(drag.path.clone(), target.clone(), cx);
                 }
             }));
-        if self
-            .inline_edit
-            .as_ref()
-            .is_some_and(|edit| edit.parent == tree_root && edit.kind != InlineKind::Rename)
-        {
-            tree = tree.child(self.render_inline_row(0, cx));
-        }
-        for row in rows {
-            tree = tree.child(row);
-        }
+        let count = self.tree_rows.len();
+        tree = tree.child(
+            div().flex_1().min_h(px(0.)).w_full().child(
+                uniform_list(
+                    "sidebar-tree",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        range
+                            .filter_map(|index| {
+                                this.tree_rows
+                                    .get(index)
+                                    .cloned()
+                                    .map(|row| this.render_tree_row(&row, cx))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.tree_scroll),
+            ),
+        );
 
         let mut quick = div()
             .id("sidebar-quick-add")
@@ -5407,12 +5468,38 @@ impl OpenLiterature {
             .update(cx, |agent, cx| agent.set_references(references, cx));
     }
 
-    fn collect_folder_rows(
+    fn rebuild_tree_rows(&mut self) {
+        let items_dir = self.library_root.join("items");
+        let tree_root = if items_dir.is_dir() {
+            items_dir
+        } else {
+            self.library_root.clone()
+        };
+        let item_map = self
+            .library
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.folder.clone(), index))
+            .collect::<HashMap<_, _>>();
+        let mut rows = Vec::new();
+        if let Some(edit) = &self.inline_edit
+            && edit.kind != InlineKind::Rename
+            && edit.parent == tree_root
+        {
+            rows.push(TreeRow::InlineCreate { depth: 0 });
+        }
+        self.collect_tree_rows(&self.library_root, 0, &item_map, &mut rows);
+        self.tree_rows = rows;
+        self.tree_dirty = false;
+    }
+
+    fn collect_tree_rows(
         &self,
         dir: &Path,
         depth: usize,
-        rows: &mut Vec<AnyElement>,
-        cx: &mut Context<Self>,
+        item_map: &HashMap<PathBuf, usize>,
+        rows: &mut Vec<TreeRow>,
     ) {
         let Ok(read_dir) = fs::read_dir(dir) else {
             return;
@@ -5457,18 +5544,15 @@ impl OpenLiterature {
         });
 
         for child in children {
-            // Papers live under `<library>/items`; show that folder's contents
-            // directly so the tree starts at the real entries.
             if dir == self.library_root
                 && child.is_dir()
                 && child
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("items"))
             {
-                self.collect_folder_rows(&child, depth, rows, cx);
+                self.collect_tree_rows(&child, depth, item_map, rows);
                 continue;
             }
-            // Templates have their own page; keep them out of the library tree.
             if dir == self.library_root
                 && child.is_dir()
                 && child
@@ -5479,239 +5563,257 @@ impl OpenLiterature {
             }
             let is_dir = child.is_dir();
             let is_item = is_dir && child.join("metadata.json").is_file();
-            let item = self.library.items.iter().find(|item| item.folder == child);
-            let item_id = item.map(|item| item.id);
-            let item_key = item.map(|item| item.key.clone());
-            let active_item = item_id.is_some_and(|id| {
-                self.selected == Some(id)
-                    || self.active_tab.is_some_and(|tab_id| {
-                        self.tabs.iter().any(|tab| {
-                            tab.id == tab_id
-                                && matches!(tab.kind, PageKind::Item(open_id) if open_id == id)
-                        })
-                    })
-            });
-            let expanded = is_dir && !is_item && self.expanded_dirs.contains(&child);
+            let item = item_map
+                .get(&child)
+                .map(|index| &self.library.items[*index]);
             let name = child
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("file")
                 .to_string();
-            let selected = self.selected_dir == child;
-            let tree_selected = self.tree_selection.contains(&child);
             let display_name = item
                 .map(|item| item.title.clone())
                 .unwrap_or_else(|| name.clone());
-            let name_for_click = name.clone();
-            let row_path = child.clone();
-            let toggle_path = child.clone();
-            let row_id = format!("tree-{}", child.display());
-            let menu_path = child.clone();
-            let menu_item_id = item_id;
-            let menu_item_key = item_key.clone();
-            let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
-                edit.kind == InlineKind::Rename && edit.path.as_ref() == Some(&child)
-            });
-
-            if renaming {
-                rows.push(self.render_inline_row(depth, cx));
-                continue;
-            }
-
-            let mut row = div()
-                .id(ElementId::Name(row_id.into()))
-                .h(px(25.))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_1()
-                .pl(px(6.))
-                .pr(px(6.))
-                .rounded_sm()
-                .bg(if tree_selected {
-                    rgb(theme::colors().selection)
-                } else if active_item {
-                    rgb(theme::colors().selection)
-                } else if selected && is_dir {
-                    rgb(theme::colors().active)
-                } else {
-                    rgba(0x00000000)
-                })
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .cursor_pointer()
-                .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.open_tree_menu(
-                        event.position(),
-                        menu_path.clone(),
-                        is_dir,
-                        menu_item_id,
-                        menu_item_key.clone(),
-                        cx,
-                    );
-                }))
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.tree_menu = None;
-                    let modifiers = event.modifiers();
-                    let multi = modifiers.shift || modifiers.control;
-                    this.select_tree_path(&row_path, modifiers.shift, modifiers.control, cx);
-                    if multi {
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(item_id) = item_id {
-                        this.open_item_tab(item_id, cx);
-                    } else if is_dir {
-                        if !this.expanded_dirs.remove(&toggle_path) {
-                            this.expanded_dirs.insert(toggle_path.clone());
-                        }
-                        cx.notify();
-                    } else {
-                        if is_image_path(&row_path) {
-                            this.open_image(row_path.clone(), cx);
-                        } else {
-                            cx.open_with_system(&row_path);
-                        }
-                        this.set_status(
-                            if i18n::is_zh() {
-                                format!("已打开 {name_for_click}")
-                            } else {
-                                format!("Opened {name_for_click}")
-                            },
-                            cx,
-                        );
-                    }
-                }));
-
-            if is_dir {
-                if !is_item {
-                    let drag_path = child.clone();
-                    row = row
-                        .drag_over::<TreeDrag>(|style, _, _, _| {
-                            style.bg(rgb(theme::colors().selection))
-                        })
-                        .on_drop(cx.listener({
-                            let target = child.clone();
-                            move |this, drag: &TreeDrag, _, cx| {
-                                cx.stop_propagation();
-                                this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                            }
-                        }))
-                        .on_drag(
-                            TreeDrag {
-                                path: drag_path.clone(),
-                            },
-                            move |drag, _, _, cx| {
-                                let label = drag
-                                    .path
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or("folder")
-                                    .to_string();
-                                cx.new(|_| TreeDragChip { label })
-                            },
-                        );
-                } else {
-                    row = row
-                        .drag_over::<TreeDrag>(|style, _, _, _| {
-                            style.bg(rgb(theme::colors().selection))
-                        })
-                        .on_drop(cx.listener({
-                            let target = child.clone();
-                            move |this, drag: &TreeDrag, _, cx| {
-                                cx.stop_propagation();
-                                this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                            }
-                        }));
-                }
-            } else {
-                let drag_path = child.clone();
-                row = row.on_drag(
-                    TreeDrag {
-                        path: drag_path.clone(),
-                    },
-                    move |drag, _, _, cx| {
-                        let label = drag
-                            .path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("file")
-                            .to_string();
-                        cx.new(|_| TreeDragChip { label })
-                    },
-                );
-            }
-
-            for _ in 0..depth {
-                row = row.child(
-                    div()
-                        .w(px(12.))
-                        .h_full()
-                        .border_l_1()
-                        .border_color(rgb(theme::colors().border_soft)),
-                );
-            }
-            if is_dir {
-                if !is_item {
-                    row = row.child(ui::icon(
-                        if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        9.,
-                        theme::colors().faint,
-                    ));
-                } else {
-                    row = row.child(div().w(px(9.)));
-                }
-            } else {
-                row = row.child(div().w(px(9.)));
-            }
-            let icon_name = if is_item {
-                "file-text"
-            } else if is_dir {
-                if expanded { "folder-open" } else { "folder" }
-            } else {
-                "file-text"
-            };
-            row = row
-                .child(ui::icon(
-                    icon_name,
-                    12.,
-                    if active_item {
-                        theme::colors().accent
-                    } else if is_dir {
-                        theme::colors().faint
-                    } else {
-                        theme::colors().muted
-                    },
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(rgb(if active_item {
-                            theme::colors().text_strong
-                        } else {
-                            theme::colors().text
-                        }))
-                        .child(display_name),
-                );
-            rows.push(row.into_any_element());
-
+            rows.push(TreeRow::Entry(TreeEntry {
+                path: child.clone(),
+                depth,
+                name,
+                display_name,
+                is_dir,
+                is_item,
+                item_id: item.map(|item| item.id),
+                item_key: item.map(|item| item.key.clone()),
+            }));
             if self
                 .inline_edit
                 .as_ref()
                 .is_some_and(|edit| edit.parent == child && edit.kind != InlineKind::Rename)
             {
-                rows.push(self.render_inline_row(depth + 1, cx));
+                rows.push(TreeRow::InlineCreate { depth: depth + 1 });
             }
-            if expanded {
-                self.collect_folder_rows(&child, depth + 1, rows, cx);
+            if is_dir && !is_item && self.expanded_dirs.contains(&child) {
+                self.collect_tree_rows(&child, depth + 1, item_map, rows);
             }
         }
+    }
+
+    fn render_tree_row(&mut self, row: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
+        let entry = match row {
+            TreeRow::InlineCreate { depth } => return self.render_inline_row(*depth, cx),
+            TreeRow::Entry(entry) => entry,
+        };
+        let is_dir = entry.is_dir;
+        let is_item = entry.is_item;
+        let item_id = entry.item_id;
+        let active_item = item_id.is_some_and(|id| {
+            self.selected == Some(id)
+                || self.active_tab.is_some_and(|tab_id| {
+                    self.tabs.iter().any(|tab| {
+                        tab.id == tab_id
+                            && matches!(tab.kind, PageKind::Item(open_id) if open_id == id)
+                    })
+                })
+        });
+        let expanded = is_dir && !is_item && self.expanded_dirs.contains(&entry.path);
+        let selected = self.selected_dir == entry.path;
+        let tree_selected = self.tree_selection.contains(&entry.path);
+        let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
+            edit.kind == InlineKind::Rename && edit.path.as_ref() == Some(&entry.path)
+        });
+        if renaming {
+            return self.render_inline_row(entry.depth, cx);
+        }
+
+        let name_for_click = entry.name.clone();
+        let row_path = entry.path.clone();
+        let toggle_path = entry.path.clone();
+        let row_id = format!("tree-{}", entry.path.display());
+        let menu_path = entry.path.clone();
+        let menu_item_id = item_id;
+        let menu_item_key = entry.item_key.clone();
+
+        let mut row = div()
+            .id(ElementId::Name(row_id.into()))
+            .h(px(25.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6.))
+            .pr(px(6.))
+            .rounded_sm()
+            .bg(if tree_selected {
+                rgb(theme::colors().selection)
+            } else if active_item {
+                rgb(theme::colors().selection)
+            } else if selected && is_dir {
+                rgb(theme::colors().active)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.open_tree_menu(
+                    event.position(),
+                    menu_path.clone(),
+                    is_dir,
+                    menu_item_id,
+                    menu_item_key.clone(),
+                    cx,
+                );
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.tree_menu = None;
+                let modifiers = event.modifiers();
+                let multi = modifiers.shift || modifiers.control;
+                this.select_tree_path(&row_path, modifiers.shift, modifiers.control, cx);
+                if multi {
+                    cx.notify();
+                    return;
+                }
+                if let Some(item_id) = item_id {
+                    this.open_item_tab(item_id, cx);
+                } else if is_dir {
+                    if !this.expanded_dirs.remove(&toggle_path) {
+                        this.expanded_dirs.insert(toggle_path.clone());
+                    }
+                    this.tree_dirty = true;
+                    cx.notify();
+                } else {
+                    if is_image_path(&row_path) {
+                        this.open_image(row_path.clone(), cx);
+                    } else {
+                        cx.open_with_system(&row_path);
+                    }
+                    this.set_status(
+                        if i18n::is_zh() {
+                            format!("已打开 {name_for_click}")
+                        } else {
+                            format!("Opened {name_for_click}")
+                        },
+                        cx,
+                    );
+                }
+            }));
+
+        if is_dir {
+            if !is_item {
+                let drag_path = entry.path.clone();
+                row = row
+                    .drag_over::<TreeDrag>(|style, _, _, _| {
+                        style.bg(rgb(theme::colors().selection))
+                    })
+                    .on_drop(cx.listener({
+                        let target = entry.path.clone();
+                        move |this, drag: &TreeDrag, _, cx| {
+                            cx.stop_propagation();
+                            this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                        }
+                    }))
+                    .on_drag(
+                        TreeDrag {
+                            path: drag_path.clone(),
+                        },
+                        move |drag, _, _, cx| {
+                            let label = drag
+                                .path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("folder")
+                                .to_string();
+                            cx.new(|_| TreeDragChip { label })
+                        },
+                    );
+            } else {
+                row = row
+                    .drag_over::<TreeDrag>(|style, _, _, _| {
+                        style.bg(rgb(theme::colors().selection))
+                    })
+                    .on_drop(cx.listener({
+                        let target = entry.path.clone();
+                        move |this, drag: &TreeDrag, _, cx| {
+                            cx.stop_propagation();
+                            this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                        }
+                    }));
+            }
+        } else {
+            let drag_path = entry.path.clone();
+            row = row.on_drag(
+                TreeDrag {
+                    path: drag_path.clone(),
+                },
+                move |drag, _, _, cx| {
+                    let label = drag
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    cx.new(|_| TreeDragChip { label })
+                },
+            );
+        }
+
+        for _ in 0..entry.depth {
+            row = row.child(
+                div()
+                    .w(px(12.))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(rgb(theme::colors().border_soft)),
+            );
+        }
+        if is_dir {
+            if !is_item {
+                row = row.child(ui::icon(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    9.,
+                    theme::colors().faint,
+                ));
+            } else {
+                row = row.child(div().w(px(9.)));
+            }
+        } else {
+            row = row.child(div().w(px(9.)));
+        }
+        let icon_name = if is_item {
+            "file-text"
+        } else if is_dir {
+            if expanded { "folder-open" } else { "folder" }
+        } else {
+            "file-text"
+        };
+        row.child(ui::icon(
+            icon_name,
+            12.,
+            if active_item {
+                theme::colors().accent
+            } else if is_dir {
+                theme::colors().faint
+            } else {
+                theme::colors().muted
+            },
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(if active_item {
+                    theme::colors().text_strong
+                } else {
+                    theme::colors().text
+                }))
+                .child(entry.display_name.clone()),
+        )
+        .into_any_element()
     }
 
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
