@@ -15,6 +15,10 @@
   <img src="img/badge-rust.svg" height="28" alt="Built with Rust 2024">
 </p>
 
+> hello，这是一个现代极简文献管理器，深度融合AI能力，助力文献高效管理。
+> 基于Rust和GPUI开发，高性能、低占用。
+> 在这里，你的一切需求都可以变为给Agent的一句话。
+>支持接入skills和MCP。
 
 <p align="center">
   <img src="img/1.png" alt="OpenLiterature 主界面" width="100%">
