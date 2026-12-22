@@ -151,6 +151,9 @@ jobs:
     needs: [guard-template-mode, check-release-trigger]
     if: needs.guard-template-mode.outputs.is_template != 'true' && needs.check-release-trigger.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - name: Run release-please
         id: release
@@ -183,3 +186,143 @@ jobs:
           if [ "$PRS_CREATED" != "true" ] && [ "$RELEASE_CREATED" != "true" ]; then
             echo "::notice::release-please 本次没有产生新内容。"
           fi
+
+  build-release:
+    needs: [release-please]
+    if: needs.release-please.outputs.release_created == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            asset: OpenLiterature-windows-x64-setup.exe
+          - os: macos-15
+            platform: macos-arm64
+            asset: OpenLiterature-macos-arm64.dmg
+          - os: macos-15-intel
+            platform: macos-x64
+            asset: OpenLiterature-macos-x64.dmg
+          - os: ubuntu-22.04
+            platform: linux
+            asset: OpenLiterature-linux-x64.deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev             libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev             libxcb-render0-dev libxcb-randr0-dev libxcb-composite0-dev             libxcb-xkb-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev             libegl1-mesa-dev libgl1-mesa-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          $env:APP_VERSION = $env:APP_VERSION.TrimStart('v')
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\windows\OpenLiterature.iss
+
+      - name: Package macOS disk image
+        if: runner.os == 'macOS'
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          version="${TAG_NAME#v}"
+          if [ "${{ matrix.platform }}" = "macos-arm64" ]; then
+            arch="arm64"
+          else
+            arch="x64"
+          fi
+          bash packaging/macos/package.sh "$version" "$arch"
+
+      - name: Package Linux installer
+        if: runner.os == 'Linux'
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          bash packaging/linux/package.sh "${TAG_NAME#v}"
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openliterature-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [release-please, build-release]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          gh release upload "$TAG_NAME" dist/* --clobber --repo "${{ github.repository }}"
+
+  deploy-site:
+    needs: [release-please]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build showcase site
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

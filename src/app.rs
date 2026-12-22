@@ -1,0 +1,10409 @@
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+};
+use gpui_component::input::{Textarea, TextareaState};
+use gpui_platform::application;
+
+const AUTHOR_PREVIEW_LIMIT: usize = 6;
+
+use crate::{
+    agent::{AgentEvent, AgentPanel},
+    assets, config,
+    data::{
+        self, library_db, meta,
+        model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
+    },
+    i18n::{self, item_type_label, tr},
+    theme,
+    ui::{
+        self,
+        graph_view::{GraphEvent, GraphView},
+        note_workspace::{NoteEvent, NoteWorkspace},
+        pdf_workspace::{PdfEvent, PdfWorkspace},
+        text_input::TextInput,
+    },
+    update,
+};
+
+actions!(
+    openliterature,
+    [
+        SelectNext,
+        SelectPrev,
+        FocusSearch,
+        ReloadLibrary,
+        ToggleSidebar,
+        ToggleDetails,
+        OpenSelected,
+        OpenCommandPalette,
+        OpenQuickOpen,
+        Dismiss,
+        CopyCitation,
+        OpenDataFolder,
+        ToggleTheme,
+        ToggleLanguage,
+        OpenSettings,
+        SettingsDismiss,
+        OpenHome,
+        CloseTab,
+        NewItem,
+        NewItemConfirm,
+        NewItemDismiss,
+        FsConfirm,
+        FsDismiss,
+        OpenImport,
+        ImportConfirm,
+        ImportDismiss,
+        OpenNote,
+        SaveNote,
+        Quit,
+        PaletteNext,
+        PalettePrev,
+        PaletteConfirm,
+        PaletteDismiss
+    ]
+);
+
+pub fn run() {
+    let startup = StartupOptions::parse();
+    if let Some(identifier) = startup.add.clone() {
+        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        match data::import::import(&root, &identifier) {
+            Ok(summary) => {
+                println!("imported={} title={}", summary.key, summary.title);
+                println!("folder={}", summary.folder.display());
+                if let Some(pdf) = summary.pdf_path {
+                    println!("pdf={} pages={}", pdf.display(), summary.page_count);
+                }
+            }
+            Err(error) => {
+                eprintln!("import failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if startup.dump {
+        print_dump(&startup);
+        return;
+    }
+
+    application().with_assets(assets::Assets).run(move |cx| {
+        if let Err(error) = assets::load_fonts(cx) {
+            eprintln!("could not register bundled fonts: {error:#}");
+        }
+        gpui_component::init(cx);
+        gpui_component::Theme::update(cx, |theme| {
+            theme.font_family = theme::SANS.into();
+            theme.font_size = px(14.);
+        });
+        crate::ui::text_input::bind_keys(cx);
+        bind_app_keys(cx);
+
+        let root = resolve_library_root(&startup);
+        let loaded_data = if startup.demo {
+            Some(data::load(None, true))
+        } else {
+            root.as_ref().map(|root| data::load(Some(root), false))
+        };
+        let default_root = root.clone().unwrap_or_else(config::default_library_root);
+        let view_startup = startup.clone();
+        let bounds = Bounds {
+            origin: gpui::point(px(40.0), px(20.0)),
+            size: size(px(1400.0), px(560.0)),
+        };
+
+        cx.open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("OpenLiterature".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1100.0), px(540.0))),
+                focus: true,
+                show: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(display) = cx.displays().first() {
+                    // `visible_bounds` is already in logical pixels, so the
+                    // margins and clamps below stay in the same unit as the
+                    // window bounds.
+                    let visible = display.visible_bounds();
+                    let width = (visible.size.width.as_f32() - 100.0).clamp(1000.0, 1400.0);
+                    let height = (visible.size.height.as_f32() - 80.0).clamp(540.0, 860.0);
+                    window.resize(size(px(width), px(height)));
+                }
+                apply_windows_titlebar_theme(window);
+                let view = cx.new(|cx| {
+                    OpenLiterature::new(loaded_data, view_startup, default_root, window, cx)
+                });
+                let focus = view.read(cx).initial_focus(cx);
+                window.focus(&focus, cx);
+                view
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("down", SelectNext, Some("OpenLiterature")),
+        KeyBinding::new("up", SelectPrev, Some("OpenLiterature")),
+        KeyBinding::new("enter", OpenSelected, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-r", ReloadLibrary, Some("OpenLiterature")),
+        KeyBinding::new("f5", ReloadLibrary, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-alt-b", ToggleDetails, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-p", OpenQuickOpen, Some("OpenLiterature")),
+        KeyBinding::new("escape", Dismiss, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-shift-c", CopyCitation, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-shift-l", ToggleLanguage, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("OpenLiterature")),
+        KeyBinding::new("escape", SettingsDismiss, Some("Settings")),
+        KeyBinding::new("ctrl-t", OpenHome, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-n", NewItem, Some("OpenLiterature")),
+        KeyBinding::new("enter", NewItemConfirm, Some("NewItem")),
+        KeyBinding::new("escape", NewItemDismiss, Some("NewItem")),
+        KeyBinding::new("enter", FsConfirm, Some("FsDialog")),
+        KeyBinding::new("escape", FsDismiss, Some("FsDialog")),
+        KeyBinding::new("ctrl-e", OpenNote, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-s", SaveNote, Some("OpenLiterature")),
+        KeyBinding::new("enter", ImportConfirm, Some("Import")),
+        KeyBinding::new("escape", ImportDismiss, Some("Import")),
+        KeyBinding::new("down", PaletteNext, Some("Palette")),
+        KeyBinding::new("up", PalettePrev, Some("Palette")),
+        KeyBinding::new("enter", PaletteConfirm, Some("Palette")),
+        KeyBinding::new("escape", PaletteDismiss, Some("Palette")),
+    ]);
+}
+
+#[derive(Clone)]
+struct StartupOptions {
+    library: Option<PathBuf>,
+    demo: bool,
+    dump: bool,
+    add: Option<String>,
+}
+
+impl StartupOptions {
+    fn parse() -> Self {
+        let mut options = Self {
+            library: None,
+            demo: false,
+            dump: false,
+            add: None,
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--demo" => options.demo = true,
+                "--dump" => options.dump = true,
+                "--add" => {
+                    if let Some(identifier) = args.next() {
+                        options.add = Some(identifier);
+                    }
+                }
+                "--library" => {
+                    if let Some(path) = args.next() {
+                        options.library = Some(PathBuf::from(path));
+                    }
+                }
+                "--help" | "-h" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                other if other.starts_with("--library=") => {
+                    options.library = Some(PathBuf::from(other.trim_start_matches("--library=")));
+                }
+                other if other.starts_with("--add=") => {
+                    options.add = Some(other.trim_start_matches("--add=").to_string());
+                }
+                other => eprintln!("unknown argument: {other}"),
+            }
+        }
+        options
+    }
+}
+
+fn print_help() {
+    println!(
+        "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
+         用法: openliterature [--library <路径>] [--add <标识>] [--demo] [--dump]\n\n\
+         选项:\n  \
+         --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
+         --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
+         --demo            使用内置示例书库\n  \
+         --dump            在终端打印书库摘要后退出\n  \
+         --help            显示此帮助"
+    );
+}
+
+fn resolve_library_root(startup: &StartupOptions) -> Option<PathBuf> {
+    startup
+        .library
+        .clone()
+        .or_else(|| {
+            std::env::var("OPENLITERATURE_LIBRARY")
+                .ok()
+                .map(PathBuf::from)
+        })
+        .or_else(|| config::load().library_root)
+}
+
+fn print_dump(startup: &StartupOptions) {
+    let root = resolve_library_root(startup);
+    let loaded = data::load(root.as_deref(), startup.demo);
+    let library = loaded.library;
+    println!(
+        "source={:?} items={} collections={} tags={} with_pdf={}",
+        library.source.label(),
+        library.stats.items,
+        library.stats.collections,
+        library.stats.tags,
+        library.stats.with_pdf
+    );
+    if let Some(notice) = loaded.notice {
+        println!("notice={}", notice.text());
+    }
+    for item in library.items.iter().take(10) {
+        println!(
+            "{}\t{}\t{}\t{}",
+            item.year_label(),
+            item.type_label(),
+            item.creator_summary(3),
+            item.title
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PageKind {
+    Home,
+    Library,
+    Graph,
+    Settings,
+    Item(i64),
+    Note { item_id: i64, path: PathBuf },
+    Pdf { item_id: i64, path: PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Appearance,
+    Library,
+    Agent,
+    About,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Library,
+        Self::Agent,
+        Self::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => tr!("通用", "General"),
+            Self::Appearance => tr!("外观", "Appearance"),
+            Self::Library => tr!("书库", "Library"),
+            Self::Agent => "Agent",
+            Self::About => tr!("关于", "About"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings",
+            Self::Appearance => "sun",
+            Self::Library => "library",
+            Self::Agent => "sparkles",
+            Self::About => "info",
+        }
+    }
+}
+
+enum TabContent {
+    Note {
+        entity: Entity<NoteWorkspace>,
+        _subscription: gpui::Subscription,
+    },
+    Pdf {
+        entity: Entity<PdfWorkspace>,
+        _subscription: gpui::Subscription,
+    },
+    Graph {
+        entity: Entity<GraphView>,
+        _subscription: gpui::Subscription,
+    },
+}
+
+struct Tab {
+    id: u64,
+    kind: PageKind,
+    content: Option<TabContent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditField {
+    Title,
+    Authors,
+    ItemType,
+    Date,
+    Publication,
+    Volume,
+    Issue,
+    Pages,
+    Doi,
+    Url,
+    Publisher,
+    Language,
+    Tags,
+    Issn,
+    Isbn,
+    Metadata(&'static str),
+    Abstract,
+}
+
+const ITEM_TYPE_CHOICES: &[&str] = crate::data::meta::ITEM_TYPES;
+
+enum FieldInput {
+    Single(Entity<TextInput>),
+    Multi(Entity<TextareaState>),
+    Tags {
+        input: Entity<TextInput>,
+        tags: Vec<String>,
+    },
+}
+
+struct FieldEditor {
+    item_id: i64,
+    field: EditField,
+    input: FieldInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineKind {
+    NewItem,
+    NewFolder,
+    NewFile,
+    Rename,
+}
+
+struct InlineEdit {
+    parent: PathBuf,
+    path: Option<PathBuf>,
+    kind: InlineKind,
+    input: Entity<TextInput>,
+}
+
+struct TreeMenu {
+    position: gpui::Point<gpui::Pixels>,
+    path: PathBuf,
+    is_dir: bool,
+    item_id: Option<i64>,
+    item_key: Option<String>,
+}
+
+struct MetadataFetch {
+    item_id: i64,
+    input: Entity<TextInput>,
+    busy: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct PendingDelete {
+    path: PathBuf,
+    is_dir: bool,
+    item_id: Option<i64>,
+    item_key: Option<String>,
+    item_folder: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ColumnState {
+    key: String,
+    visible: bool,
+    width: f32,
+}
+
+struct ColumnResize {
+    index: usize,
+    start_x: f32,
+    start_width: f32,
+}
+
+struct ColumnDef {
+    key: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    width: f32,
+    visible: bool,
+}
+
+const CORE_COLUMNS: &[ColumnDef] = &[
+    ColumnDef {
+        key: "title",
+        zh: "标题",
+        en: "Title",
+        width: 260.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "creators",
+        zh: "作者",
+        en: "Creators",
+        width: 150.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "itemType",
+        zh: "类型",
+        en: "Type",
+        width: 80.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "year",
+        zh: "年份",
+        en: "Year",
+        width: 50.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "date",
+        zh: "日期",
+        en: "Date",
+        width: 92.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "publication",
+        zh: "来源",
+        en: "Publication",
+        width: 140.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "volume",
+        zh: "卷",
+        en: "Volume",
+        width: 50.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "issue",
+        zh: "期",
+        en: "Issue",
+        width: 50.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "pages",
+        zh: "页码",
+        en: "Pages",
+        width: 70.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "publisher",
+        zh: "出版社",
+        en: "Publisher",
+        width: 110.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "doi",
+        zh: "DOI",
+        en: "DOI",
+        width: 130.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "url",
+        zh: "URL",
+        en: "URL",
+        width: 150.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "isbn",
+        zh: "ISBN",
+        en: "ISBN",
+        width: 110.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "issn",
+        zh: "ISSN",
+        en: "ISSN",
+        width: 96.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "language",
+        zh: "语言",
+        en: "Language",
+        width: 70.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "tags",
+        zh: "标签",
+        en: "Tags",
+        width: 110.0,
+        visible: true,
+    },
+    ColumnDef {
+        key: "abstractNote",
+        zh: "摘要",
+        en: "Abstract",
+        width: 220.0,
+        visible: false,
+    },
+    ColumnDef {
+        key: "key",
+        zh: "文献标识",
+        en: "Item Key",
+        width: 150.0,
+        visible: false,
+    },
+];
+
+struct FsDialog {
+    directory: bool,
+    parent: PathBuf,
+    input: Entity<TextInput>,
+    error: Option<String>,
+}
+
+struct OpenLiterature {
+    library: Library,
+    notice: Option<data::Notice>,
+    query: String,
+    filter: ViewFilter,
+    sort: SortMode,
+    filtered: Vec<usize>,
+    selected: Option<i64>,
+    show_sidebar: bool,
+    show_details: bool,
+    search_input: Entity<TextInput>,
+    palette_input: Entity<TextInput>,
+    palette: Option<Palette>,
+    scroll_handle: UniformListScrollHandle,
+    detail_scroll: ScrollHandle,
+    focus_handle: gpui::FocusHandle,
+    startup: StartupOptions,
+    status_message: Option<String>,
+    status_generation: u64,
+    onboarding: bool,
+    library_root: PathBuf,
+    onboarding_input: Entity<TextInput>,
+    onboarding_error: Option<String>,
+    tabs: Vec<Tab>,
+    active_tab: Option<u64>,
+    next_tab_id: u64,
+    search_menu_open: bool,
+    expanded_dirs: HashSet<PathBuf>,
+    selected_dir: PathBuf,
+    new_item_open: bool,
+    new_item_input: Entity<TextInput>,
+    new_item_error: Option<String>,
+    fs_dialog: Option<FsDialog>,
+    import_open: bool,
+    import_input: Entity<TextInput>,
+    import_busy: bool,
+    import_error: Option<String>,
+    settings_open: bool,
+    field_editor: Option<FieldEditor>,
+    metadata_fetch: Option<MetadataFetch>,
+    pending_delete: Option<PendingDelete>,
+    inline_edit: Option<InlineEdit>,
+    tree_menu: Option<TreeMenu>,
+    quick_add_busy: bool,
+    settings_path_input: Entity<TextInput>,
+    settings_path_error: Option<String>,
+    settings_section: SettingsSection,
+    pending_graph_note: Option<PathBuf>,
+    columns: Vec<ColumnState>,
+    table_scroll: ScrollHandle,
+    column_resize: Option<ColumnResize>,
+    columns_menu: Option<gpui::Point<Pixels>>,
+    tag_menu: Option<gpui::Point<Pixels>>,
+    tag_filter: HashSet<String>,
+    agent: Entity<AgentPanel>,
+    pending_open_settings: bool,
+    expanded_authors: HashSet<i64>,
+    update: update::UpdateState,
+    update_generation: u64,
+    update_auto_checked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteMode {
+    Commands,
+    QuickOpen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeAction {
+    Open,
+    NewItem,
+    NewFolder,
+    NewFile,
+    NewMarkdown,
+    Rename,
+    Delete,
+    Reveal,
+}
+
+#[derive(Clone)]
+struct TreeDrag {
+    path: PathBuf,
+}
+
+struct TreeDragChip {
+    label: String,
+}
+
+impl Render for TreeDragChip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .shadow_sm()
+            .text_size(px(10.5))
+            .text_color(rgb(theme::colors().text))
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Palette {
+    mode: PaletteMode,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommandAction {
+    Reload,
+    FocusSearch,
+    ToggleSidebar,
+    ToggleDetails,
+    CopyCitation,
+    OpenDataFolder,
+    OpenSettings,
+    OpenImport,
+    OpenNote,
+    SaveNote,
+    NewItem,
+    OpenHome,
+    CloseTab,
+    Quit,
+}
+
+struct Command {
+    name_zh: &'static str,
+    name_en: &'static str,
+    detail_zh: &'static str,
+    detail_en: &'static str,
+    shortcut: &'static str,
+    action: CommandAction,
+}
+
+impl Command {
+    fn name(&self) -> &'static str {
+        if i18n::is_zh() {
+            self.name_zh
+        } else {
+            self.name_en
+        }
+    }
+
+    fn detail(&self) -> &'static str {
+        if i18n::is_zh() {
+            self.detail_zh
+        } else {
+            self.detail_en
+        }
+    }
+}
+
+const COMMANDS: &[Command] = &[
+    Command {
+        name_zh: "重新载入书库",
+        name_en: "Reload Library",
+        detail_zh: "从磁盘重新读取书库数据库",
+        detail_en: "Re-read the library database from disk",
+        shortcut: "Ctrl R",
+        action: CommandAction::Reload,
+    },
+    Command {
+        name_zh: "聚焦搜索",
+        name_en: "Focus Search",
+        detail_zh: "跳转到书库搜索框",
+        detail_en: "Jump to the library search field",
+        shortcut: "Ctrl F",
+        action: CommandAction::FocusSearch,
+    },
+    Command {
+        name_zh: "显示或隐藏侧边栏",
+        name_en: "Toggle Sidebar",
+        detail_zh: "显示或隐藏书库导航",
+        detail_en: "Show or hide the library navigation",
+        shortcut: "Ctrl B",
+        action: CommandAction::ToggleSidebar,
+    },
+    Command {
+        name_zh: "显示或隐藏 Agent 侧边栏",
+        name_en: "Toggle Agent Sidebar",
+        detail_zh: "显示或隐藏右侧文献整理 agent",
+        detail_en: "Show or hide the literature agent sidebar",
+        shortcut: "Ctrl Alt B",
+        action: CommandAction::ToggleDetails,
+    },
+    Command {
+        name_zh: "复制引用",
+        name_en: "Copy Citation",
+        detail_zh: "将所选文献复制为纯文本引用",
+        detail_en: "Copy the selected item as a plain-text citation",
+        shortcut: "Ctrl Shift C",
+        action: CommandAction::CopyCitation,
+    },
+    Command {
+        name_zh: "打开书库文件夹",
+        name_en: "Open Library Folder",
+        detail_zh: "在资源管理器中打开书库所在目录",
+        detail_en: "Open the library folder in Explorer",
+        shortcut: "",
+        action: CommandAction::OpenDataFolder,
+    },
+    Command {
+        name_zh: "新建文献",
+        name_en: "New Paper",
+        detail_zh: "在书库中创建新的条目文件夹",
+        detail_en: "Create a new item folder in the library",
+        shortcut: "Ctrl N",
+        action: CommandAction::NewItem,
+    },
+    Command {
+        name_zh: "打开主页",
+        name_en: "Open Home",
+        detail_zh: "在中间区域打开主页启动页",
+        detail_en: "Open the home launcher in the workspace",
+        shortcut: "Ctrl T",
+        action: CommandAction::OpenHome,
+    },
+    Command {
+        name_zh: "关闭当前页面",
+        name_en: "Close Current Tab",
+        detail_zh: "关闭中间区域当前标签页",
+        detail_en: "Close the active workspace tab",
+        shortcut: "Ctrl W",
+        action: CommandAction::CloseTab,
+    },
+    Command {
+        name_zh: "从 arXiv / DOI 导入",
+        name_en: "Import from arXiv / DOI",
+        detail_zh: "用 arXiv ID 或 DOI 下载论文、PDF 与笔记",
+        detail_en: "Download a paper, PDF and notes by arXiv ID or DOI",
+        shortcut: "",
+        action: CommandAction::OpenImport,
+    },
+    Command {
+        name_zh: "打开笔记",
+        name_en: "Open Notes",
+        detail_zh: "打开所选文献的 Markdown 工作区",
+        detail_en: "Open the selected item's Markdown workspace",
+        shortcut: "Ctrl E",
+        action: CommandAction::OpenNote,
+    },
+    Command {
+        name_zh: "保存笔记",
+        name_en: "Save Notes",
+        detail_zh: "保存当前 Markdown 笔记到文献文件夹",
+        detail_en: "Save the current Markdown note into the item folder",
+        shortcut: "Ctrl S",
+        action: CommandAction::SaveNote,
+    },
+    Command {
+        name_zh: "设置",
+        name_en: "Settings",
+        detail_zh: "外观、语言与书库文件夹",
+        detail_en: "Appearance, language and library folder",
+        shortcut: "Ctrl ,",
+        action: CommandAction::OpenSettings,
+    },
+    Command {
+        name_zh: "退出 OpenLiterature",
+        name_en: "Quit OpenLiterature",
+        detail_zh: "关闭应用",
+        detail_en: "Close the application",
+        shortcut: "",
+        action: CommandAction::Quit,
+    },
+];
+
+impl OpenLiterature {
+    fn new(
+        loaded: Option<data::LoadedLibrary>,
+        startup: StartupOptions,
+        default_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let onboarding = loaded.is_none();
+        let loaded = loaded.unwrap_or_else(|| data::LoadedLibrary {
+            library: data::empty_library(&default_root),
+            notice: None,
+        });
+        let library_root = match &loaded.library.source {
+            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
+            LibrarySource::Demo => default_root.clone(),
+        };
+        let query = String::new();
+        let filter = ViewFilter::All;
+        let sort = SortMode::Added;
+        let filtered = loaded.library.filtered_indices(&filter, &query, sort);
+        let selected = filtered
+            .first()
+            .map(|index| loaded.library.items[*index].id);
+        let search_input = cx.new(|cx| TextInput::new(i18n::search_placeholder(), cx));
+        let palette_input = cx.new(|cx| TextInput::new(i18n::command_placeholder(), cx));
+        let onboarding_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("书库文件夹路径", "Library folder path"),
+                default_root.display().to_string(),
+                cx,
+            )
+        });
+        let import_input = cx.new(|cx| {
+            TextInput::with_content(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"), "", cx)
+        });
+        let new_item_input = cx.new(|cx| TextInput::new(tr!("文献标题", "Paper title"), cx));
+        let settings_path_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("书库文件夹路径", "Library folder path"),
+                library_root.display().to_string(),
+                cx,
+            )
+        });
+        let selected_meta = selected.and_then(|id| {
+            loaded
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| (item.id, item.title.clone()))
+        });
+        let agent = cx.new(|cx| {
+            AgentPanel::new(
+                library_root.clone(),
+                selected_meta,
+                loaded.library.items.len(),
+                loaded
+                    .library
+                    .tags
+                    .iter()
+                    .map(|tag| tag.name.clone())
+                    .collect(),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
+            AgentEvent::LibraryChanged => this.reload_silent(cx),
+            AgentEvent::OpenItem(id) => this.open_item_tab(*id, cx),
+            AgentEvent::OpenSettings => {
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::CloseSidebar => {
+                this.show_details = false;
+                cx.notify();
+            }
+        })
+        .detach();
+        let tabs = vec![Tab {
+            id: 1,
+            kind: PageKind::Library,
+            content: None,
+        }];
+        let mut expanded_dirs = HashSet::new();
+        expanded_dirs.insert(library_root.clone());
+        if library_root.join("items").is_dir() {
+            expanded_dirs.insert(library_root.join("items"));
+        }
+        let selected_dir = if library_root.join("items").is_dir() {
+            library_root.join("items")
+        } else {
+            library_root.clone()
+        };
+
+        cx.observe(&search_input, |this, input, cx| {
+            let query = input.read(cx).content().to_string();
+            if query != this.query {
+                let has_query = !query.trim().is_empty();
+                this.query = query;
+                if has_query {
+                    this.search_menu_open = false;
+                    this.ensure_library_tab(cx);
+                }
+                this.refilter(cx);
+            }
+        })
+        .detach();
+
+        cx.observe(&palette_input, |this, _input, cx| {
+            if let Some(palette) = this.palette.as_mut() {
+                palette.index = 0;
+            }
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            library: loaded.library,
+            notice: loaded.notice,
+            query,
+            filter,
+            sort,
+            filtered,
+            selected,
+            show_sidebar: true,
+            show_details: true,
+            search_input,
+            palette_input,
+            palette: None,
+            scroll_handle: UniformListScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            startup,
+            status_message: None,
+            status_generation: 0,
+            onboarding,
+            library_root,
+            onboarding_input,
+            onboarding_error: None,
+            tabs,
+            active_tab: Some(1),
+            next_tab_id: 2,
+            search_menu_open: false,
+            expanded_dirs,
+            selected_dir,
+            new_item_open: false,
+            new_item_input,
+            new_item_error: None,
+            fs_dialog: None,
+            import_open: false,
+            import_input,
+            import_busy: false,
+            import_error: None,
+            settings_open: false,
+            field_editor: None,
+            metadata_fetch: None,
+            pending_delete: None,
+            inline_edit: None,
+            tree_menu: None,
+            quick_add_busy: false,
+            settings_path_input,
+            settings_path_error: None,
+            settings_section: SettingsSection::General,
+            pending_graph_note: None,
+            columns: load_columns(),
+            table_scroll: ScrollHandle::new(),
+            column_resize: None,
+            columns_menu: None,
+            tag_menu: None,
+            tag_filter: HashSet::new(),
+            agent,
+            pending_open_settings: false,
+            expanded_authors: HashSet::new(),
+            update: update::UpdateState::new(),
+            update_generation: 0,
+            update_auto_checked: false,
+        }
+    }
+
+    fn open_item_tab(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::Item(item_id))
+        {
+            self.active_tab = Some(tab.id);
+            self.selected = Some(item_id);
+            if let Some(item) = self.library.items.iter().find(|item| item.id == item_id) {
+                self.selected_dir = item.folder.clone();
+            }
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Item(item_id),
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.selected = Some(item_id);
+        if let Some(item) = self.library.items.iter().find(|item| item.id == item_id) {
+            self.selected_dir = item.folder.clone();
+        }
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn ensure_library_tab(&mut self, cx: &mut Context<Self>) -> u64 {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Library) {
+            let id = tab.id;
+            self.active_tab = Some(id);
+            cx.notify();
+            return id;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Library,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        cx.notify();
+        id
+    }
+
+    fn open_home_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Home) {
+            self.active_tab = Some(tab.id);
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(Tab {
+                id,
+                kind: PageKind::Home,
+                content: None,
+            });
+            self.active_tab = Some(id);
+        }
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_graph_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Graph) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+
+        let mut note_titles = Vec::new();
+        for item in &self.library.items {
+            note_titles.push((item.folder.join("notes.md"), item.title.clone()));
+            let primary = item
+                .note_path
+                .clone()
+                .or_else(|| item.notes.iter().find_map(|note| note.path.clone()));
+            if let Some(path) = primary {
+                if path.file_name().and_then(|name| name.to_str()) != Some("notes.md") {
+                    note_titles.push((path, item.title.clone()));
+                }
+            }
+            for note in &item.notes {
+                if let Some(path) = &note.path {
+                    if path.file_name().and_then(|name| name.to_str()) == Some("notes.md") {
+                        continue;
+                    }
+                    note_titles.push((path.clone(), note.title.clone()));
+                }
+            }
+        }
+        let graph = cx.new(|_| GraphView::new(&self.library_root, &note_titles));
+        let subscription = cx.subscribe(&graph, |this, _, event: &GraphEvent, cx| {
+            let GraphEvent::OpenNote(path) = event;
+            this.pending_graph_note = Some(path.clone());
+            cx.notify();
+        });
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Graph,
+            content: Some(TabContent::Graph {
+                entity: graph,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_graph_note(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item_id) = self
+            .library
+            .items
+            .iter()
+            .find(|item| path.starts_with(&item.folder))
+            .map(|item| item.id)
+        {
+            self.open_note_path(item_id, path, window, cx);
+        } else if path.is_file() {
+            cx.open_with_system(&path);
+        }
+    }
+
+    fn open_note_workspace(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let note_path = item
+            .note_path
+            .clone()
+            .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
+            .unwrap_or_else(|| item.folder.join("notes.md"));
+        self.open_note_path(item_id, note_path, window, cx);
+    }
+
+    fn open_note_path(
+        &mut self,
+        item_id: i64,
+        note_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.kind
+                == PageKind::Note {
+                    item_id,
+                    path: note_path.clone(),
+                }
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let workspace =
+            cx.new(|cx| NoteWorkspace::new_at_path(&item, note_path.clone(), window, cx));
+        let subscription =
+            cx.subscribe(
+                &workspace,
+                |this, workspace, event: &NoteEvent, cx| match event {
+                    NoteEvent::Closed => {
+                        this.close_tab_for_note_entity(workspace.entity_id(), cx);
+                    }
+                    NoteEvent::Saved {
+                        item_id,
+                        note_path,
+                        markdown,
+                    } => {
+                        if let Some(item) = this
+                            .library
+                            .items
+                            .iter_mut()
+                            .find(|item| item.id == *item_id)
+                        {
+                            let is_notes_md = item
+                                .note_path
+                                .as_deref()
+                                .is_some_and(|path| path == note_path.as_path());
+                            if is_notes_md {
+                                if let Some(note) = item.notes.first_mut() {
+                                    note.text = markdown.clone();
+                                }
+                            }
+                        }
+                        this.set_status(tr!("笔记已保存", "Note saved"), cx);
+                    }
+                    NoteEvent::Error(error) => {
+                        this.set_status(error.clone(), cx);
+                    }
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Note {
+                item_id,
+                path: note_path,
+            },
+            content: Some(TabContent::Note {
+                entity: workspace,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_pdf_path(
+        &mut self,
+        item_id: i64,
+        pdf_path: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.kind
+                == PageKind::Pdf {
+                    item_id,
+                    path: pdf_path.clone(),
+                }
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), cx));
+        let subscription = cx.subscribe(&workspace, |this, workspace, event: &PdfEvent, cx| {
+            if matches!(event, PdfEvent::Closed) {
+                this.close_tab_for_pdf_entity(workspace.entity_id(), cx);
+            }
+        });
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Pdf {
+                item_id,
+                path: pdf_path,
+            },
+            content: Some(TabContent::Pdf {
+                entity: workspace,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_note_for_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.selected_item() {
+            let id = item.id;
+            self.open_note_workspace(id, window, cx);
+        }
+    }
+
+    fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab_inner(id, cx);
+        if self.tabs.is_empty() {
+            let focus = self.search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn close_tab_inner(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let tab = self.tabs.remove(index);
+        if tab.kind == PageKind::Settings {
+            self.settings_open = false;
+        }
+        match tab.content {
+            Some(TabContent::Note { entity, .. }) => {
+                entity.update(cx, |workspace, cx| workspace.save(cx));
+            }
+            Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
+        }
+        if self.active_tab == Some(id) {
+            // Chrome-style: prefer the tab that slides into the closed slot so
+            // its close button lands under the pointer for repeated closing.
+            self.active_tab = self
+                .tabs
+                .get(index)
+                .or_else(|| self.tabs.get(index.saturating_sub(1)))
+                .map(|tab| tab.id);
+        }
+        cx.notify();
+    }
+
+    fn close_tab_for_note_entity(&mut self, entity_id: gpui::EntityId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.content,
+                Some(TabContent::Note { entity, .. }) if entity.entity_id() == entity_id
+            )
+        }) {
+            let id = tab.id;
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn close_tab_for_pdf_entity(&mut self, entity_id: gpui::EntityId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.content,
+                Some(TabContent::Pdf { entity, .. }) if entity.entity_id() == entity_id
+            )
+        }) {
+            let id = tab.id;
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_tab {
+            self.close_tab(id, window, cx);
+        }
+    }
+
+    fn tab_title(&self, tab: &Tab) -> String {
+        match &tab.kind {
+            PageKind::Home => tr!("主页", "Home").to_string(),
+            PageKind::Library => {
+                if !self.query.trim().is_empty() {
+                    format!("{} · {}", tr!("搜索", "Search"), self.query.trim())
+                } else {
+                    tr!("总览", "Overview").to_string()
+                }
+            }
+            PageKind::Graph => tr!("关系图", "Graph").to_string(),
+            PageKind::Settings => tr!("设置", "Settings").to_string(),
+            PageKind::Item(item_id) => self
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == *item_id)
+                .map(|item| item.title.clone())
+                .unwrap_or_else(|| tr!("条目", "Item").to_string()),
+            PageKind::Note { item_id, path } => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("notes.md");
+                if file_name == "notes.md" {
+                    self.library
+                        .items
+                        .iter()
+                        .find(|item| item.id == *item_id)
+                        .map(|item| format!("{} · {}", tr!("笔记", "Notes"), item.title))
+                        .unwrap_or_else(|| tr!("笔记", "Notes").to_string())
+                } else {
+                    file_name.to_string()
+                }
+            }
+            PageKind::Pdf { path, .. } => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "PDF".to_string()),
+        }
+    }
+
+    fn tab_icon(&self, tab: &Tab) -> &'static str {
+        match tab.kind {
+            PageKind::Home => "library",
+            PageKind::Library => "table",
+            PageKind::Graph => "network",
+            PageKind::Settings => "settings",
+            PageKind::Item(_) => "book-open",
+            PageKind::Note { .. } => "file-text",
+            PageKind::Pdf { .. } => "file-text",
+        }
+    }
+
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_open = true;
+        self.import_error = None;
+        self.import_busy = false;
+        self.import_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        let focus = self.import_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import_busy {
+            return;
+        }
+        self.import_open = false;
+        self.import_error = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn start_import(&mut self, cx: &mut Context<Self>) {
+        if self.import_busy {
+            return;
+        }
+        let identifier = self.import_input.read(cx).content().trim().to_string();
+        if identifier.is_empty() {
+            self.import_error =
+                Some(tr!("请输入 arXiv ID 或 DOI。", "Enter an arXiv ID or DOI.").to_string());
+            cx.notify();
+            return;
+        }
+        self.import_busy = true;
+        self.import_error = None;
+        cx.notify();
+        let root = self.library_root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { data::import::import(&root, &identifier) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.import_busy = false;
+                match result {
+                    Ok(summary) => {
+                        let loaded = data::load(Some(&this.library_root), false);
+                        this.library = loaded.library;
+                        this.notice = loaded.notice;
+                        this.query.clear();
+                        this.filter = ViewFilter::All;
+                        this.selected = this
+                            .library
+                            .items
+                            .iter()
+                            .find(|item| item.key == summary.key)
+                            .map(|item| item.id);
+                        this.refilter(cx);
+                        this.import_open = false;
+                        this.import_error = None;
+                        this.set_status(
+                            if i18n::is_zh() {
+                                format!("已导入《{}》", summary.title)
+                            } else {
+                                format!("Imported “{}”", summary.title)
+                            },
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.import_error = Some(format!("{error:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn initial_focus(&self, cx: &App) -> gpui::FocusHandle {
+        if self.onboarding {
+            self.onboarding_input.read(cx).focus_handle(cx)
+        } else {
+            self.search_input.read(cx).focus_handle(cx)
+        }
+    }
+
+    fn create_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.onboarding_input.read(cx).content().trim().to_string();
+        if raw.is_empty() {
+            self.onboarding_error = Some(
+                tr!(
+                    "请输入一个书库文件夹路径。",
+                    "Choose a folder for your library."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let root = PathBuf::from(raw);
+        match crate::data::library_db::ensure_library(&root) {
+            Ok(library) => {
+                if let Err(error) = config::save_library_root(&root) {
+                    self.onboarding_error = Some(format!(
+                        "{}: {error}",
+                        tr!("无法保存设置", "Could not save settings")
+                    ));
+                    cx.notify();
+                    return;
+                }
+                self.notice = library.items.is_empty().then(|| {
+                    data::Notice::new(
+                        "书库已创建。点击右上角“添加文献”，用 arXiv ID 或 DOI 导入第一篇论文。",
+                        "Library created. Use “Add paper” in the toolbar to import a paper by arXiv ID or DOI.",
+                    )
+                });
+                self.library = library;
+                self.library_root = root;
+                self.onboarding = false;
+                self.onboarding_error = None;
+                self.query.clear();
+                self.filter = ViewFilter::All;
+                self.refilter(cx);
+                let handle = self.search_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+                self.set_status(tr!("书库已就绪", "Library ready"), cx);
+            }
+            Err(error) => {
+                self.onboarding_error = Some(format!(
+                    "{}: {error:#}",
+                    tr!("无法创建书库", "Could not create library")
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    fn browse_library(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("选择书库文件夹", "Choose a library folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.first() {
+                    let path = path.display().to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        this.onboarding_input
+                            .update(cx, |input, cx| input.replace_content(path, cx));
+                        this.onboarding_error = None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_onboarding(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let focused = self
+            .onboarding_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let error = self.onboarding_error.clone();
+        let mut card = div()
+            .w(px(640.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p(px(28.))
+            .rounded_lg()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(10.))
+                            .bg(rgb(theme::colors().accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon("book-open", 22., theme::colors().bg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("选择书库文件夹", "Choose your library folder")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "所有 PDF、Markdown 笔记和图片都会保存在这个文件夹里。",
+                                        "Every PDF, Markdown note and image will live in this folder."
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(tr!(
+                        "每篇文献对应一个独立文件夹，包含论文 PDF、Obsidian 风格的 notes.md 和 images/ 附件目录。书库数据库与全部资料都在你选择的路径下。",
+                        "Each paper gets its own folder with the PDF, an Obsidian-friendly notes.md and an images/ attachment directory. The index and all files stay under the path you choose."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(if focused {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .child(self.onboarding_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("browse-library")
+                            .h(px(36.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.browse_library(cx)))
+                            .child(ui::icon("folder-open", 14., theme::colors().muted))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("浏览…", "Browse…")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("create-library")
+                            .h(px(36.))
+                            .px(px(18.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_library(window, cx);
+                            }))
+                            .child(ui::icon("folder-open", 14., theme::colors().bg))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("创建并打开书库", "Create and open library")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "已有书库时直接选择原文件夹即可。",
+                                "If the folder already has a library, choosing it opens it."
+                            )),
+                    ),
+            );
+        if let Some(error) = error {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 13., theme::colors().red))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().red))
+                            .child(error),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p(px(12.))
+                .rounded(px(6.))
+                .bg(rgb(theme::colors().panel_alt))
+                .border_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .child(ui::section_label(tr!("文件夹结构", "FOLDER LAYOUT")))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(16.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(
+                            "OpenLiterature/
+  library.sqlite
+  items/
+    vaswani-2017-attention/
+      paper.pdf
+      notes.md
+      images/",
+                        ),
+                ),
+        );
+
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(theme::colors().bg))
+            .text_color(rgb(theme::colors().text))
+            .font(theme::sans_font())
+            .text_size(px(13.))
+            .key_context("Onboarding")
+            .child(card)
+    }
+
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.filtered = self
+            .library
+            .filtered_indices(&self.filter, &self.query, self.sort);
+        if !self.tag_filter.is_empty() {
+            self.filtered.retain(|index| {
+                let item = &self.library.items[*index];
+                self.tag_filter
+                    .iter()
+                    .all(|tag| item.tags.iter().any(|item_tag| item_tag == tag))
+            });
+        }
+        let selected_visible = self.selected.is_some_and(|id| {
+            self.filtered
+                .iter()
+                .any(|index| self.library.items[*index].id == id)
+        });
+        if !selected_visible {
+            self.selected = self
+                .filtered
+                .first()
+                .map(|index| self.library.items[*index].id);
+        }
+        if !self.filtered.is_empty() {
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    fn set_filter(&mut self, filter: ViewFilter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.ensure_library_tab(cx);
+        self.refilter(cx);
+        self.reset_detail_scroll();
+    }
+
+    fn select_relative(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .and_then(|id| {
+                self.filtered
+                    .iter()
+                    .position(|index| self.library.items[*index].id == id)
+            })
+            .unwrap_or(0);
+        let last = self.filtered.len() - 1;
+        let next = (current as i32 + delta).clamp(0, last as i32) as usize;
+        self.selected = Some(self.library.items[self.filtered[next]].id);
+        self.scroll_handle
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        self.reset_detail_scroll();
+        cx.notify();
+    }
+
+    fn select_item(&mut self, item_id: i64, _window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(item_id);
+        if let Some(position) = self
+            .filtered
+            .iter()
+            .position(|index| self.library.items[*index].id == item_id)
+        {
+            self.scroll_handle
+                .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+        self.reset_detail_scroll();
+        cx.notify();
+    }
+
+    fn reset_detail_scroll(&self) {
+        self.detail_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search_menu(window, cx);
+    }
+
+    fn open_search_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_menu_open = false;
+        self.ensure_library_tab(cx);
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn apply_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.search_input
+            .update(cx, |input, cx| input.replace_content("", cx));
+        self.filter = ViewFilter::Tag(tag);
+        self.ensure_library_tab(cx);
+        self.search_menu_open = false;
+        self.refilter(cx);
+    }
+
+    fn open_new_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_item_open = true;
+        self.new_item_error = None;
+        self.search_menu_open = false;
+        self.palette = None;
+        self.new_item_input
+            .update(cx, |input, cx| input.replace_content("", cx));
+        let focus = self.new_item_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_new_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_item_open = false;
+        self.new_item_error = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn start_new_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.new_item_input.read(cx).content().trim().to_string();
+        if title.is_empty() {
+            self.new_item_error =
+                Some(tr!("请输入文献标题。", "Enter a title for the paper.").to_string());
+            cx.notify();
+            return;
+        }
+        let root = self.library_root.clone();
+        let result = data::library_db::create_manual_item(&root, &title);
+        match result {
+            Ok((key, _folder)) => {
+                let loaded = data::load(Some(&self.library_root), false);
+                self.library = loaded.library;
+                self.notice = loaded.notice;
+                self.new_item_open = false;
+                self.new_item_error = None;
+                self.new_item_input
+                    .update(cx, |input, cx| input.replace_content("", cx));
+                let item_id = self
+                    .library
+                    .items
+                    .iter()
+                    .find(|item| item.key == key)
+                    .map(|item| item.id);
+                self.query.clear();
+                self.filter = ViewFilter::All;
+                self.refilter(cx);
+                if let Some(item_id) = item_id {
+                    self.open_item_tab(item_id, cx);
+                }
+                let focus = self.search_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                self.set_status(
+                    if i18n::is_zh() {
+                        format!("已创建文献「{title}」")
+                    } else {
+                        format!("Created item \"{title}\"")
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                // Refreshing the tree is useful even when the database insert
+                // failed half-way, since the folder may already exist.
+                self.new_item_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_fs_dialog(&mut self, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = if self.selected_dir.is_dir() {
+            self.selected_dir.clone()
+        } else {
+            self.library_root.clone()
+        };
+        let input = cx.new(|cx| {
+            TextInput::with_content(
+                if directory {
+                    tr!("文件夹名称", "Folder name")
+                } else {
+                    tr!("文件名（如 notes.md）", "File name (e.g. notes.md)")
+                },
+                "",
+                cx,
+            )
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.fs_dialog = Some(FsDialog {
+            directory,
+            parent,
+            input,
+            error: None,
+        });
+        self.search_menu_open = false;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_fs_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fs_dialog = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn start_fs_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.fs_dialog.as_mut() else {
+            return;
+        };
+        let name = dialog.input.read(cx).content().trim().to_string();
+        let parent = dialog.parent.clone();
+        let directory = dialog.directory;
+        if name.is_empty() {
+            dialog.error = Some(tr!("请输入名称。", "Enter a name.").to_string());
+            cx.notify();
+            return;
+        }
+        if name
+            .chars()
+            .any(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            dialog.error = Some(
+                tr!(
+                    "名称不能包含路径分隔符或特殊字符。",
+                    "The name cannot contain a path separator or special characters."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let target = parent.join(&name);
+        if target.exists() {
+            dialog.error = Some(
+                tr!(
+                    "同名文件或文件夹已存在。",
+                    "A file or folder with this name already exists."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let result = if directory {
+            fs::create_dir_all(&target)
+        } else {
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                self.expanded_dirs.insert(parent.clone());
+                self.fs_dialog = None;
+                let focus = self.search_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                self.set_status(
+                    if i18n::is_zh() {
+                        format!("已创建 {name}")
+                    } else {
+                        format!("Created {name}")
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                if let Some(dialog) = self.fs_dialog.as_mut() {
+                    dialog.error = Some(format!("{error}"));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn new_item_action(&mut self, _: &NewItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_item(window, cx);
+    }
+
+    fn open_home_action(&mut self, _: &OpenHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_home_tab(cx);
+    }
+
+    fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_active_tab(window, cx);
+    }
+
+    fn new_item_confirm_action(
+        &mut self,
+        _: &NewItemConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.new_item_open {
+            self.start_new_item(window, cx);
+        }
+    }
+
+    fn new_item_dismiss_action(
+        &mut self,
+        _: &NewItemDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.new_item_open {
+            self.close_new_item(window, cx);
+        }
+    }
+
+    fn fs_confirm_action(&mut self, _: &FsConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fs_dialog.is_some() {
+            self.start_fs_create(window, cx);
+        }
+    }
+
+    fn fs_dismiss_action(&mut self, _: &FsDismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fs_dialog.is_some() {
+            self.close_fs_dialog(window, cx);
+        }
+    }
+
+    fn selected_item(&self) -> Option<&Item> {
+        self.selected
+            .and_then(|id| self.library.items.iter().find(|item| item.id == id))
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let loaded = if self.startup.demo {
+            data::load(None, true)
+        } else {
+            data::load(Some(&self.library_root), false)
+        };
+        self.library = loaded.library;
+        self.notice = loaded.notice;
+        if let ViewFilter::Collection(id) = self.filter {
+            if self.library.collection(id).is_none() {
+                self.filter = ViewFilter::All;
+            }
+        }
+        self.refilter(cx);
+        self.set_status(
+            if i18n::is_zh() {
+                format!(
+                    "已重新载入 {} 条文献",
+                    format_count(self.library.stats.items)
+                )
+            } else {
+                format!("Reloaded {} items", format_count(self.library.stats.items))
+            },
+            cx,
+        );
+    }
+
+    /// Refresh the in-memory library after an agent mutation without replacing
+    /// the status line the agent is using for progress.
+    fn reload_silent(&mut self, cx: &mut Context<Self>) {
+        let loaded = if self.startup.demo {
+            data::load(None, true)
+        } else {
+            data::load(Some(&self.library_root), false)
+        };
+        self.library = loaded.library;
+        self.notice = loaded.notice;
+        if let ViewFilter::Collection(id) = self.filter {
+            if self.library.collection(id).is_none() {
+                self.filter = ViewFilter::All;
+            }
+        }
+        self.refilter(cx);
+    }
+
+    fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_generation = self.status_generation.wrapping_add(1);
+        let generation = self.status_generation;
+        self.status_message = Some(message.into());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.status_generation == generation {
+                    this.status_message = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, light: bool, window: &mut Window, cx: &mut Context<Self>) {
+        theme::set_light_mode(light);
+        gpui_component::Theme::change(
+            if light {
+                gpui_component::ThemeMode::Light
+            } else {
+                gpui_component::ThemeMode::Dark
+            },
+            Some(window),
+            cx,
+        );
+        apply_windows_titlebar_theme(window);
+        self.set_status(
+            if light {
+                tr!("已切换到亮色主题", "Switched to light theme")
+            } else {
+                tr!("已切换到暗色主题", "Switched to dark theme")
+            },
+            cx,
+        );
+    }
+
+    fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(!theme::is_light_mode(), window, cx);
+    }
+
+    fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
+        i18n::set_lang(lang);
+        self.search_input.update(cx, |input, cx| {
+            input.set_placeholder(i18n::search_placeholder());
+            cx.notify();
+        });
+        if let Some(palette) = self.palette {
+            let placeholder = match palette.mode {
+                PaletteMode::Commands => i18n::command_placeholder(),
+                PaletteMode::QuickOpen => i18n::quick_open_placeholder(),
+            };
+            self.palette_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder);
+                cx.notify();
+            });
+        }
+        self.set_status(
+            if lang == i18n::Lang::Zh {
+                "已切换到中文"
+            } else {
+                "Switched to English"
+            },
+            cx,
+        );
+    }
+
+    fn toggle_language_action(&mut self, cx: &mut Context<Self>) {
+        self.set_language(i18n::lang().next(), cx);
+    }
+
+    fn start_field_edit(
+        &mut self,
+        item_id: i64,
+        field: EditField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.library.items.iter().find(|item| item.id == item_id) else {
+            return;
+        };
+        let value = field_value(item, field);
+        let placeholder = field_label(field);
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = if field == EditField::Tags {
+            let add = weak.clone();
+            let cancel = cancel.clone();
+            let input = cx.new(|cx| {
+                TextInput::with_content(tr!("输入标签后回车", "Type a tag and press Enter"), "", cx)
+                    .on_submit(move |_, app| {
+                        let _ = add.update(app, |this, cx| this.add_tag_from_input(cx));
+                    })
+                    .on_cancel(move |_, app| {
+                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
+                    })
+            });
+            FieldInput::Tags {
+                input,
+                tags: item.tags.clone(),
+            }
+        } else if field == EditField::Abstract {
+            let value = value.clone();
+            FieldInput::Multi(cx.new(|cx| TextareaState::new(window, cx).default_value(value)))
+        } else {
+            FieldInput::Single(cx.new(|cx| {
+                TextInput::with_content(placeholder, &value, cx)
+                    .on_submit(move |_, app| {
+                        let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
+                    })
+                    .on_cancel(move |_, app| {
+                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
+                    })
+            }))
+        };
+        let focus = match &input {
+            FieldInput::Single(input) => Some(input.read(cx).focus_handle(cx)),
+            FieldInput::Multi(input) => Some(input.read(cx).focus_handle(cx)),
+            FieldInput::Tags { input, .. } => Some(input.read(cx).focus_handle(cx)),
+        };
+        self.field_editor = Some(FieldEditor {
+            item_id,
+            field,
+            input,
+        });
+        if field != EditField::ItemType {
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_tag_from_input(&mut self, cx: &mut Context<Self>) {
+        let Some(FieldEditor {
+            input: FieldInput::Tags { input, .. },
+            ..
+        }) = &self.field_editor
+        else {
+            return;
+        };
+        let input = input.clone();
+        let text = input.read(cx).content().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(FieldEditor {
+            input: FieldInput::Tags { tags, .. },
+            ..
+        }) = &mut self.field_editor
+        {
+            if !tags.iter().any(|tag| tag == &text) {
+                tags.push(text);
+            }
+        }
+        input.update(cx, |input, cx| input.replace_content("", cx));
+        cx.notify();
+    }
+
+    fn toggle_editor_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        let Some(FieldEditor {
+            input: FieldInput::Tags { tags, .. },
+            ..
+        }) = &mut self.field_editor
+        else {
+            return;
+        };
+        if let Some(index) = tags.iter().position(|current| current == &tag) {
+            tags.remove(index);
+        } else {
+            tags.push(tag);
+        }
+        cx.notify();
+    }
+
+    fn cancel_field_edit(&mut self, cx: &mut Context<Self>) {
+        self.field_editor = None;
+        cx.notify();
+    }
+
+    fn submit_field_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.field_editor.take() else {
+            return;
+        };
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == editor.item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut fields = library_db::ItemFields::from_item(&item);
+        match &editor.input {
+            FieldInput::Single(input) => {
+                let value = input.read(cx).content().to_string();
+                apply_field(&mut fields, editor.field, &value);
+            }
+            FieldInput::Multi(input) => {
+                let value = input.read(cx).value().to_string();
+                apply_field(&mut fields, editor.field, &value);
+            }
+            FieldInput::Tags { tags, .. } => {
+                fields.tags = tags.clone();
+            }
+        }
+        self.save_item_fields(editor.item_id, fields, cx);
+    }
+
+    fn save_item_fields(
+        &mut self,
+        item_id: i64,
+        fields: library_db::ItemFields,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        match library_db::update_item(&self.library_root, item_id, &item.key, &fields) {
+            Ok(()) => {
+                self.selected = Some(item_id);
+                self.reload(cx);
+                self.set_status(tr!("条目信息已保存", "Item metadata saved"), cx);
+            }
+            Err(error) => {
+                self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+            }
+        }
+    }
+
+    fn open_metadata_fetch(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.library.items.iter().find(|item| item.id == item_id) else {
+            return;
+        };
+        let seed = if !item.doi.is_empty() {
+            item.doi.clone()
+        } else if !item.url.is_empty() {
+            item.url.clone()
+        } else {
+            String::new()
+        };
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"),
+                &seed,
+                cx,
+            )
+            .on_submit(move |_, app| {
+                let _ = submit.update(app, |this, cx| this.submit_metadata_fetch(cx));
+            })
+            .on_cancel(move |_, app| {
+                let _ = cancel.update_in(app, |this, window, cx| {
+                    this.close_metadata_fetch(window, cx);
+                });
+            })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.metadata_fetch = Some(MetadataFetch {
+            item_id,
+            input,
+            busy: false,
+            error: None,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_metadata_fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.metadata_fetch.as_ref().is_some_and(|fetch| fetch.busy) {
+            return;
+        }
+        self.metadata_fetch = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn submit_metadata_fetch(&mut self, cx: &mut Context<Self>) {
+        let Some(fetch) = self.metadata_fetch.as_mut() else {
+            return;
+        };
+        if fetch.busy {
+            return;
+        }
+        let identifier = fetch.input.read(cx).content().trim().to_string();
+        if identifier.is_empty() {
+            fetch.error = Some(
+                tr!(
+                    "请输入 arXiv ID、DOI 或链接。",
+                    "Enter an arXiv ID, DOI or URL."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let item_id = fetch.item_id;
+        fetch.busy = true;
+        fetch.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { data::import::fetch_metadata(&identifier) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(fetch) = this.metadata_fetch.as_mut() {
+                    fetch.busy = false;
+                    if let Err(error) = &result {
+                        fetch.error = Some(format!("{error:#}"));
+                    }
+                }
+                if let Ok(metadata) = result {
+                    let Some(item) = this
+                        .library
+                        .items
+                        .iter()
+                        .find(|item| item.id == item_id)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let mut fields = library_db::ItemFields::from_item(&item);
+                    fields.item_type = metadata.item_type;
+                    fields.title = metadata.title;
+                    fields.creators = metadata.creators;
+                    fields.date = metadata.date;
+                    fields.publication = metadata.publication;
+                    fields.volume = metadata.volume;
+                    fields.issue = metadata.issue;
+                    fields.pages = metadata.pages;
+                    fields.doi = metadata.doi;
+                    fields.url = metadata.url;
+                    fields.publisher = metadata.publisher;
+                    fields.abstract_note = metadata.abstract_note;
+                    if !metadata.tags.is_empty() {
+                        fields.tags = metadata.tags;
+                    }
+                    this.metadata_fetch = None;
+                    this.save_item_fields(item_id, fields, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn create_item_note(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let path = next_markdown_path(&item.folder);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(error) = fs::write(&path, format!("# {}\n\n", item.title)) {
+            self.set_status(format!("{}: {error}", tr!("创建失败", "Create failed")), cx);
+            return;
+        }
+        self.reload(cx);
+        self.open_note_path(item_id, path, window, cx);
+    }
+
+    fn request_delete(&mut self, pending: PendingDelete, cx: &mut Context<Self>) {
+        self.pending_delete = Some(pending);
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.pending_delete = None;
+        cx.notify();
+    }
+
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        let result = if let (Some(item_id), Some(key)) = (pending.item_id, &pending.item_key) {
+            library_db::remove_item(&self.library_root, item_id, key)
+        } else if pending.is_dir {
+            fs::remove_dir_all(&pending.path).map_err(|error| anyhow::anyhow!("删除失败：{error}"))
+        } else {
+            fs::remove_file(&pending.path).map_err(|error| anyhow::anyhow!("删除失败：{error}"))
+        };
+        if let Err(error) = result {
+            self.set_status(format!("{error:#}"), cx);
+            cx.notify();
+            return;
+        }
+        if pending.item_id.is_none() {
+            if let (Some(key), Some(folder)) = (&pending.item_key, &pending.item_folder) {
+                let relative = pending
+                    .path
+                    .strip_prefix(folder)
+                    .unwrap_or(&pending.path)
+                    .display()
+                    .to_string();
+                let _ = library_db::remove_file_record(&self.library_root, key, &relative);
+            }
+        }
+        if let Some(item_id) = pending.item_id {
+            self.close_tabs_for_item(item_id, cx);
+        }
+        self.close_tabs_for_path(&pending.path, cx);
+        self.reload(cx);
+        self.set_status(tr!("已删除", "Deleted"), cx);
+    }
+
+    fn close_tabs_for_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| match &tab.kind {
+                PageKind::Item(id) => *id == item_id,
+                PageKind::Note { item_id: id, .. } | PageKind::Pdf { item_id: id, .. } => {
+                    *id == item_id
+                }
+                _ => false,
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn close_tabs_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| match &tab.kind {
+                PageKind::Note { path: open, .. } | PageKind::Pdf { path: open, .. } => {
+                    open == path || open.starts_with(path)
+                }
+                _ => false,
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    fn start_inline_create(
+        &mut self,
+        kind: InlineKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = match kind {
+            InlineKind::NewItem => {
+                let items = self.library_root.join("items");
+                let _ = fs::create_dir_all(&items);
+                items
+            }
+            InlineKind::NewFolder | InlineKind::NewFile => {
+                if self.selected_dir.is_dir() {
+                    self.selected_dir.clone()
+                } else {
+                    self.library_root.clone()
+                }
+            }
+            InlineKind::Rename => return,
+        };
+        let placeholder = match kind {
+            InlineKind::NewItem => tr!("文献标题", "Paper title"),
+            InlineKind::NewFolder => tr!("文件夹名称", "Folder name"),
+            InlineKind::NewFile => tr!("文件名（如 notes.md）", "File name (e.g. notes.md)"),
+            InlineKind::Rename => tr!("新名称", "New name"),
+        };
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::new(placeholder, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
+                })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.expanded_dirs.insert(parent.clone());
+        self.inline_edit = Some(InlineEdit {
+            parent,
+            path: None,
+            kind,
+            input,
+        });
+        self.tree_menu = None;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn start_inline_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::with_content(tr!("新名称", "New name"), &name, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
+                })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.expanded_dirs.insert(parent.clone());
+        self.inline_edit = Some(InlineEdit {
+            parent,
+            path: Some(path),
+            kind: InlineKind::Rename,
+            input,
+        });
+        self.tree_menu = None;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
+        self.inline_edit = None;
+        cx.notify();
+    }
+
+    fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_edit.as_ref() else {
+            return;
+        };
+        let kind = edit.kind;
+        let parent = edit.parent.clone();
+        let path = edit.path.clone();
+        let name = edit.input.read(cx).content().trim().to_string();
+        if name.is_empty() {
+            self.set_status(tr!("请输入名称。", "Enter a name."), cx);
+            return;
+        }
+        if kind != InlineKind::NewItem
+            && name
+                .chars()
+                .any(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            self.set_status(
+                tr!(
+                    "名称不能包含路径分隔符或特殊字符。",
+                    "The name cannot contain a path separator or special characters."
+                ),
+                cx,
+            );
+            return;
+        }
+
+        if kind == InlineKind::Rename {
+            let Some(old_path) = path else {
+                return;
+            };
+            let new_path = parent.join(&name);
+            if old_path == new_path {
+                self.inline_edit = None;
+                cx.notify();
+                return;
+            }
+            if new_path.exists() {
+                self.set_status(
+                    tr!(
+                        "同名文件或文件夹已存在。",
+                        "A file or folder with this name already exists."
+                    ),
+                    cx,
+                );
+                return;
+            }
+            let is_item = old_path.join("metadata.json").is_file();
+            let old_key = old_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            let new_key = new_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            if let Err(error) = fs::rename(&old_path, &new_path) {
+                self.set_status(format!("{error}"), cx);
+                return;
+            }
+            if is_item {
+                let _ = library_db::rename_item_key(&self.library_root, &old_key, &new_key);
+                self.close_tabs_for_path(&old_path, cx);
+                self.reload(cx);
+                if let Some(item) = self
+                    .library
+                    .items
+                    .iter()
+                    .find(|item| item.folder == new_path)
+                    .map(|item| item.id)
+                {
+                    self.selected = Some(item);
+                }
+            } else {
+                self.close_tabs_for_path(&old_path, cx);
+                self.reload(cx);
+            }
+            if self.selected_dir == old_path || self.selected_dir.starts_with(&old_path) {
+                self.selected_dir = new_path.clone();
+            }
+            self.inline_edit = None;
+            self.set_status(tr!("已重命名", "Renamed"), cx);
+            return;
+        }
+
+        let target = parent.join(&name);
+        if target.exists() {
+            self.set_status(
+                tr!(
+                    "同名文件或文件夹已存在。",
+                    "A file or folder with this name already exists."
+                ),
+                cx,
+            );
+            return;
+        }
+        let result = match kind {
+            InlineKind::NewItem => {
+                library_db::create_manual_item(&self.library_root, &name).map(|(_, folder)| folder)
+            }
+            InlineKind::NewFolder => fs::create_dir_all(&target)
+                .map(|_| target.clone())
+                .map_err(|error| anyhow::anyhow!("{error}")),
+            InlineKind::NewFile => {
+                let open = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target);
+                match open {
+                    Ok(_) => {
+                        if target
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                        {
+                            let _ = fs::write(&target, format!("# {}\n\n", name));
+                        }
+                        Ok(target.clone())
+                    }
+                    Err(error) => Err(anyhow::anyhow!("{error}")),
+                }
+            }
+            InlineKind::Rename => unreachable!(),
+        };
+
+        match result {
+            Ok(created) => {
+                self.inline_edit = None;
+                self.expanded_dirs.insert(parent.clone());
+                self.selected_dir = if created.is_dir() {
+                    created.clone()
+                } else {
+                    parent.clone()
+                };
+                self.reload(cx);
+                if kind == InlineKind::NewItem {
+                    if let Some(item) = self
+                        .library
+                        .items
+                        .iter()
+                        .find(|item| item.folder == created)
+                        .map(|item| item.id)
+                    {
+                        self.selected = Some(item);
+                        self.open_item_tab(item, cx);
+                    }
+                }
+                self.set_status(
+                    if i18n::is_zh() {
+                        format!("已创建 {name}")
+                    } else {
+                        format!("Created {name}")
+                    },
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+            }
+        }
+    }
+
+    fn open_tree_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        path: PathBuf,
+        is_dir: bool,
+        item_id: Option<i64>,
+        item_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_menu = Some(TreeMenu {
+            position,
+            path,
+            is_dir,
+            item_id,
+            item_key,
+        });
+        cx.notify();
+    }
+
+    fn close_tree_menu(&mut self, cx: &mut Context<Self>) {
+        self.tree_menu = None;
+        cx.notify();
+    }
+
+    fn move_tree_path(&mut self, source: PathBuf, target: PathBuf, cx: &mut Context<Self>) {
+        if !source.exists() || !target.is_dir() {
+            return;
+        }
+        if source == target || target.starts_with(&source) {
+            return;
+        }
+        if source.join("metadata.json").is_file() {
+            self.set_status(
+                tr!(
+                    "条目文件夹不能移动，请在条目页中管理文件。",
+                    "Item folders cannot be moved; manage their files from the item page."
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(name) = source.file_name().map(ToOwned::to_owned) else {
+            return;
+        };
+        let destination = target.join(name);
+        if destination.exists() {
+            self.set_status(
+                tr!(
+                    "目标位置已有同名文件。",
+                    "A file with this name already exists there."
+                ),
+                cx,
+            );
+            return;
+        }
+        match fs::rename(&source, &destination) {
+            Ok(()) => {
+                self.close_tabs_for_path(&source, cx);
+                self.selected_dir = target.clone();
+                self.expanded_dirs.insert(target);
+                self.reload(cx);
+                self.set_status(tr!("已移动", "Moved"), cx);
+            }
+            Err(error) => {
+                self.set_status(format!("{error}"), cx);
+            }
+        }
+    }
+
+    fn quick_add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let pdfs: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        if pdfs.is_empty() {
+            self.set_status(tr!("请选择 PDF 文件。", "Please choose PDF files."), cx);
+            return;
+        }
+        if self.quick_add_busy {
+            return;
+        }
+        let root = self.library_root.clone();
+        self.quick_add_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    pdfs.into_iter()
+                        .map(|path| data::import::import_local_pdf(&root, &path))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.quick_add_busy = false;
+                let mut last_folder = None;
+                let mut errors = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(summary) => last_folder = Some(summary.folder),
+                        Err(error) => errors.push(format!("{error:#}")),
+                    }
+                }
+                this.reload(cx);
+                if let Some(folder) = last_folder {
+                    if let Some(item) = this
+                        .library
+                        .items
+                        .iter()
+                        .find(|item| item.folder == folder)
+                        .map(|item| item.id)
+                    {
+                        this.selected = Some(item);
+                        this.open_item_tab(item, cx);
+                    }
+                }
+                if let Some(error) = errors.first() {
+                    this.set_status(error.clone(), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_pdfs(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr!("选择 PDF 文件", "Choose PDF files").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.quick_add_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn browse_settings_library(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("选择书库文件夹", "Choose a library folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.first() {
+                    let path = path.display().to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings_path_input
+                            .update(cx, |input, cx| input.replace_content(path, cx));
+                        this.settings_path_error = None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_settings_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_path_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.settings_path_error =
+                Some(tr!("请输入书库文件夹路径。", "Enter a library folder path.").to_string());
+            cx.notify();
+            return;
+        }
+        let path = PathBuf::from(raw);
+        if let Err(error) = fs::create_dir_all(&path) {
+            self.settings_path_error = Some(format!("{error}"));
+            cx.notify();
+            return;
+        }
+        let loaded = data::load(Some(&path), false);
+        if !matches!(loaded.library.source, LibrarySource::Local { .. }) {
+            self.settings_path_error = Some(
+                tr!(
+                    "无法打开该文件夹作为书库。",
+                    "This folder could not be opened as a library."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+        if let Err(error) = config::save_library_root(&path) {
+            self.settings_path_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.library_root = path.clone();
+        self.library = loaded.library;
+        self.notice = loaded.notice;
+        self.startup.demo = false;
+        self.startup.library = None;
+        self.startup.add = None;
+        self.query.clear();
+        self.filter = ViewFilter::All;
+        self.selected = None;
+        self.expanded_authors.clear();
+        self.expanded_dirs.clear();
+        let items = path.join("items");
+        self.expanded_dirs.insert(path.clone());
+        if items.is_dir() {
+            self.expanded_dirs.insert(items.clone());
+        }
+        self.selected_dir = items;
+        self.settings_path_error = None;
+        self.settings_open = false;
+        self.onboarding = false;
+        self.search_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        self.ensure_library_tab(cx);
+        self.refilter(cx);
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.set_status(tr!("已切换书库文件夹", "Library folder switched"), cx);
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.import_open = false;
+        self.palette = None;
+        self.settings_path_error = None;
+        let path = self.library_root.display().to_string();
+        self.settings_path_input
+            .update(cx, |input, cx| input.replace_content(path, cx));
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Settings) {
+            self.active_tab = Some(tab.id);
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(Tab {
+                id,
+                kind: PageKind::Settings,
+                content: None,
+            });
+            self.active_tab = Some(id);
+        }
+        self.search_menu_open = false;
+        let focus = self.focus_handle.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::Settings)
+            .map(|tab| tab.id)
+        {
+            self.close_tab_inner(id, cx);
+        }
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn copy_citation(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        let citation = item.citation();
+        cx.write_to_clipboard(ClipboardItem::new_string(citation));
+        self.set_status(
+            tr!("引用已复制到剪贴板", "Citation copied to clipboard"),
+            cx,
+        );
+    }
+
+    fn open_attachment(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(path) = path else {
+            self.set_status(
+                tr!("此文献没有附件路径", "This item has no attachment path"),
+                cx,
+            );
+            return;
+        };
+        if path.exists() {
+            cx.open_with_system(&path);
+            self.set_status(
+                if i18n::is_zh() {
+                    format!(
+                        "已打开 {}",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("附件")
+                    )
+                } else {
+                    format!(
+                        "Opened {}",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("attachment")
+                    )
+                },
+                cx,
+            );
+        } else {
+            self.set_status(
+                if i18n::is_zh() {
+                    format!("未找到附件：{}", path.display())
+                } else {
+                    format!("Attachment not found: {}", path.display())
+                },
+                cx,
+            );
+        }
+    }
+
+    fn open_url(&mut self, url: String, cx: &mut Context<Self>) {
+        if url.is_empty() {
+            return;
+        }
+        cx.open_url(&url);
+        self.set_status(
+            tr!(
+                "已在默认浏览器中打开链接",
+                "Opened link in the default browser"
+            ),
+            cx,
+        );
+    }
+
+    fn open_data_folder(&mut self, cx: &mut Context<Self>) {
+        let path = match &self.library.source {
+            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
+            LibrarySource::Demo => {
+                let path = std::env::temp_dir().join("openliterature-demo");
+                let _ = std::fs::create_dir_all(&path);
+                path
+            }
+        };
+        cx.open_with_system(&path);
+        self.set_status(
+            if i18n::is_zh() {
+                format!("已打开 {}", path.display())
+            } else {
+                format!("Opened {}", path.display())
+            },
+            cx,
+        );
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        let item_id = item.id;
+        self.open_item_tab(item_id, cx);
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = Some(Palette { mode, index: 0 });
+        self.palette_input.update(cx, |input, cx| {
+            input.clear(window, cx);
+            input.set_placeholder(match mode {
+                PaletteMode::Commands => i18n::command_placeholder(),
+                PaletteMode::QuickOpen => i18n::quick_open_placeholder(),
+            });
+            cx.notify();
+        });
+        let handle = self.palette_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.focus_search(window, cx);
+        cx.notify();
+    }
+
+    fn palette_query(&self, cx: &Context<Self>) -> String {
+        self.palette_input.read(cx).content().trim().to_lowercase()
+    }
+
+    fn filtered_commands(&self, query: &str) -> Vec<&'static Command> {
+        COMMANDS
+            .iter()
+            .filter(|command| {
+                query.is_empty()
+                    || command.name().to_lowercase().contains(query)
+                    || command.detail().to_lowercase().contains(query)
+            })
+            .collect()
+    }
+
+    fn palette_item_matches(&self, query: &str) -> Vec<usize> {
+        let sort = if query.is_empty() {
+            SortMode::Added
+        } else {
+            SortMode::Title
+        };
+        let mut matches = self.library.filtered_indices(&ViewFilter::All, query, sort);
+        matches.truncate(8);
+        matches
+    }
+
+    fn palette_len(&self, cx: &Context<Self>) -> usize {
+        let query = self.palette_query(cx);
+        match self.palette.map(|palette| palette.mode) {
+            Some(PaletteMode::Commands) => self.filtered_commands(&query).len(),
+            Some(PaletteMode::QuickOpen) => self.palette_item_matches(&query).len(),
+            None => 0,
+        }
+    }
+
+    fn palette_move(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let len = self.palette_len(cx);
+        if len == 0 {
+            return;
+        }
+        if let Some(palette) = self.palette.as_mut() {
+            let len = len as i32;
+            palette.index = (palette.index as i32 + delta).rem_euclid(len) as usize;
+            cx.notify();
+        }
+    }
+
+    fn run_command(&mut self, action: CommandAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            CommandAction::Reload => self.reload(cx),
+            CommandAction::FocusSearch => self.focus_search(window, cx),
+            CommandAction::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                cx.notify();
+            }
+            CommandAction::ToggleDetails => {
+                self.show_details = !self.show_details;
+                cx.notify();
+            }
+            CommandAction::CopyCitation => self.copy_citation(cx),
+            CommandAction::OpenDataFolder => self.open_data_folder(cx),
+            CommandAction::OpenSettings => self.open_settings(window, cx),
+            CommandAction::OpenImport => self.open_import(window, cx),
+            CommandAction::OpenNote => self.toggle_or_open_note(window, cx),
+            CommandAction::SaveNote => {
+                if let Some(workspace) = self.active_note() {
+                    workspace.update(cx, |workspace, cx| workspace.save(cx));
+                }
+            }
+            CommandAction::NewItem => self.open_new_item(window, cx),
+            CommandAction::OpenHome => self.open_home_tab(cx),
+            CommandAction::CloseTab => self.close_active_tab(window, cx),
+            CommandAction::Quit => cx.quit(),
+        }
+    }
+
+    fn palette_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette else {
+            return;
+        };
+        let query = self.palette_query(cx);
+        match palette.mode {
+            PaletteMode::Commands => {
+                let commands = self.filtered_commands(&query);
+                if let Some(command) =
+                    commands.get(palette.index.min(commands.len().saturating_sub(1)))
+                {
+                    let action = command.action;
+                    self.close_palette(window, cx);
+                    self.run_command(action, window, cx);
+                }
+            }
+            PaletteMode::QuickOpen => {
+                let matches = self.palette_item_matches(&query);
+                if let Some(index) = matches.get(palette.index.min(matches.len().saturating_sub(1)))
+                {
+                    let item_id = self.library.items[*index].id;
+                    self.close_palette(window, cx);
+                    self.quick_open(item_id, window, cx);
+                }
+            }
+        }
+    }
+
+    fn quick_open(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = ViewFilter::All;
+        self.query.clear();
+        self.search_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        self.refilter(cx);
+        self.selected = Some(item_id);
+        if let Some(position) = self
+            .filtered
+            .iter()
+            .position(|index| self.library.items[*index].id == item_id)
+        {
+            self.scroll_handle
+                .scroll_to_item(position, ScrollStrategy::Center);
+        }
+        self.reset_detail_scroll();
+        self.ensure_library_tab(cx);
+        cx.notify();
+    }
+
+    // Actions -----------------------------------------------------------------
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_relative(1, cx);
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_relative(-1, cx);
+    }
+
+    fn focus_search_action(
+        &mut self,
+        _: &FocusSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_search(window, cx);
+    }
+
+    fn reload_action(&mut self, _: &ReloadLibrary, _: &mut Window, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar = !self.show_sidebar;
+        cx.notify();
+    }
+
+    fn toggle_details(&mut self, _: &ToggleDetails, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_details = !self.show_details;
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, _: &ToggleTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_theme_action(window, cx);
+    }
+
+    fn toggle_language(&mut self, _: &ToggleLanguage, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_language_action(cx);
+    }
+
+    fn open_settings_action(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+    }
+
+    fn settings_dismiss_action(
+        &mut self,
+        _: &SettingsDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+        }
+    }
+
+    fn open_import_action(&mut self, _: &OpenImport, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_import(window, cx);
+    }
+
+    fn import_confirm_action(&mut self, _: &ImportConfirm, _: &mut Window, cx: &mut Context<Self>) {
+        if self.import_open {
+            self.start_import(cx);
+        }
+    }
+
+    fn import_dismiss_action(
+        &mut self,
+        _: &ImportDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_open {
+            self.close_import(window, cx);
+        }
+    }
+
+    fn open_note_action(&mut self, _: &OpenNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_or_open_note(window, cx);
+    }
+
+    fn toggle_or_open_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.active_note() {
+            workspace.update(cx, |workspace, cx| workspace.toggle_mode(cx));
+            return;
+        }
+        self.open_note_for_selected(window, cx);
+    }
+
+    fn active_note(&self) -> Option<Entity<NoteWorkspace>> {
+        let active = self.active_tab?;
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == active)
+            .and_then(|tab| match &tab.content {
+                Some(TabContent::Note { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+    }
+
+    fn save_note_action(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.active_note() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| workspace.save(cx));
+    }
+
+    fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_selected(cx);
+    }
+
+    fn command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::Commands, window, cx);
+    }
+
+    fn quick_open_palette(
+        &mut self,
+        _: &OpenQuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::QuickOpen, window, cx);
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column_resize.is_some() {
+            self.column_resize = None;
+            self.persist_columns();
+            cx.notify();
+            return;
+        }
+        if self.tag_menu.is_some() {
+            self.tag_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.columns_menu.is_some() {
+            self.columns_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.tree_menu.is_some() {
+            self.tree_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.inline_edit.is_some() {
+            self.inline_edit = None;
+            cx.notify();
+            return;
+        }
+        if self.search_menu_open {
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        if self.fs_dialog.is_some() {
+            self.close_fs_dialog(window, cx);
+            return;
+        }
+        if self.new_item_open {
+            self.close_new_item(window, cx);
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|tab| Some(tab.id) == self.active_tab && tab.kind == PageKind::Settings)
+        {
+            self.close_settings(window, cx);
+            return;
+        }
+        if self.import_open {
+            self.close_import(window, cx);
+            return;
+        }
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.search_input
+                .update(cx, |input, cx| input.clear(window, cx));
+            self.refilter(cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn copy_citation_action(&mut self, _: &CopyCitation, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_citation(cx);
+    }
+
+    fn open_data_folder_action(
+        &mut self,
+        _: &OpenDataFolder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_data_folder(cx);
+    }
+
+    fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+
+    fn palette_next(&mut self, _: &PaletteNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette_move(1, cx);
+    }
+
+    fn palette_prev(&mut self, _: &PalettePrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette_move(-1, cx);
+    }
+
+    fn palette_confirm_action(
+        &mut self,
+        _: &PaletteConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_confirm(window, cx);
+    }
+
+    fn palette_dismiss(&mut self, _: &PaletteDismiss, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+    }
+
+    // Rendering ---------------------------------------------------------------
+
+    fn icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        icon_name: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let tooltip_text = match icon_name {
+            "settings" => tr!("设置", "Settings"),
+            "panel-left" => tr!("显示或隐藏左侧边栏", "Toggle the left sidebar"),
+            "panel-right" => tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
+            "table" => tr!("总览页", "Overview"),
+            "network" => tr!("关系图", "Graph"),
+            "refresh" => tr!("刷新", "Refresh"),
+            "plus" => tr!("新建文献", "New item"),
+            "folder-plus" => tr!("新建文件夹", "New folder"),
+            "file-plus" => tr!("新建文件", "New file"),
+            _ => tr!("按钮", "Button"),
+        };
+        div()
+            .id(id)
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .bg(if active {
+                rgb(theme::colors().active)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
+            .on_click(cx.listener(on_click))
+            .child(ui::icon(
+                icon_name,
+                15.,
+                if active {
+                    theme::colors().text_strong
+                } else {
+                    theme::colors().muted
+                },
+            ))
+    }
+
+    fn window_control_button(
+        &self,
+        id: &'static str,
+        icon_name: &'static str,
+        close: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let hover_bg = if close {
+            if theme::is_light_mode() {
+                0xfbe5e5
+            } else {
+                0x4a2024
+            }
+        } else {
+            theme::colors().hover
+        };
+        let tooltip_text = match icon_name {
+            "window-minimize" => tr!("最小化", "Minimize"),
+            "window-maximize" => tr!("最大化", "Maximize"),
+            "window-restore" => tr!("还原窗口", "Restore window"),
+            _ => tr!("关闭窗口", "Close window"),
+        };
+        div()
+            .id(id)
+            .w(px(44.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
+            .hover(move |style| style.bg(rgb(hover_bg)))
+            .on_click(cx.listener(on_click))
+            .child(ui::icon(icon_name, 12., theme::colors().muted))
+    }
+
+    fn toggle_maximize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(hwnd) = native_window_handle(window) {
+                const SW_MAXIMIZE: i32 = 3;
+                const SW_RESTORE: i32 = 9;
+
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+                }
+
+                let command = if window.is_maximized() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, command);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if !window.is_maximized() {
+                window.zoom_window();
+            }
+        }
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspaces: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Note { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+            .collect();
+        for workspace in workspaces {
+            workspace.update(cx, |workspace, cx| workspace.save(cx));
+        }
+        window.remove_window();
+    }
+}
+
+impl Render for OpenLiterature {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.onboarding {
+            return self.render_onboarding(window, cx).into_any_element();
+        }
+        if self.pending_open_settings {
+            self.pending_open_settings = false;
+            self.open_settings(window, cx);
+        }
+        if !self.update_auto_checked {
+            self.update_auto_checked = true;
+            if std::env::var_os("OPENLITERATURE_DISABLE_UPDATE_CHECK").is_none() {
+                cx.defer_in(window, |this, _, cx| this.check_updates(true, cx));
+            }
+        }
+        if let Some(path) = self.pending_graph_note.take() {
+            self.open_graph_note(path, window, cx);
+        }
+        let selected_meta = self
+            .selected_item()
+            .map(|item| (item.id, item.title.clone()));
+        let tags = self
+            .library
+            .tags
+            .iter()
+            .map(|tag| tag.name.clone())
+            .collect();
+        let library_items = self.library.items.len();
+        let library_root = self.library_root.clone();
+        let context_changed = self.agent.update(cx, |agent, cx| {
+            agent.set_context(&library_root, selected_meta, library_items, tags, cx)
+        });
+        if context_changed {
+            cx.notify();
+        }
+        let mut body = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden();
+        if self.show_sidebar {
+            body = body.child(self.render_sidebar(cx));
+        }
+        body = body.child(self.render_workspace(window, cx));
+        if self.show_details {
+            body = body.child(self.agent.clone());
+        }
+
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme::colors().bg))
+            .text_color(rgb(theme::colors().text))
+            .font(theme::sans_font())
+            .text_size(px(13.))
+            .key_context("OpenLiterature")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::focus_search_action))
+            .on_action(cx.listener(Self::reload_action))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_details))
+            .on_action(cx.listener(Self::open_selected_action))
+            .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::quick_open_palette))
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::copy_citation_action))
+            .on_action(cx.listener(Self::open_data_folder_action))
+            .on_action(cx.listener(Self::toggle_theme))
+            .on_action(cx.listener(Self::toggle_language))
+            .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::settings_dismiss_action))
+            .on_action(cx.listener(Self::open_home_action))
+            .on_action(cx.listener(Self::close_tab_action))
+            .on_action(cx.listener(Self::new_item_action))
+            .on_action(cx.listener(Self::new_item_confirm_action))
+            .on_action(cx.listener(Self::new_item_dismiss_action))
+            .on_action(cx.listener(Self::fs_confirm_action))
+            .on_action(cx.listener(Self::fs_dismiss_action))
+            .on_action(cx.listener(Self::open_import_action))
+            .on_action(cx.listener(Self::import_confirm_action))
+            .on_action(cx.listener(Self::import_dismiss_action))
+            .on_action(cx.listener(Self::open_note_action))
+            .on_action(cx.listener(Self::save_note_action))
+            .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::palette_next))
+            .on_action(cx.listener(Self::palette_prev))
+            .on_action(cx.listener(Self::palette_confirm_action))
+            .on_action(cx.listener(Self::palette_dismiss))
+            .child(self.render_top_bar(window, cx))
+            .child(body)
+            .child(self.render_status_bar(cx));
+
+        if self.palette.is_some() {
+            root = root.child(self.render_palette(cx));
+        }
+        if self.import_open {
+            root = root.child(self.render_import_dialog(cx));
+        }
+        if self.new_item_open {
+            root = root.child(self.render_new_item_dialog(cx));
+        }
+        if self.fs_dialog.is_some() {
+            root = root.child(self.render_fs_dialog(cx));
+        }
+        if self.metadata_fetch.is_some() {
+            root = root.child(self.render_metadata_fetch(cx));
+        }
+        if self.pending_delete.is_some() {
+            root = root.child(self.render_delete_confirm(cx));
+        }
+        if self.tree_menu.is_some() {
+            root = root.child(self.render_tree_menu(cx));
+        }
+        if self.columns_menu.is_some() {
+            root = root.child(self.render_columns_menu(cx));
+        }
+        if self.tag_menu.is_some() {
+            root = root.child(self.render_tag_menu(cx));
+        }
+        if self.column_resize.is_some() {
+            root = root.child(self.render_column_resize_overlay(cx));
+        }
+        root.into_any_element()
+    }
+}
+
+impl OpenLiterature {
+    fn breadcrumb_segments(&self, title: &str) -> Vec<Div> {
+        let mut segments = Vec::new();
+        let names: Vec<String> = match &self.filter {
+            ViewFilter::Collection(id) => self
+                .library
+                .collection_path(*id)
+                .into_iter()
+                .map(|collection| collection.name.clone())
+                .collect(),
+            _ => vec![title.to_string()],
+        };
+        for name in names {
+            segments.push(div().child(ui::icon("chevron-right", 9., theme::colors().faint)));
+            segments.push(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(name),
+            );
+        }
+        segments
+    }
+
+    fn render_top_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let maximized = window.is_maximized();
+        div()
+            .h(theme::TOP_BAR_H)
+            .flex()
+            .items_center()
+            .bg(rgb(theme::colors().panel))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .id("titlebar-brand")
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h_full()
+                    .pl(px(14.))
+                    .pr(px(14.))
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon("book-open", 15., theme::colors().bg)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child("OpenLiterature"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("titlebar-drag-left")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .mr(px(6.))
+                    .child(self.icon_button(
+                        "open-overview",
+                        "table",
+                        self.active_tab.is_some_and(|id| {
+                            self.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.kind == PageKind::Library)
+                        }),
+                        cx,
+                        |this, _, _, cx| {
+                            this.ensure_library_tab(cx);
+                        },
+                    ))
+                    .child(self.icon_button(
+                        "open-graph",
+                        "network",
+                        self.active_tab.is_some_and(|id| {
+                            self.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.kind == PageKind::Graph)
+                        }),
+                        cx,
+                        |this, _, _, cx| this.open_graph_tab(cx),
+                    )),
+            )
+            .child(
+                div()
+                    .id("search-box")
+                    .w(px(470.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(if search_focused {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border
+                    }))
+                    .rounded(px(5.))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_search_menu(window, cx)))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "enter" => {
+                                this.open_selected(cx);
+                                cx.stop_propagation();
+                            }
+                            "escape" => {
+                                this.search_menu_open = false;
+                                let focus = this.search_input.read(cx).focus_handle(cx);
+                                this.search_input.update(cx, |input, cx| {
+                                    input.clear(window, cx);
+                                });
+                                window.focus(&focus, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(ui::icon(
+                        "search",
+                        13.,
+                        if search_focused {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.search_input.clone()),
+                    )
+                    .child(ui::keycap("Ctrl F")),
+            )
+            .child(
+                div()
+                    .id("titlebar-drag-right")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pr(px(8.))
+                    .child(self.icon_button(
+                        "open-settings",
+                        "settings",
+                        false,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_settings(window, cx);
+                        },
+                    ))
+                    .child(self.icon_button(
+                        "toggle-sidebar",
+                        "panel-left",
+                        self.show_sidebar,
+                        cx,
+                        |this, _, _, cx| {
+                            this.show_sidebar = !this.show_sidebar;
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.icon_button(
+                        "toggle-details",
+                        "panel-right",
+                        self.show_details,
+                        cx,
+                        |this, _, _, cx| {
+                            this.show_details = !this.show_details;
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .h(px(18.))
+                    .w(px(1.))
+                    .flex_shrink_0()
+                    .bg(rgb(theme::colors().border)),
+            )
+            .child(self.window_control_button(
+                "caption-minimize",
+                "window-minimize",
+                false,
+                cx,
+                |_, _, window, _| window.minimize_window(),
+            ))
+            .child(self.window_control_button(
+                "caption-maximize",
+                if maximized {
+                    "window-restore"
+                } else {
+                    "window-maximize"
+                },
+                false,
+                cx,
+                |this, _, window, cx| this.toggle_maximize(window, cx),
+            ))
+            .child(self.window_control_button(
+                "caption-close",
+                "x",
+                true,
+                cx,
+                |this, _, window, cx| this.close_window(window, cx),
+            ))
+    }
+
+    fn run_tree_action(
+        &mut self,
+        action: TreeAction,
+        path: PathBuf,
+        is_dir: bool,
+        item_id: Option<i64>,
+        item_key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TreeAction::Open => {
+                if let Some(item_id) = item_id {
+                    self.open_item_tab(item_id, cx);
+                } else if is_dir {
+                    self.selected_dir = path.clone();
+                    self.expanded_dirs.insert(path);
+                    cx.notify();
+                } else {
+                    cx.open_with_system(&path);
+                }
+            }
+            TreeAction::NewItem => {
+                self.selected_dir = path;
+                self.start_inline_create(InlineKind::NewItem, window, cx);
+            }
+            TreeAction::NewFolder => {
+                self.selected_dir = path;
+                self.start_inline_create(InlineKind::NewFolder, window, cx);
+            }
+            TreeAction::NewFile => {
+                self.selected_dir = path;
+                self.start_inline_create(InlineKind::NewFile, window, cx);
+            }
+            TreeAction::NewMarkdown => {
+                if let Some(item_id) = item_id {
+                    self.create_item_note(item_id, window, cx);
+                }
+            }
+            TreeAction::Rename => {
+                self.start_inline_rename(path, window, cx);
+            }
+            TreeAction::Delete => {
+                self.request_delete(
+                    PendingDelete {
+                        path: path.clone(),
+                        is_dir,
+                        item_id,
+                        item_key,
+                        item_folder: item_id.map(|_| path),
+                    },
+                    cx,
+                );
+            }
+            TreeAction::Reveal => {
+                cx.open_with_system(&path);
+            }
+        }
+    }
+
+    fn render_tree_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.tree_menu else {
+            return div();
+        };
+        let is_dir = menu.is_dir;
+        let item_id = menu.item_id;
+        let mut entries: Vec<(TreeAction, &'static str, &'static str, bool)> = Vec::new();
+        entries.push((TreeAction::Open, "folder-open", tr!("打开", "Open"), false));
+        if is_dir && item_id.is_some() {
+            entries.push((
+                TreeAction::NewMarkdown,
+                "file-plus",
+                tr!("新建 Markdown", "New Markdown"),
+                false,
+            ));
+        }
+        if is_dir && item_id.is_none() {
+            entries.push((
+                TreeAction::NewItem,
+                "plus",
+                tr!("新建文献", "New paper"),
+                false,
+            ));
+            entries.push((
+                TreeAction::NewFolder,
+                "folder-plus",
+                tr!("新建文件夹", "New folder"),
+                false,
+            ));
+            entries.push((
+                TreeAction::NewFile,
+                "file-plus",
+                tr!("新建文件", "New file"),
+                false,
+            ));
+        }
+        entries.push((TreeAction::Rename, "pencil", tr!("重命名", "Rename"), false));
+        entries.push((TreeAction::Delete, "trash", tr!("删除", "Delete"), true));
+        entries.push((
+            TreeAction::Reveal,
+            "external-link",
+            tr!("在资源管理器中显示", "Show in Explorer"),
+            false,
+        ));
+
+        let mut panel = div()
+            .id("tree-menu")
+            .occlude()
+            .absolute()
+            .left(menu.position.x)
+            .top(menu.position.y)
+            .w(px(196.))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg();
+        for (index, (action, icon, label, danger)) in entries.into_iter().enumerate() {
+            let path = menu.path.clone();
+            let key = menu.item_key.clone();
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("tree-menu-item", index))
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tree_menu = None;
+                        this.run_tree_action(
+                            action,
+                            path.clone(),
+                            is_dir,
+                            item_id,
+                            key.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(ui::icon(
+                        icon,
+                        12.,
+                        if danger {
+                            theme::colors().red
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(if danger {
+                                theme::colors().red
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.tree_menu = None;
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("tree-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| this.close_tree_menu(cx))),
+            )
+            .child(panel)
+    }
+
+    fn persist_columns(&self) {
+        let prefs = self
+            .columns
+            .iter()
+            .map(|column| config::ColumnPref {
+                key: column.key.clone(),
+                visible: column.visible,
+                width: column.width,
+            })
+            .collect();
+        let _ = config::save_overview_columns(prefs);
+    }
+
+    fn toggle_column(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(column) = self.columns.iter_mut().find(|column| column.key == key) {
+            column.visible = !column.visible;
+        }
+        if !self.columns.iter().any(|column| column.visible) {
+            if let Some(column) = self.columns.iter_mut().find(|column| column.key == "title") {
+                column.visible = true;
+            }
+        }
+        self.persist_columns();
+        cx.notify();
+    }
+
+    fn reset_columns(&mut self, cx: &mut Context<Self>) {
+        self.columns = default_columns();
+        self.persist_columns();
+        cx.notify();
+    }
+
+    fn render_columns_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(position) = self.columns_menu else {
+            return div();
+        };
+        let mut panel = div()
+            .id("columns-menu")
+            .occlude()
+            .absolute()
+            .left(position.x - px(238.))
+            .top(position.y + px(6.))
+            .w(px(286.))
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("columns", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("显示的列", "VISIBLE COLUMNS")),
+                    ),
+            );
+        for (index, column) in self.columns.iter().enumerate() {
+            let key = column.key.clone();
+            let visible = column.visible;
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("column-toggle", index))
+                    .h(px(26.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_column(key.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if visible {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .bg(rgb(if visible {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().elevated
+                            }))
+                            .when(visible, |element| {
+                                element.child(ui::icon("check", 9., theme::colors().bg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(column_label(&column.key)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!("{:.0}", column.width)),
+                    ),
+            );
+        }
+        panel = panel.child(ui::divider()).child(
+            div()
+                .id("reset-columns")
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| this.reset_columns(cx)))
+                .child(ui::icon("refresh", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("重置列宽与显示", "Reset columns")),
+                ),
+        );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("columns-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.columns_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_tag_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(position) = self.tag_menu else {
+            return div();
+        };
+        let mut panel = div()
+            .id("tag-menu")
+            .occlude()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(238.))
+            .max_h(px(380.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("tag", 11., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("按标签筛选（多选）", "FILTER BY TAGS")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format_count(self.tag_filter.len())),
+                    ),
+            );
+        let tags = self.library.tags.iter().collect::<Vec<_>>();
+        if tags.is_empty() {
+            panel = panel.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!("还没有标签", "No tags yet")),
+            );
+        }
+        for tag in tags {
+            let name = tag.name.clone();
+            let selected = self.tag_filter.contains(&name);
+            let filter_name = name.clone();
+            panel = panel.child(
+                div()
+                    .id(ElementId::Name(format!("tag-toggle-{name}").into()))
+                    .h(px(26.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(selected, |element| {
+                        element.bg(rgb(theme::colors().selection))
+                    })
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.tag_filter.remove(&filter_name) {
+                            this.tag_filter.insert(filter_name.clone());
+                        }
+                        this.refilter(cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .bg(rgb(if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().elevated
+                            }))
+                            .when(selected, |element| {
+                                element.child(ui::icon("check", 9., theme::colors().bg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format_count(tag.count)),
+                    ),
+            );
+        }
+        if !self.tag_filter.is_empty() {
+            panel = panel.child(ui::divider()).child(
+                div()
+                    .id("clear-tag-filter")
+                    .h(px(27.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tag_filter.clear();
+                        this.refilter(cx);
+                    }))
+                    .child(ui::icon("x", 10., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("清除标签筛选", "Clear tag filter")),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("tag-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tag_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_column_resize_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(resize) = &self.column_resize else {
+            return div().into_any_element();
+        };
+        let index = resize.index;
+        let start_x = resize.start_x;
+        let start_width = resize.start_width;
+        div()
+            .id("column-resize-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some(column) = this.columns.get_mut(index) {
+                    let delta = f32::from(event.position.x) - start_x;
+                    column.width = (start_width + delta).clamp(44.0, 720.0);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.column_resize = None;
+                    this.persist_columns();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        self.collect_folder_rows(&self.library_root, 0, &mut rows, cx);
+
+        let mut header = div()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(10.))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .child(ui::section_label(tr!("书库", "LIBRARY")));
+        let mut actions = div().flex().items_center().gap_1();
+        actions = actions
+            .child(self.icon_button(
+                "sidebar-new-item",
+                "plus",
+                false,
+                cx,
+                |this, _, window, cx| this.start_inline_create(InlineKind::NewItem, window, cx),
+            ))
+            .child(self.icon_button(
+                "sidebar-new-folder",
+                "folder-plus",
+                false,
+                cx,
+                |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
+            ))
+            .child(self.icon_button(
+                "sidebar-new-file",
+                "file-plus",
+                false,
+                cx,
+                |this, _, window, cx| this.start_inline_create(InlineKind::NewFile, window, cx),
+            ))
+            .child(
+                self.icon_button("sidebar-refresh", "refresh", false, cx, |this, _, _, cx| {
+                    this.reload(cx)
+                }),
+            );
+        header = header.child(actions);
+
+        let root_name = self
+            .library_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("library")
+            .to_string();
+        let root_expanded = self.expanded_dirs.contains(&self.library_root);
+        let root_selected = self.selected_dir == self.library_root;
+        let root_path = self.library_root.clone();
+        let root_menu = self.library_root.clone();
+        let mut root_row = div()
+            .id("tree-root")
+            .h(px(26.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(6.))
+            .rounded_sm()
+            .bg(if root_selected {
+                rgb(theme::colors().active)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+            .on_drop(cx.listener({
+                let target = root_path.clone();
+                move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.selected_dir = this.library_root.clone();
+                if !this.expanded_dirs.remove(&this.library_root) {
+                    this.expanded_dirs.insert(this.library_root.clone());
+                }
+                this.tree_menu = None;
+                cx.notify();
+            }))
+            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.open_tree_menu(event.position(), root_menu.clone(), true, None, None, cx);
+            }))
+            .child(ui::icon(
+                if root_expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().faint,
+            ))
+            .child(ui::icon(
+                if root_expanded {
+                    "folder-open"
+                } else {
+                    "folder"
+                },
+                13.,
+                theme::colors().accent,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(root_name),
+            );
+        let mut tree = div()
+            .id("sidebar-tree-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(6.))
+            .child(root_row);
+        if root_expanded {
+            if self.inline_edit.as_ref().is_some_and(|edit| {
+                edit.parent == self.library_root && edit.kind != InlineKind::Rename
+            }) {
+                tree = tree.child(self.render_inline_row(0, cx));
+            }
+            for row in rows {
+                tree = tree.child(row);
+            }
+        }
+
+        let mut quick = div()
+            .id("sidebar-quick-add")
+            .h(px(58.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .border_t_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().panel))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_pdfs(cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.quick_add_paths(paths.paths().to_vec(), cx);
+            }))
+            .child(
+                div()
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().selection))
+                    .child(ui::icon(
+                        if self.quick_add_busy {
+                            "refresh"
+                        } else {
+                            "download"
+                        },
+                        15.,
+                        theme::colors().accent,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(if self.quick_add_busy {
+                                tr!("正在导入 PDF…", "Importing PDF…")
+                            } else {
+                                tr!("快速添加 PDF", "Quick add PDF")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "点击选择，或把 PDF 拖到这里",
+                                "CLICK TO CHOOSE OR DROP A PDF"
+                            )),
+                    ),
+            )
+            .child(ui::icon("plus", 12., theme::colors().faint));
+
+        div()
+            .w(theme::SIDEBAR_W)
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().panel))
+            .border_r_1()
+            .border_color(rgb(theme::colors().border))
+            .child(header)
+            .child(tree)
+            .child(quick)
+    }
+
+    fn render_inline_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(edit) = &self.inline_edit else {
+            return div().into_any_element();
+        };
+        let input = edit.input.clone();
+        let icon = match edit.kind {
+            InlineKind::NewItem => "plus",
+            InlineKind::NewFolder => "folder-plus",
+            InlineKind::NewFile => "file-plus",
+            InlineKind::Rename => {
+                if edit.path.as_ref().is_some_and(|path| path.is_dir()) {
+                    "folder"
+                } else {
+                    "file"
+                }
+            }
+        };
+        div()
+            .id("tree-inline-row")
+            .h(px(25.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6. + depth as f32 * 12.))
+            .pr(px(6.))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.commit_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(ui::icon(icon, 12., theme::colors().accent))
+            .child(
+                div()
+                    .h(px(22.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .child(input),
+            )
+            .child(
+                div()
+                    .id("tree-inline-confirm")
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edit(cx)))
+                    .child(ui::icon("check", 10., theme::colors().accent)),
+            )
+            .child(
+                div()
+                    .id("tree-inline-cancel")
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_inline_edit(cx)))
+                    .child(ui::icon("x", 9., theme::colors().faint)),
+            )
+            .into_any_element()
+    }
+
+    fn collect_folder_rows(
+        &self,
+        dir: &Path,
+        depth: usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = read_dir
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir() || path.is_file())
+            .filter(|path| {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    return false;
+                };
+                if name.starts_with('.') {
+                    return false;
+                }
+                if path.is_file()
+                    && (name == "metadata.json"
+                        || name.ends_with(".sqlite")
+                        || name.ends_with(".sqlite-wal")
+                        || name.ends_with(".sqlite-shm"))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        children.sort_by(|a, b| {
+            let a_dir = a.is_dir();
+            let b_dir = b.is_dir();
+            b_dir.cmp(&a_dir).then_with(|| {
+                a.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(
+                        &b.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase(),
+                    )
+            })
+        });
+
+        for child in children {
+            let is_dir = child.is_dir();
+            let is_item = is_dir && child.join("metadata.json").is_file();
+            let item = self.library.items.iter().find(|item| item.folder == child);
+            let item_id = item.map(|item| item.id);
+            let item_key = item.map(|item| item.key.clone());
+            let active_item = item_id.is_some_and(|id| {
+                self.selected == Some(id)
+                    || self.active_tab.is_some_and(|tab_id| {
+                        self.tabs.iter().any(|tab| {
+                            tab.id == tab_id
+                                && matches!(tab.kind, PageKind::Item(open_id) if open_id == id)
+                        })
+                    })
+            });
+            let expanded = is_dir && !is_item && self.expanded_dirs.contains(&child);
+            let name = child
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let selected = self.selected_dir == child;
+            let name_for_click = name.clone();
+            let row_path = child.clone();
+            let toggle_path = child.clone();
+            let row_id = format!("tree-{}", child.display());
+            let menu_path = child.clone();
+            let menu_item_id = item_id;
+            let menu_item_key = item_key.clone();
+            let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
+                edit.kind == InlineKind::Rename && edit.path.as_ref() == Some(&child)
+            });
+
+            if renaming {
+                rows.push(self.render_inline_row(depth, cx));
+                continue;
+            }
+
+            let mut row = div()
+                .id(ElementId::Name(row_id.into()))
+                .h(px(25.))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl(px(6. + depth as f32 * 12.))
+                .pr(px(6.))
+                .rounded_sm()
+                .bg(if active_item {
+                    rgb(theme::colors().selection)
+                } else if selected && is_dir {
+                    rgb(theme::colors().active)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .cursor_pointer()
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.open_tree_menu(
+                        event.position(),
+                        menu_path.clone(),
+                        is_dir,
+                        menu_item_id,
+                        menu_item_key.clone(),
+                        cx,
+                    );
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_dir = row_path.clone();
+                    this.tree_menu = None;
+                    if let Some(item_id) = item_id {
+                        this.open_item_tab(item_id, cx);
+                    } else if is_dir {
+                        if !this.expanded_dirs.remove(&toggle_path) {
+                            this.expanded_dirs.insert(toggle_path.clone());
+                        }
+                        cx.notify();
+                    } else {
+                        cx.open_with_system(&row_path);
+                        this.set_status(
+                            if i18n::is_zh() {
+                                format!("已打开 {name_for_click}")
+                            } else {
+                                format!("Opened {name_for_click}")
+                            },
+                            cx,
+                        );
+                    }
+                }));
+
+            if is_dir {
+                if !is_item {
+                    let drag_path = child.clone();
+                    row = row
+                        .drag_over::<TreeDrag>(|style, _, _, _| {
+                            style.bg(rgb(theme::colors().selection))
+                        })
+                        .on_drop(cx.listener({
+                            let target = child.clone();
+                            move |this, drag: &TreeDrag, _, cx| {
+                                cx.stop_propagation();
+                                this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                            }
+                        }))
+                        .on_drag(
+                            TreeDrag {
+                                path: drag_path.clone(),
+                            },
+                            move |drag, _, _, cx| {
+                                let label = drag
+                                    .path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("folder")
+                                    .to_string();
+                                cx.new(|_| TreeDragChip { label })
+                            },
+                        );
+                } else {
+                    row = row
+                        .drag_over::<TreeDrag>(|style, _, _, _| {
+                            style.bg(rgb(theme::colors().selection))
+                        })
+                        .on_drop(cx.listener({
+                            let target = child.clone();
+                            move |this, drag: &TreeDrag, _, cx| {
+                                cx.stop_propagation();
+                                this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                            }
+                        }));
+                }
+            } else {
+                let drag_path = child.clone();
+                row = row.on_drag(
+                    TreeDrag {
+                        path: drag_path.clone(),
+                    },
+                    move |drag, _, _, cx| {
+                        let label = drag
+                            .path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        cx.new(|_| TreeDragChip { label })
+                    },
+                );
+            }
+
+            if is_dir {
+                if !is_item {
+                    row = row.child(ui::icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        9.,
+                        theme::colors().faint,
+                    ));
+                } else {
+                    row = row.child(div().w(px(9.)));
+                }
+            } else {
+                row = row.child(div().w(px(9.)));
+            }
+            let icon_name = if is_item {
+                "file-text"
+            } else if is_dir {
+                if expanded { "folder-open" } else { "folder" }
+            } else {
+                "file-text"
+            };
+            row = row
+                .child(ui::icon(
+                    icon_name,
+                    12.,
+                    if active_item {
+                        theme::colors().accent
+                    } else if is_dir {
+                        theme::colors().faint
+                    } else {
+                        theme::colors().muted
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(if active_item {
+                            theme::colors().text_strong
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(name),
+                );
+            rows.push(row.into_any_element());
+
+            if self
+                .inline_edit
+                .as_ref()
+                .is_some_and(|edit| edit.parent == child && edit.kind != InlineKind::Rename)
+            {
+                rows.push(self.render_inline_row(depth + 1, cx));
+            }
+            if expanded {
+                self.collect_folder_rows(&child, depth + 1, rows, cx);
+            }
+        }
+    }
+
+    fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let active = self.active_tab.and_then(|id| {
+            self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
+                let note = match &tab.content {
+                    Some(TabContent::Note { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                let pdf = match &tab.content {
+                    Some(TabContent::Pdf { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                let graph = match &tab.content {
+                    Some(TabContent::Graph { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                (tab.kind.clone(), note, pdf, graph)
+            })
+        });
+        let mut workspace = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .bg(rgb(theme::colors().bg));
+        workspace = workspace.child(self.render_tab_bar(cx));
+        let content: AnyElement = match active {
+            Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
+            Some((PageKind::Library, _, _, _)) => {
+                self.render_library_page(window, cx).into_any_element()
+            }
+            Some((PageKind::Graph, _, _, Some(graph))) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(graph)
+                .into_any_element(),
+            Some((PageKind::Settings, _, _, _)) => self.render_settings_page(cx).into_any_element(),
+            Some((PageKind::Item(item_id), _, _, _)) => self
+                .render_item_page(item_id, window, cx)
+                .into_any_element(),
+            Some((PageKind::Note { .. }, Some(note), _, _)) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(note)
+                .into_any_element(),
+            Some((PageKind::Pdf { .. }, _, Some(pdf), _)) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(pdf)
+                .into_any_element(),
+            _ => self.render_home_page(cx).into_any_element(),
+        };
+        workspace.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(content),
+        )
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = div()
+            .id("workspace-tab-bar")
+            .h(theme::TAB_BAR_H)
+            .flex()
+            .items_center()
+            .bg(rgb(theme::colors().panel_alt))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border));
+        // Browser-style tabs: every tab keeps a share of the strip and
+        // shrinks as more pages open, so no tab can be pushed out of view.
+        let mut strip = div()
+            .id("workspace-tab-strip")
+            .flex()
+            .items_center()
+            .h_full()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden();
+        let compact_tabs = self.tabs.len() > 7;
+        for tab in &self.tabs {
+            let active = self.active_tab == Some(tab.id);
+            let tab_id = tab.id;
+            let title = self.tab_title(tab);
+            strip = strip.child(
+                div()
+                    .id(ElementId::named_usize("workspace-tab", tab.id as usize))
+                    .h_full()
+                    .w(px(200.))
+                    .min_w(px(0.))
+                    .flex_shrink_1()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .bg(rgb(if active {
+                        theme::colors().bg
+                    } else {
+                        theme::colors().panel_alt
+                    }))
+                    .hover(move |style| {
+                        style.bg(rgb(if active {
+                            theme::colors().bg
+                        } else {
+                            theme::colors().hover
+                        }))
+                    })
+                    .cursor_pointer()
+                    .border_b_1()
+                    .border_color(if active {
+                        rgb(theme::colors().accent)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(kind) = this
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.id == tab_id)
+                            .map(|tab| tab.kind.clone())
+                        {
+                            if let PageKind::Item(item_id) = kind {
+                                this.selected = Some(item_id);
+                                this.reset_detail_scroll();
+                            }
+                            this.active_tab = Some(tab_id);
+                            this.search_menu_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .when(!compact_tabs || active, |element| {
+                        element.child(div().flex_shrink_0().child(ui::icon(
+                            self.tab_icon(tab),
+                            10.,
+                            if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().muted
+                            },
+                        )))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(if active {
+                                theme::colors().text_strong
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(title),
+                    )
+                    .when(!compact_tabs || active, |element| {
+                        element.child(
+                            div()
+                                .id(ElementId::named_usize(
+                                    "workspace-tab-close",
+                                    tab_id as usize,
+                                ))
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("关闭标签页", "Close tab")))
+                                .hover(|style| style.bg(rgb(theme::colors().active)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_tab(tab_id, window, cx);
+                                }))
+                                .child(ui::icon("x", 9., theme::colors().faint)),
+                        )
+                    }),
+            );
+        }
+        bar = bar.child(strip).child(
+            div()
+                .id("workspace-home-tab")
+                .size(px(26.))
+                .mr(px(8.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .tooltip(ui::tooltip(tr!("新建标签页", "New tab")))
+                .on_click(cx.listener(|this, _, _, cx| this.open_home_tab(cx)))
+                .child(ui::icon("plus", 12., theme::colors().muted)),
+        );
+        bar.into_any_element()
+    }
+
+    fn render_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .child(self.render_library_results(window, cx))
+    }
+
+    fn render_library_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let title = tr!("总览", "Overview").to_string();
+        let demo = self.library.source.is_demo();
+        let shown = self.filtered.len();
+        let total = self.library.stats.items;
+
+        let mut head = div()
+            .h(px(38.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(14.))
+            .bg(rgb(theme::colors().bg))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border))
+            .child(ui::icon("search", 12., theme::colors().accent))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format!(
+                        "{} SHOWN · {} TOTAL",
+                        format_count(shown),
+                        format_count(total)
+                    )),
+            );
+
+        if demo {
+            head = head.child(
+                div()
+                    .h(px(18.))
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().yellow))
+                    .child(i18n::demo_tag()),
+            );
+        }
+
+        head = head.child(div().flex_1());
+
+        if !self.query.trim().is_empty() {
+            let clear_query = div()
+                .id("result-query-chip")
+                .h(px(21.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(7.))
+                .rounded_sm()
+                .bg(rgb(theme::colors().selection))
+                .text_size(px(9.5))
+                .text_color(rgb(theme::colors().accent))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.query.clear();
+                    this.search_input
+                        .update(cx, |input, cx| input.clear(window, cx));
+                    this.refilter(cx);
+                }))
+                .child(format!("\"{}\"", self.query.trim()))
+                .child(ui::icon("x", 8., theme::colors().accent));
+            head = head.child(clear_query);
+        }
+
+        let mut active_tags = self.tag_filter.iter().cloned().collect::<Vec<_>>();
+        active_tags.sort();
+        for tag in active_tags {
+            let filter_tag = tag.clone();
+            head = head.child(
+                div()
+                    .id(ElementId::Name(format!("active-tag-{tag}").into()))
+                    .h(px(21.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px(px(7.))
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().selection))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("移除标签筛选", "Remove tag filter")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tag_filter.remove(&filter_tag);
+                        this.refilter(cx);
+                    }))
+                    .child(tag)
+                    .child(ui::icon("x", 8., theme::colors().accent)),
+            );
+        }
+
+        head = head.child(
+            div()
+                .id("columns-button")
+                .h(px(24.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .cursor_pointer()
+                .tooltip(ui::tooltip(tr!("选择显示的列", "Choose columns")))
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    this.columns_menu = if this.columns_menu.is_some() {
+                        None
+                    } else {
+                        Some(event.position())
+                    };
+                    this.tag_menu = None;
+                    cx.notify();
+                }))
+                .child(ui::icon("columns", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("列", "COLUMNS")),
+                ),
+        );
+
+        head = head.child(
+            div()
+                .id("sort-button")
+                .h(px(24.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .cursor_pointer()
+                .tooltip(ui::tooltip(tr!("切换排序", "Change sorting")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sort = this.sort.next();
+                    this.refilter(cx);
+                }))
+                .child(ui::icon(
+                    if self.sort == SortMode::Added {
+                        "arrow-down"
+                    } else {
+                        "arrow-up"
+                    },
+                    11.,
+                    theme::colors().muted,
+                ))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(format!(
+                            "{} · {}",
+                            tr!("排序", "SORT"),
+                            self.sort.short_label().to_uppercase()
+                        )),
+                ),
+        );
+
+        let mut results = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(head);
+
+        if let Some(notice) = &self.notice {
+            results = results.child(
+                div()
+                    .id("demo-notice")
+                    .min_h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .py(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 13., theme::colors().yellow))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().yellow))
+                            .child(notice.text().to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-notice")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("关闭提示", "Dismiss notice")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 12., theme::colors().yellow)),
+                    ),
+            );
+        }
+
+        let visible_columns = self
+            .columns
+            .iter()
+            .filter(|column| column.visible)
+            .cloned()
+            .collect::<Vec<_>>();
+        let total_width = visible_columns
+            .iter()
+            .map(|column| column.width)
+            .sum::<f32>()
+            .max(480.0);
+
+        results = results.child(
+            div()
+                .id("overview-table-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_x_scroll()
+                .track_scroll(&self.table_scroll)
+                .child(
+                    div()
+                        .w(px(total_width))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_table_header(&visible_columns, cx))
+                        .child({
+                            let mut area = div()
+                                .relative()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .child(self.render_list(visible_columns, window, cx));
+                            if self.filtered.is_empty() {
+                                area = area.child(self.render_empty_state(cx));
+                            }
+                            area
+                        }),
+                ),
+        );
+
+        results
+    }
+
+    fn render_table_header(&self, columns: &[ColumnState], cx: &mut Context<Self>) -> Div {
+        let mut row = div()
+            .h(theme::TABLE_HEADER_H)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .bg(rgb(theme::colors().panel))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border));
+        for column in columns {
+            let key = column.key.clone();
+            let is_tags = key == "tags";
+            let mut cell = div()
+                .relative()
+                .h_full()
+                .w(px(column.width))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(10.))
+                .border_r_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .child(ui::section_label(&column_label(&key)))
+                .child(div().flex_1());
+            if is_tags {
+                let active = !self.tag_filter.is_empty();
+                cell = cell
+                    .cursor_pointer()
+                    .when(active, |element| element.bg(rgb(theme::colors().selection)))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.tag_menu = Some(event.position);
+                            this.columns_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(ui::icon(
+                        "chevron-down",
+                        10.,
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().faint
+                        },
+                    ));
+            }
+            let resize_key = key.clone();
+            cell = cell.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("column-resize-{resize_key}").into(),
+                    ))
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(6.))
+                    .h_full()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgb(theme::colors().accent)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if let Some(index) = this
+                                .columns
+                                .iter()
+                                .position(|column| column.key == resize_key)
+                            {
+                                this.column_resize = Some(ColumnResize {
+                                    index,
+                                    start_x: f32::from(event.position.x),
+                                    start_width: this.columns[index].width,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            );
+            row = row.child(cell);
+        }
+        row
+    }
+
+    fn render_home_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut page = div()
+            .id("home-scroll")
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .py(px(54.))
+            .px(px(24.));
+        let mut card = div().w_full().max_w(px(720.)).flex().flex_col().gap_4();
+
+        let mut actions = div().flex().flex_wrap().gap_2();
+        actions = actions
+            .child(self.home_action(
+                "home-all-items",
+                "library",
+                tr!("打开全部文献", "Open all items"),
+                tr!("浏览与筛选书库", "Browse and filter the library"),
+                cx,
+                |this, _, _, cx| {
+                    this.filter = ViewFilter::All;
+                    this.ensure_library_tab(cx);
+                    this.refilter(cx);
+                },
+            ))
+            .child(self.home_action(
+                "home-new-item",
+                "plus",
+                tr!("新建文献", "New paper"),
+                tr!("创建独立条目文件夹", "Create an item folder"),
+                cx,
+                |this, _, window, cx| this.open_new_item(window, cx),
+            ))
+            .child(self.home_action(
+                "home-new-folder",
+                "folder-plus",
+                tr!("新建文件夹", "New folder"),
+                tr!("在当前目录下创建", "Create in the selected folder"),
+                cx,
+                |this, _, window, cx| this.open_fs_dialog(true, window, cx),
+            ))
+            .child(self.home_action(
+                "home-new-file",
+                "file-plus",
+                tr!("新建文件", "New file"),
+                tr!("在当前目录下创建", "Create in the selected folder"),
+                cx,
+                |this, _, window, cx| this.open_fs_dialog(false, window, cx),
+            ))
+            .child(self.home_action(
+                "home-open-folder",
+                "folder-open",
+                tr!("打开数据文件夹", "Open data folder"),
+                tr!("在文件资源管理器中查看", "Show in File Explorer"),
+                cx,
+                |this, _, _, cx| this.open_data_folder(cx),
+            ));
+
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(52.))
+                            .rounded(px(12.))
+                            .bg(rgb(theme::colors().accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon("book-open", 26., theme::colors().bg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child("OpenLiterature"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "本地优先的文献工作区",
+                                        "A local-first literature workspace"
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        self.home_stat(
+                            format_count(self.library.stats.items),
+                            tr!("文献", "ITEMS"),
+                        ),
+                    )
+                    .child(
+                        self.home_stat(format_count(self.library.stats.tags), tr!("标签", "TAGS")),
+                    )
+                    .child(self.home_stat(
+                        format_count(self.library.stats.with_pdf),
+                        tr!("含 PDF", "PDFS"),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(self.library_root.display().to_string()),
+            )
+            .child(actions);
+
+        if !self.library.items.is_empty() {
+            let mut recent = div().flex().flex_col().gap_1();
+            recent = recent.child(ui::section_label(tr!("最近条目", "RECENT ITEMS")));
+            for item in self.library.items.iter().take(6) {
+                let item_id = item.id;
+                recent = recent.child(
+                    div()
+                        .id(ElementId::named_usize("home-item", item.id as usize))
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(8.))
+                        .rounded_sm()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_item_tab(item_id, cx);
+                        }))
+                        .child(ui::icon("file-text", 12., theme::colors().muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(item.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(item.year_label()),
+                        ),
+                );
+            }
+            card = card.child(recent);
+        }
+
+        page = page.child(card);
+        page.into_any_element()
+    }
+
+    fn home_action(
+        &self,
+        id: &'static str,
+        icon_name: &'static str,
+        title: &'static str,
+        detail: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(214.))
+            .h(px(58.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().panel))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .cursor_pointer()
+            .on_click(cx.listener(on_click))
+            .child(
+                div()
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui::icon(icon_name, 14., theme::colors().accent)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(detail),
+                    ),
+            )
+    }
+
+    fn home_stat(&self, value: String, label: &'static str) -> impl IntoElement {
+        div()
+            .flex()
+            .items_baseline()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(value),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(label),
+            )
+    }
+
+    fn render_list(
+        &mut self,
+        columns: Vec<ColumnState>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = self.filtered.len();
+        div().absolute().top_0().left_0().size_full().child(
+            uniform_list(
+                "library-items",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    for index in range {
+                        let Some(item_index) = this.filtered.get(index) else {
+                            continue;
+                        };
+                        let item = &this.library.items[*item_index];
+                        let selected = this.selected == Some(item.id);
+                        let item_id = item.id;
+                        let pdf = item.has_pdf();
+                        let type_color = theme::item_type_color(&item.item_type);
+                        let mut row = div()
+                            .id(ElementId::named_usize("item-row", index))
+                            .h(px(34.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .bg(if selected {
+                                rgb(theme::colors().selection)
+                            } else {
+                                rgb(theme::colors().bg)
+                            })
+                            .hover(move |style| {
+                                style.bg(if selected {
+                                    rgb(theme::colors().selection_hover)
+                                } else {
+                                    rgb(theme::colors().hover)
+                                })
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_item(item_id, window, cx);
+                                this.open_item_tab(item_id, cx);
+                            }));
+                        for column in &columns {
+                            let width = column.width;
+                            let key = column.key.as_str();
+                            let cell = if key == "title" {
+                                div()
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px(px(10.))
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .h(px(16.))
+                                            .flex_shrink_0()
+                                            .rounded_sm()
+                                            .bg(rgb(type_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(if selected {
+                                                theme::semibold()
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if selected {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().text
+                                            }))
+                                            .child(item.title.clone()),
+                                    )
+                                    .child(if pdf {
+                                        ui::icon("paperclip", 11., theme::colors().faint)
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                            } else {
+                                let (text, color, mono) = this.column_cell(item, key, selected);
+                                let empty = text.trim().is_empty();
+                                div()
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .px(px(10.))
+                                    .text_size(px(10.))
+                                    .line_height(px(14.))
+                                    .when(mono, |element| element.font_family(theme::MONO))
+                                    .text_color(rgb(if empty {
+                                        theme::colors().faint
+                                    } else {
+                                        color
+                                    }))
+                                    .child(if empty { "—".to_string() } else { text })
+                            };
+                            row = row.child(cell);
+                        }
+                        rows.push(row);
+                    }
+                    rows
+                }),
+            )
+            .size_full()
+            .track_scroll(&self.scroll_handle),
+        )
+    }
+
+    fn column_cell(&self, item: &Item, key: &str, selected: bool) -> (String, u32, bool) {
+        let text_color = if selected {
+            theme::colors().text
+        } else {
+            theme::colors().muted
+        };
+        let value = match key {
+            "creators" => item.creator_summary(3),
+            "itemType" => item.type_label().to_string(),
+            "year" => item.year_label(),
+            "date" => item.date.clone(),
+            "publication" => item.publication.clone(),
+            "tags" => item.tags.join(", "),
+            "abstractNote" => item.abstract_note.replace(['\n', '\r'], " "),
+            "key" => item.key.clone(),
+            "doi" | "url" | "isbn" | "issn" => item.metadata_value(key),
+            _ => item.metadata_value(key),
+        };
+        let mono = matches!(key, "year" | "doi" | "url" | "isbn" | "issn" | "key");
+        (value, text_color, mono)
+    }
+
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
+        let has_query = !self.query.is_empty();
+        let has_tags = !self.tag_filter.is_empty();
+        let mut state = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(ui::icon("search", 26., theme::colors().faint))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(if has_query {
+                        tr!("没有匹配的文献", "No items match this search")
+                    } else if has_tags {
+                        tr!("没有符合标签筛选的文献", "No items match these tags")
+                    } else {
+                        tr!("此视图暂无文献", "This view has no items")
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(if has_query {
+                        tr!(
+                            "试试更短的关键词、标签或作者名。",
+                            "Try a shorter query, a tag, or an author name."
+                        )
+                    } else if has_tags {
+                        tr!(
+                            "减少选中的标签，或清除标签筛选。",
+                            "Select fewer tags or clear the tag filter."
+                        )
+                    } else {
+                        tr!(
+                            "选择其他合集，或重新载入书库。",
+                            "Pick another collection or reload the library."
+                        )
+                    }),
+            );
+        if has_query {
+            state = state.child(
+                div()
+                    .id("clear-search")
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::keycap("Esc"))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!("清除搜索", "to clear the search")),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.query.clear();
+                        this.search_input
+                            .update(cx, |input, cx| input.clear(window, cx));
+                        this.refilter(cx);
+                    })),
+            );
+        }
+        state
+    }
+
+    fn render_field_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.field_editor else {
+            return div().into_any_element();
+        };
+        if editor.field == EditField::ItemType {
+            return self.render_item_type_editor(editor.item_id, cx);
+        }
+        match &editor.input {
+            FieldInput::Single(input) => {
+                let input = input.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "enter" => {
+                                this.submit_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            "escape" => {
+                                this.cancel_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(div().flex_1().min_w(px(0.)).child(input))
+                    .child(self.field_editor_save_button(cx))
+                    .child(self.field_editor_cancel_button(cx))
+                    .into_any_element()
+            }
+            FieldInput::Multi(input) => {
+                let input = input.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(6.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "enter" if event.keystroke.modifiers.control => {
+                                this.submit_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            "escape" => {
+                                this.cancel_field_edit(cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div().w_full().h(px(210.)).min_w(px(0.)).child(
+                            Textarea::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full()
+                                .p(px(4.))
+                                .text_size(px(11.5))
+                                .line_height(px(19.)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!(
+                                        "Ctrl+Enter 保存 · Esc 取消",
+                                        "Ctrl+Enter saves · Esc cancels"
+                                    )),
+                            )
+                            .child(div().flex_1())
+                            .child(self.field_editor_save_button(cx))
+                            .child(self.field_editor_cancel_button(cx)),
+                    )
+                    .into_any_element()
+            }
+            FieldInput::Tags { input, tags } => {
+                let input = input.clone();
+                let tags = tags.clone();
+                let mut panel = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(8.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.cancel_field_edit(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::section_label(tr!("当前标签", "CURRENT TAGS")))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(format_count(tags.len())),
+                            ),
+                    );
+                if tags.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("尚未添加标签", "No tags yet")),
+                    );
+                } else {
+                    let mut selected = div().flex().flex_wrap().gap_1();
+                    for (index, tag) in tags.iter().enumerate() {
+                        let name = tag.clone();
+                        let filter_tag = tag.clone();
+                        selected = selected.child(
+                            div()
+                                .id(ElementId::named_usize("editor-tag", index))
+                                .h(px(22.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(4.))
+                                .bg(rgb(theme::colors().selection))
+                                .border_1()
+                                .border_color(rgb(theme::colors().selection_hover))
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("移除标签", "Remove tag")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_editor_tag(filter_tag.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme::colors().accent))
+                                        .child(name),
+                                )
+                                .child(ui::icon("x", 8., theme::colors().accent)),
+                        );
+                    }
+                    panel = panel.child(selected);
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme::colors().panel))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(div().flex_1().min_w(px(0.)).child(input))
+                            .child(
+                                div()
+                                    .id("editor-add-tag")
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .tooltip(ui::tooltip(tr!("添加自定义标签", "Add custom tag")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_tag_from_input(cx);
+                                    }))
+                                    .child(ui::icon("plus", 11., theme::colors().accent)),
+                            ),
+                    )
+                    .child(ui::section_label(tr!("选择已有标签", "CHOOSE EXISTING")))
+                    .child({
+                        let mut existing = div().flex().flex_wrap().gap_1();
+                        let mut count = 0;
+                        for tag in &self.library.tags {
+                            if tags.iter().any(|selected| selected == &tag.name) {
+                                continue;
+                            }
+                            count += 1;
+                            let name = tag.name.clone();
+                            let add_tag = tag.name.clone();
+                            existing = existing.child(
+                                div()
+                                    .id(ElementId::Name(format!("library-tag-{name}").into()))
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::colors().elevated))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .cursor_pointer()
+                                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_editor_tag(add_tag.clone(), cx);
+                                    }))
+                                    .child(ui::icon("plus", 8., theme::colors().muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(name),
+                                    ),
+                            );
+                        }
+                        if count == 0 {
+                            existing = existing.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!("没有其他已有标签", "No other existing tags")),
+                            );
+                        }
+                        existing
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!(
+                                        "输入后回车添加到上方",
+                                        "Type and press Enter to add"
+                                    )),
+                            )
+                            .child(div().flex_1())
+                            .child(self.field_editor_save_button(cx))
+                            .child(self.field_editor_cancel_button(cx)),
+                    );
+                panel.into_any_element()
+            }
+        }
+    }
+
+    fn field_editor_save_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("field-save")
+            .size(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("保存", "Save")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.submit_field_edit(cx)))
+            .child(ui::icon("check", 11., theme::colors().accent))
+            .into_any_element()
+    }
+
+    fn field_editor_cancel_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("field-cancel")
+            .size(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("取消", "Cancel")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
+            .child(ui::icon("x", 10., theme::colors().muted))
+            .into_any_element()
+    }
+
+    fn render_item_type_editor(&self, item_id: i64, cx: &mut Context<Self>) -> AnyElement {
+        let current = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| item.item_type.clone())
+            .unwrap_or_default();
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .p(px(3.))
+            .child(
+                div()
+                    .id("type-edit-cancel")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
+                    .child(ui::icon("x", 10., theme::colors().muted)),
+            );
+        for item_type in ITEM_TYPE_CHOICES {
+            let selected = current == *item_type;
+            let item_type = item_type.to_string();
+            let choice = item_type.clone();
+            chips = chips.child(
+                div()
+                    .id(ElementId::Name(format!("type-choice-{choice}").into()))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border
+                    }))
+                    .bg(rgb(if selected {
+                        theme::colors().selection
+                    } else {
+                        theme::colors().elevated
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_item_type(item_id, item_type.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(item_type_label(&choice)),
+                    ),
+            );
+        }
+        chips.into_any_element()
+    }
+
+    fn apply_item_type(&mut self, item_id: i64, item_type: String, cx: &mut Context<Self>) {
+        self.field_editor = None;
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        if item.item_type == item_type {
+            cx.notify();
+            return;
+        }
+        let mut fields = library_db::ItemFields::from_item(&item);
+        fields.item_type = item_type;
+        self.save_item_fields(item_id, fields, cx);
+    }
+
+    fn editable_field(
+        &self,
+        item_id: i64,
+        field: EditField,
+        inner: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self
+            .field_editor
+            .as_ref()
+            .is_some_and(|editor| editor.item_id == item_id && editor.field == field)
+        {
+            return self.render_field_editor(cx);
+        }
+        let field_id = format!("edit-{field:?}-{item_id}");
+        div()
+            .id(ElementId::Name(field_id.into()))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_field_edit(item_id, field, window, cx);
+            }))
+            .child(div().flex_1().min_w(px(0.)).child(inner))
+            .child(ui::icon("pencil", 10., theme::colors().faint))
+            .into_any_element()
+    }
+
+    fn render_item_page(
+        &mut self,
+        item_id: i64,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(ui::icon("file-text", 28., theme::colors().faint))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("该条目已不存在", "This item no longer exists")),
+                )
+                .into_any_element();
+        };
+
+        let url = if !item.url.is_empty() {
+            item.url.clone()
+        } else if !item.doi.is_empty() {
+            format!("https://doi.org/{}", item.doi)
+        } else {
+            String::new()
+        };
+        let note_path = item
+            .note_path
+            .clone()
+            .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
+            .unwrap_or_else(|| item.folder.join("notes.md"));
+        let files = scan_item_files(&item.folder);
+
+        let mut page = div()
+            .id("item-page-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
+            .p(px(26.));
+        let inner = div().w_full().max_w(px(900.)).flex().flex_col().gap_3();
+
+        let mut actions = div().flex().items_center().gap_1();
+        actions = actions
+            .child(
+                div()
+                    .id("open-note-detail")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let note_path = note_path.clone();
+                        move |this, _, window, cx| {
+                            this.open_note_path(item_id, note_path.clone(), window, cx);
+                        }
+                    }))
+                    .child(ui::icon("file-text", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("笔记", "Notes")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("open-item-folder")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let folder = item.folder.clone();
+                        move |this, _, _, cx| {
+                            cx.open_with_system(&folder);
+                            this.set_status(tr!("已打开条目文件夹", "Opened item folder"), cx);
+                        }
+                    }))
+                    .child(ui::icon("folder-open", 12., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("文件夹", "Folder")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("copy-citation-detail")
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx)))
+                    .child(ui::icon("copy", 13., theme::colors().muted)),
+            );
+        if !url.is_empty() {
+            actions = actions.child(
+                div()
+                    .id("open-link-detail")
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("打开链接", "Open link")))
+                    .on_click(cx.listener({
+                        let url = url.clone();
+                        move |this, _, _, cx| this.open_url(url.clone(), cx)
+                    }))
+                    .child(ui::icon("external-link", 13., theme::colors().muted)),
+            );
+        }
+
+        let authors = item.authors();
+        let author_count = authors.len();
+        let authors_expanded = self.expanded_authors.contains(&item_id);
+        let authors_text = if author_count > AUTHOR_PREVIEW_LIMIT && !authors_expanded {
+            let names = authors
+                .iter()
+                .take(AUTHOR_PREVIEW_LIMIT)
+                .map(|creator| creator.display_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if i18n::is_zh() {
+                format!("{names} 等 {author_count} 位作者")
+            } else {
+                format!(
+                    "{names} and {} more authors",
+                    author_count - AUTHOR_PREVIEW_LIMIT
+                )
+            }
+        } else {
+            item.authors_line()
+        };
+        let mut inner = inner
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_sm()
+                            .bg(rgb(theme::item_type_color(&item.item_type))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().muted))
+                            .child(item_type_label(&item.item_type).to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(item.year_label()),
+                    )
+                    .child(div().flex_1())
+                    .child(actions),
+            )
+            .child(
+                self.editable_field(
+                    item_id,
+                    EditField::Title,
+                    div()
+                        .text_size(px(24.))
+                        .line_height(px(30.))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(item.title.clone()),
+                    cx,
+                ),
+            )
+            .child(
+                self.editable_field(
+                    item_id,
+                    EditField::Authors,
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::colors().text))
+                        .child(authors_text),
+                    cx,
+                ),
+            );
+        if author_count > AUTHOR_PREVIEW_LIMIT {
+            let label = if authors_expanded {
+                tr!("收起作者列表", "Collapse authors").to_string()
+            } else if i18n::is_zh() {
+                format!("展开全部 {author_count} 位作者")
+            } else {
+                format!("Show all {author_count} authors")
+            };
+            inner = inner.child(
+                div()
+                    .id(ElementId::Name(format!("authors-toggle-{item_id}").into()))
+                    .h(px(20.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().accent))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .tooltip(ui::tooltip(if authors_expanded {
+                        tr!("折叠作者列表", "Collapse the author list")
+                    } else {
+                        tr!("展开完整作者列表", "Show the full author list")
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_authors.insert(item_id) {
+                            this.expanded_authors.remove(&item_id);
+                        }
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        if authors_expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        9.,
+                        theme::colors().accent,
+                    ))
+                    .child(label),
+            );
+        }
+
+        let editors = item.editors();
+        if !editors.is_empty() {
+            let names = editors
+                .iter()
+                .map(|creator| creator.display_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            inner = inner.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(if i18n::is_zh() {
+                        format!("编辑：{names}")
+                    } else {
+                        format!("Editors: {names}")
+                    }),
+            );
+        }
+
+        let publication = item.publication_line();
+        let publication_text = if publication.is_empty() {
+            tr!("添加来源", "Add publication").to_string()
+        } else {
+            publication
+        };
+        inner = inner.child(
+            self.editable_field(
+                item_id,
+                EditField::Publication,
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(if item.publication.is_empty() {
+                        theme::colors().faint
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .child(publication_text),
+                cx,
+            ),
+        );
+
+        let mut links = div().flex().flex_wrap().gap_1();
+        if !item.doi.is_empty() {
+            let url = format!("https://doi.org/{}", item.doi);
+            links = links.child(
+                div()
+                    .id("doi-link")
+                    .h(px(21.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().elevated))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_url(url.clone(), cx);
+                    }))
+                    .child("DOI"),
+            );
+        }
+        if !item.url.is_empty() {
+            let url = item.url.clone();
+            links = links.child(
+                div()
+                    .id("url-link")
+                    .h(px(21.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().elevated))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_url(url.clone(), cx);
+                    }))
+                    .child("URL"),
+            );
+        }
+        for (index, tag) in item.tags.iter().enumerate() {
+            let tag_name = tag.clone();
+            links = links.child(
+                ui::chip(tag, theme::colors().muted)
+                    .id(ElementId::named_usize("detail-tag", index))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .tooltip(ui::tooltip(tr!("按此标签筛选", "Filter by this tag")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_tag_filter(tag_name.clone(), cx);
+                    })),
+            );
+        }
+        if !item.tags.is_empty() || !item.doi.is_empty() || !item.url.is_empty() {
+            inner = inner.child(links);
+        }
+
+        inner = inner.child(ui::divider()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::section_label(tr!("文件夹内容", "FOLDER CONTENTS")))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .child(format_count(files.len())),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("item-new-note")
+                        .h(px(22.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.create_item_note(item_id, window, cx);
+                        }))
+                        .child(ui::icon("file-plus", 11., theme::colors().accent))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(tr!("新建 Markdown", "NEW MARKDOWN")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("item-folder-open-inline")
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(theme::colors().accent)))
+                        .on_click(cx.listener({
+                            let folder = item.folder.clone();
+                            move |this, _, _, cx| {
+                                cx.open_with_system(&folder);
+                                this.set_status(tr!("已打开条目文件夹", "Opened item folder"), cx);
+                            }
+                        }))
+                        .child(tr!("在资源管理器中打开", "OPEN IN EXPLORER")),
+                ),
+        );
+
+        if files.is_empty() {
+            inner = inner.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "这个文件夹还是空的。可以在左侧新建文件，或把 PDF 拖进该目录。",
+                        "This folder is empty. Create a file from the sidebar or drop a PDF here."
+                    )),
+            );
+        } else {
+            for (index, path) in files.iter().enumerate() {
+                let relative = path
+                    .strip_prefix(&item.folder)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let ext = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let icon_name = match ext.as_str() {
+                    "pdf" => "file-text",
+                    "md" => "file-text",
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "file",
+                    _ => "file",
+                };
+                let icon_color = match ext.as_str() {
+                    "pdf" => theme::colors().red,
+                    "md" => theme::colors().accent,
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => theme::colors().green,
+                    _ => theme::colors().muted,
+                };
+                let kind = match ext.as_str() {
+                    "pdf" => "PDF",
+                    "md" => "MARKDOWN",
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "IMAGE",
+                    other if !other.is_empty() => other,
+                    _ => "FILE",
+                }
+                .to_uppercase();
+                let path_for_click = path.clone();
+                inner = inner.child(
+                    div()
+                        .id(ElementId::named_usize("item-file", index))
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(8.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                        .bg(rgb(theme::colors().elevated))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let ext = path_for_click
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            match ext.as_str() {
+                                "md" => {
+                                    this.open_note_path(
+                                        item_id,
+                                        path_for_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                "pdf" => {
+                                    this.open_pdf_path(item_id, path_for_click.clone(), window, cx);
+                                }
+                                _ => {
+                                    cx.open_with_system(&path_for_click);
+                                    this.set_status(
+                                        if i18n::is_zh() {
+                                            format!("已打开 {file_name}")
+                                        } else {
+                                            format!("Opened {file_name}")
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                        }))
+                        .child(ui::icon(icon_name, 13., icon_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(relative),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(kind),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::named_usize("item-file-delete", index))
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("删除文件", "Delete file")))
+                                .hover(|style| style.bg(rgb(theme::colors().warning_bg)))
+                                .on_click(cx.listener({
+                                    let path = path.clone();
+                                    let key = item.key.clone();
+                                    let folder = item.folder.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.request_delete(
+                                            PendingDelete {
+                                                path: path.clone(),
+                                                is_dir: false,
+                                                item_id: None,
+                                                item_key: Some(key.clone()),
+                                                item_folder: Some(folder.clone()),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(ui::icon("trash", 11., theme::colors().faint)),
+                        ),
+                );
+            }
+        }
+
+        inner = inner
+            .child(ui::divider())
+            .child(ui::section_label(tr!("摘要", "ABSTRACT")))
+            .child(
+                self.editable_field(
+                    item_id,
+                    EditField::Abstract,
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(18.))
+                        .text_color(rgb(if item.abstract_note.is_empty() {
+                            theme::colors().faint
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(if item.abstract_note.is_empty() {
+                            tr!("暂无摘要，点击添加。", "No abstract. Click to add.").to_string()
+                        } else {
+                            item.abstract_note.clone()
+                        }),
+                    cx,
+                ),
+            )
+            .child(ui::divider())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("元数据", "METADATA")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("fetch-metadata")
+                            .h(px(22.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_metadata_fetch(item_id, window, cx);
+                            }))
+                            .child(ui::icon("download", 11., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("抓取元数据", "FETCH METADATA")),
+                            ),
+                    ),
+            );
+
+        let mut metadata: Vec<(Option<EditField>, String, String)> = Vec::new();
+        metadata.push((
+            Some(EditField::ItemType),
+            tr!("类型", "Type").into(),
+            item_type_label(&item.item_type).to_string(),
+        ));
+        metadata.push((
+            Some(EditField::Date),
+            tr!("日期", "Date").into(),
+            item.date.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Volume),
+            tr!("卷", "Volume").into(),
+            item.volume.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Issue),
+            tr!("期", "Issue").into(),
+            item.issue.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Pages),
+            tr!("页码", "Pages").into(),
+            item.pages.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Publication),
+            tr!("来源", "Publication").into(),
+            item.publication.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Publisher),
+            tr!("出版社", "Publisher").into(),
+            item.publisher.clone(),
+        ));
+        metadata.push((
+            Some(EditField::Language),
+            tr!("语言", "Language").into(),
+            item.language.clone(),
+        ));
+        metadata.push((Some(EditField::Doi), "DOI".into(), item.doi.clone()));
+        metadata.push((Some(EditField::Url), "URL".into(), item.url.clone()));
+        metadata.push((
+            Some(EditField::Tags),
+            tr!("标签", "Tags").into(),
+            item.tags.join(", "),
+        ));
+        metadata.push((Some(EditField::Issn), "ISSN".into(), item.issn.clone()));
+        metadata.push((Some(EditField::Isbn), "ISBN".into(), item.isbn.clone()));
+        metadata.push((None, tr!("文献标识", "Item key").into(), item.key.clone()));
+        metadata.push((
+            None,
+            tr!("文件夹", "Folder").into(),
+            item.folder.display().to_string(),
+        ));
+        metadata.push((
+            None,
+            tr!("添加时间", "Added").into(),
+            friendly_date(&item.date_added),
+        ));
+        metadata.push((
+            None,
+            tr!("修改时间", "Modified").into(),
+            friendly_date(&item.date_modified),
+        ));
+        for (key, zh, en) in meta::EXTRA_FIELDS {
+            metadata.push((
+                Some(EditField::Metadata(key)),
+                if i18n::is_zh() { *zh } else { *en }.into(),
+                item.metadata_value(key),
+            ));
+        }
+        for (label, value) in &item.extra {
+            metadata.push((None, label.clone(), value.clone()));
+        }
+
+        let mut meta_rows = div().flex().flex_col().gap_2();
+        for (field, label, value) in metadata {
+            let editing = field.is_some_and(|field| {
+                self.field_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.item_id == item_id && editor.field == field)
+            });
+            let label_element = div()
+                .w(px(96.))
+                .flex_shrink_0()
+                .text_size(px(8.5))
+                .font_family(theme::MONO)
+                .text_color(rgb(theme::colors().faint))
+                .child(label.to_uppercase());
+            if editing {
+                meta_rows = meta_rows.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(label_element)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.render_field_editor(cx)),
+                        ),
+                );
+                continue;
+            }
+            let empty = value.trim().is_empty();
+            let display = if empty {
+                tr!("—", "—").to_string()
+            } else {
+                value
+            };
+            let value_row = div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .line_height(px(15.))
+                        .text_color(rgb(if empty {
+                            theme::colors().faint
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(display),
+                );
+            if let Some(field) = field {
+                let field_id = format!("meta-field-{field:?}-{item_id}");
+                meta_rows = meta_rows.child(
+                    div()
+                        .id(ElementId::Name(field_id.into()))
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_field_edit(item_id, field, window, cx);
+                        }))
+                        .child(label_element)
+                        .child(value_row.child(ui::icon("pencil", 9., theme::colors().faint))),
+                );
+            } else {
+                meta_rows = meta_rows.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(label_element)
+                        .child(value_row),
+                );
+            }
+        }
+        inner = inner.child(meta_rows);
+
+        page = page.child(div().w_full().flex().justify_center().child(inner));
+        page.into_any_element()
+    }
+
+    fn render_search_menu(&self, cx: &mut Context<Self>) -> Div {
+        let mut panel = div()
+            .relative()
+            .mt(px(6.))
+            .w(px(470.))
+            .max_h(px(400.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+            .child(
+                div()
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("tag", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("按标签筛选", "FILTER BY TAG")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format_count(self.library.tags.len())),
+                    ),
+            );
+
+        let mut rows = div()
+            .id("search-menu-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        if matches!(self.filter, ViewFilter::Tag(_)) {
+            rows = rows.child(
+                div()
+                    .id("search-menu-clear-tag")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filter = ViewFilter::All;
+                        this.refilter(cx);
+                        this.search_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(ui::icon("x", 10., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("清除标签筛选", "Clear tag filter")),
+                    ),
+            );
+        }
+
+        if self.library.tags.is_empty() {
+            rows = rows.child(
+                div()
+                    .p(px(12.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("还没有标签。", "No tags yet.")),
+            );
+        } else {
+            for (index, tag) in self.library.tags.iter().enumerate() {
+                let active = matches!(&self.filter, ViewFilter::Tag(name) if name == &tag.name);
+                let tag_name = tag.name.clone();
+                rows = rows.child(
+                    div()
+                        .id(ElementId::named_usize("search-menu-tag", index))
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(8.))
+                        .rounded_sm()
+                        .bg(if active {
+                            rgb(theme::colors().active)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_tag_filter(tag_name.clone(), cx);
+                        }))
+                        .child(ui::icon(
+                            "tag",
+                            11.,
+                            if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().faint
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(if active {
+                                    theme::colors().text_strong
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(tag.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(format_count(tag.count)),
+                        ),
+                );
+            }
+        }
+        panel = panel.child(rows);
+        div()
+            .absolute()
+            .top(theme::TOP_BAR_H)
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .id("search-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_menu_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_new_item_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let can_create = !self.new_item_input.read(cx).content().trim().is_empty();
+        let mut panel = div()
+            .id("new-item-panel")
+            .occlude()
+            .mt(px(110.))
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("book-open", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("新建文献", "New paper")),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(16.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "会创建独立的条目文件夹，并生成 notes.md 与 images/。创建后可在中间区域打开条目页。",
+                                "Creates an item folder with notes.md and images/. The item page opens in the middle workspace."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(self.new_item_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("new-item-cancel")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_new_item(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("取消", "Cancel")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("new-item-confirm")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if can_create {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .when(can_create, |element| {
+                                        element.hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_new_item(window, cx);
+                                    }))
+                                    .child(ui::icon("plus", 12., theme::colors().bg))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(tr!("创建条目", "Create item")),
+                                    ),
+                            ),
+                    ),
+            );
+
+        if let Some(error) = &self.new_item_error {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().yellow))
+                    .child(error.clone()),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("NewItem")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        if this.new_item_open {
+                            this.start_new_item(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    "escape" => {
+                        if this.new_item_open {
+                            this.close_new_item(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("new-item-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_new_item(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_metadata_fetch(&self, cx: &mut Context<Self>) -> Div {
+        let Some(fetch) = &self.metadata_fetch else {
+            return div();
+        };
+        let item_title = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == fetch.item_id)
+            .map(|item| item.title.clone())
+            .unwrap_or_default();
+        let input = fetch.input.clone();
+        let busy = fetch.busy;
+        let mut panel = div()
+            .id("metadata-fetch-panel")
+            .occlude()
+            .mt(px(110.))
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("download", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("抓取元数据", "Fetch metadata")),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(if item_title.is_empty() {
+                                tr!(
+                                    "输入 arXiv ID、DOI 或论文链接，用抓取结果覆盖当前字段。",
+                                    "Enter an arXiv ID, DOI or paper URL to replace the current fields."
+                                )
+                                .to_string()
+                            } else {
+                                format!(
+                                    "{}「{}」",
+                                    tr!("为", "Fetch metadata for"),
+                                    item_title
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(input),
+                    )
+                    .child({
+                        let mut row = div().flex().items_center().gap_2();
+                        if let Some(error) = &fetch.error {
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().red))
+                                    .child(error.clone()),
+                            );
+                        } else {
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(if busy {
+                                        tr!("正在抓取…", "FETCHING…")
+                                    } else {
+                                        tr!("支持 arXiv ID、DOI 或链接", "ARXIV ID, DOI OR URL")
+                                    }),
+                            );
+                        }
+                        row.child(
+                            div()
+                                .id("metadata-fetch-cancel")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(theme::colors().border))
+                                .bg(rgb(theme::colors().panel_alt))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_metadata_fetch(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(tr!("取消", "Cancel")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("metadata-fetch-confirm")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(5.))
+                                .bg(if busy {
+                                    rgb(theme::colors().panel_alt)
+                                } else {
+                                    rgb(theme::colors().accent)
+                                })
+                                .cursor_pointer()
+                                .when(!busy, |element| {
+                                    element.hover(|style| style.opacity(0.9))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_metadata_fetch(cx);
+                                }))
+                                .child(ui::icon(
+                                    "download",
+                                    12.,
+                                    if busy {
+                                        theme::colors().muted
+                                    } else {
+                                        theme::colors().bg
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(theme::semibold())
+                                        .text_color(rgb(if busy {
+                                            theme::colors().muted
+                                        } else {
+                                            theme::colors().bg
+                                        }))
+                                        .child(if busy {
+                                            tr!("抓取中…", "Fetching…")
+                                        } else {
+                                            tr!("抓取", "Fetch")
+                                        }),
+                                ),
+                        )
+                    }),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("MetadataFetch")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.submit_metadata_fetch(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.close_metadata_fetch(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("metadata-fetch-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_metadata_fetch(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_delete_confirm(&self, cx: &mut Context<Self>) -> Div {
+        let Some(pending) = &self.pending_delete else {
+            return div();
+        };
+        let is_dir = pending.is_dir;
+        let display = pending.path.display().to_string();
+        let name = pending
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.confirm_delete(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_delete(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("delete-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
+            )
+            .child(
+                div()
+                    .id("delete-panel")
+                    .occlude()
+                    .mt(px(140.))
+                    .w(px(460.))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(theme::colors().elevated))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(46.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(ui::icon("trash", 14., theme::colors().red))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(if is_dir {
+                                        tr!("删除文件夹", "Delete folder")
+                                    } else {
+                                        tr!("删除文件", "Delete file")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p(px(18.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(format!("{}「{}」？", tr!("确定删除", "Delete"), name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(display),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().yellow))
+                                    .child(tr!("此操作不可撤销。", "This cannot be undone.")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("delete-cancel")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().border))
+                                            .bg(rgb(theme::colors().panel_alt))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_delete(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(tr!("取消", "Cancel")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("delete-confirm")
+                                            .h(px(30.))
+                                            .px(px(12.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme::colors().warning_bg))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().warning_border))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_delete(cx);
+                                            }))
+                                            .child(ui::icon("trash", 12., theme::colors().red))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(theme::colors().red))
+                                                    .child(tr!("删除", "Delete")),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_fs_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let Some(dialog) = &self.fs_dialog else {
+            return div();
+        };
+        let can_create = !dialog.input.read(cx).content().trim().is_empty();
+        let mut panel = div()
+            .id("fs-panel")
+            .occlude()
+            .mt(px(110.))
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon(
+                        if dialog.directory {
+                            "folder-plus"
+                        } else {
+                            "file-plus"
+                        },
+                        14.,
+                        theme::colors().accent,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(if dialog.directory {
+                                tr!("新建文件夹", "New folder")
+                            } else {
+                                tr!("新建文件", "New file")
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(9.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .child(ui::icon("folder-open", 12., theme::colors().muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(dialog.parent.display().to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(dialog.input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(if dialog.directory {
+                                        tr!(
+                                            "创建在左侧所选目录下",
+                                            "CREATED IN THE SELECTED FOLDER"
+                                        )
+                                    } else {
+                                        tr!("可创建任意扩展名文件", "ANY FILE EXTENSION")
+                                    }),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("fs-cancel")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_fs_dialog(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("取消", "Cancel")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("fs-confirm")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if can_create {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .when(can_create, |element| {
+                                        element.hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_fs_create(window, cx);
+                                    }))
+                                    .child(ui::icon(
+                                        if dialog.directory {
+                                            "folder-plus"
+                                        } else {
+                                            "file-plus"
+                                        },
+                                        12.,
+                                        theme::colors().bg,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(tr!("创建", "Create")),
+                                    ),
+                            ),
+                    ),
+            );
+
+        if let Some(error) = &dialog.error {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().yellow))
+                    .child(error.clone()),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("FsDialog")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        if this.fs_dialog.is_some() {
+                            this.start_fs_create(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    "escape" => {
+                        if this.fs_dialog.is_some() {
+                            this.close_fs_dialog(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("fs-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_fs_dialog(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_status_bar(&self, _cx: &mut Context<Self>) -> Div {
+        let source_color = if self.library.source.is_demo() {
+            theme::colors().yellow
+        } else {
+            theme::colors().green
+        };
+        let mut right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child("RUST · GPUI"),
+            )
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format!("v{}", crate::version())),
+            );
+        if let Some(message) = &self.status_message {
+            right = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::dot(theme::colors().accent))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().accent))
+                        .child(message.clone()),
+                );
+        }
+
+        div()
+            .h(theme::STATUS_H)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .bg(rgb(theme::colors().statusbar_bg))
+            .border_t_1()
+            .border_color(rgb(theme::colors().border))
+            .text_size(px(9.5))
+            .font_family(theme::MONO)
+            .text_color(rgb(theme::colors().muted))
+            .child(ui::dot(source_color))
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().muted))
+                    .child(self.library.source.label()),
+            )
+            .child(div().w(px(1.)).h(px(10.)).bg(rgb(theme::colors().border)))
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format_count(self.library.stats.items)),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("文献", "ITEMS")),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format_count(self.library.stats.collections)),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("合集", "COLLECTIONS")),
+            )
+            .child(div().flex_1())
+            .child(right)
+    }
+
+    fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut nav = div().flex().flex_col().gap(px(1.)).px(px(8.));
+        for section in SettingsSection::ALL {
+            let active = self.settings_section == section;
+            nav = nav.child(
+                div()
+                    .id(ElementId::Name(format!("settings-nav-{section:?}").into()))
+                    .h(px(31.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .bg(if active {
+                        rgb(theme::colors().selection)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_section = section;
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        section.icon(),
+                        11.,
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(section.label()),
+                    ),
+            );
+        }
+
+        div()
+            .w(px(196.))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().panel_alt))
+            .border_r_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .h(px(52.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("settings", 13., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("设置", "Settings")),
+                    ),
+            )
+            .child(nav)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px(px(14.))
+                    .pb(px(12.))
+                    .text_size(px(8.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("Ctrl+, 打开 · Esc 关闭", "Ctrl+, open · Esc close")),
+            )
+    }
+
+    fn check_updates(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update.phase,
+            update::UpdatePhase::Checking
+                | update::UpdatePhase::Downloading
+                | update::UpdatePhase::Installing
+        ) {
+            return;
+        }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let generation = self.update_generation;
+        self.update.phase = update::UpdatePhase::Checking;
+        self.update.message = if auto {
+            tr!("启动时自动检查更新…", "Checking for updates…").to_string()
+        } else {
+            tr!("正在检查更新…", "Checking for updates…").to_string()
+        };
+        self.update.latest = None;
+        self.update.notes.clear();
+        self.update.release_url.clear();
+        self.update.asset_name = None;
+        self.update.asset_url = None;
+        self.update.asset_size = 0;
+        self.update.downloaded = 0;
+        self.update.downloaded_path = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { update::check_latest() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.update_generation {
+                    return;
+                }
+                match result {
+                    Ok(update::CheckResult::NoRelease) => {
+                        this.update.phase = update::UpdatePhase::NoRelease;
+                        this.update.message = tr!(
+                            "项目尚未发布任何版本，发版后可在这里检查更新。",
+                            "No release has been published yet; updates will appear here after the first release."
+                        )
+                        .to_string();
+                        cx.notify();
+                    }
+                    Ok(update::CheckResult::UpToDate { version }) => {
+                        this.update.phase = update::UpdatePhase::UpToDate;
+                        this.update.latest = Some(version);
+                        this.update.message =
+                            tr!("已是最新版本", "You are on the latest version").to_string();
+                        cx.notify();
+                    }
+                    Ok(update::CheckResult::Available(candidate)) => {
+                        let version = candidate.version.clone();
+                        this.update.phase = update::UpdatePhase::Available;
+                        this.update.latest = Some(version.clone());
+                        this.update.notes = candidate.notes.clone();
+                        this.update.release_url = candidate.release_url.clone();
+                        this.update.asset_name = Some(candidate.asset.name.clone());
+                        this.update.asset_url = Some(candidate.asset.url.clone());
+                        this.update.asset_size = candidate.asset.size;
+                        this.update.message = format!(
+                            "{} v{version}，{}",
+                            tr!("发现新版本", "Update available:"),
+                            tr!("正在自动下载…", "downloading automatically…")
+                        );
+                        cx.notify();
+                        this.begin_update_download(candidate, cx);
+                    }
+                    Err(error) => {
+                        this.update.phase = update::UpdatePhase::Error;
+                        this.update.message =
+                            format!("{}：{}", tr!("检查更新失败", "Update check failed"), error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_update_download(
+        &mut self,
+        candidate: update::UpdateCandidate,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.update_generation;
+        self.update.phase = update::UpdatePhase::Downloading;
+        self.update.downloaded = 0;
+        self.update.asset_size = candidate.asset.size;
+        self.update.asset_name = Some(candidate.asset.name.clone());
+        self.update.message = format!(
+            "{} v{}，{}",
+            tr!("正在下载更新", "Downloading update"),
+            candidate.version,
+            tr!(
+                "下载完成后可手动安装。",
+                "you can install it once the download finishes."
+            )
+        );
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = async_channel::unbounded::<u64>();
+            let drain_this = this.clone();
+            let drain = cx.spawn(async move |cx| {
+                while let Ok(downloaded) = rx.recv().await {
+                    let _ = drain_this.update(cx, |this, cx| {
+                        if generation == this.update_generation {
+                            this.update.downloaded = downloaded;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            let worker_candidate = candidate.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    update::download(&worker_candidate, move |downloaded, _total| {
+                        let _ = tx.send_blocking(downloaded);
+                    })
+                })
+                .await;
+            let _ = drain.await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.update_generation {
+                    return;
+                }
+                match outcome {
+                    Ok(path) => {
+                        this.update.phase = update::UpdatePhase::Ready;
+                        this.update.downloaded = this.update.asset_size;
+                        this.update.downloaded_path = Some(path);
+                        this.update.message = format!(
+                            "{} v{}。{}",
+                            tr!("更新已下载", "Update downloaded"),
+                            this.update.latest.clone().unwrap_or_default(),
+                            tr!(
+                                "点击“安装更新”启动安装程序。",
+                                "Click “Install update” to launch the installer."
+                            )
+                        );
+                    }
+                    Err(error) => {
+                        this.update.phase = update::UpdatePhase::Error;
+                        this.update.message =
+                            format!("{}：{}", tr!("自动下载失败", "Download failed"), error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.update.downloaded_path.clone() else {
+            self.update.phase = update::UpdatePhase::Error;
+            self.update.message = tr!(
+                "没有可安装的更新，请先检查更新",
+                "No downloaded update; check again"
+            )
+            .to_string();
+            cx.notify();
+            return;
+        };
+        self.update.phase = update::UpdatePhase::Installing;
+        self.update.message = tr!("正在启动安装程序…", "Launching the installer…").to_string();
+        match update::install(&path) {
+            Ok(quit) => {
+                if quit {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(900))
+                            .await;
+                        let _ = this.update(cx, |_, cx| cx.quit());
+                    })
+                    .detach();
+                }
+            }
+            Err(error) => {
+                self.update.phase = update::UpdatePhase::Error;
+                self.update.message =
+                    format!("{}：{}", tr!("安装更新失败", "Install failed"), error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_update_section(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.update;
+        let busy = matches!(
+            state.phase,
+            update::UpdatePhase::Checking
+                | update::UpdatePhase::Downloading
+                | update::UpdatePhase::Installing
+        );
+        let (status, color) = match state.phase {
+            update::UpdatePhase::Idle => (tr!("未检查", "NOT CHECKED"), theme::colors().faint),
+            update::UpdatePhase::Checking => (tr!("检查中", "CHECKING"), theme::colors().yellow),
+            update::UpdatePhase::NoRelease => {
+                (tr!("无发布版本", "NO RELEASE"), theme::colors().faint)
+            }
+            update::UpdatePhase::UpToDate => (tr!("已是最新", "UP TO DATE"), theme::colors().green),
+            update::UpdatePhase::Available => {
+                (tr!("有新版本", "AVAILABLE"), theme::colors().yellow)
+            }
+            update::UpdatePhase::Downloading => {
+                (tr!("下载中", "DOWNLOADING"), theme::colors().yellow)
+            }
+            update::UpdatePhase::Ready => (tr!("可安装", "READY"), theme::colors().accent),
+            update::UpdatePhase::Installing => {
+                (tr!("安装中", "INSTALLING"), theme::colors().accent)
+            }
+            update::UpdatePhase::Error => (tr!("失败", "ERROR"), theme::colors().red),
+        };
+        let check_id = if busy {
+            "update-check-busy"
+        } else {
+            "update-check"
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(12.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("download", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("软件更新", "Software update")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!("v{}", state.current)),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::chip(status, color)),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(match state.phase {
+                        update::UpdatePhase::Error => theme::colors().red,
+                        _ => theme::colors().muted,
+                    }))
+                    .child(if state.message.is_empty() {
+                        tr!(
+                            "检查 GitHub Releases 上的最新版本，发现更新后会自动下载。",
+                            "Check the latest GitHub release; new versions are downloaded automatically."
+                        )
+                        .to_string()
+                    } else {
+                        state.message.clone()
+                    }),
+            );
+        if let Some(latest) = &state.latest {
+            if matches!(
+                state.phase,
+                update::UpdatePhase::Available
+                    | update::UpdatePhase::Downloading
+                    | update::UpdatePhase::Ready
+                    | update::UpdatePhase::Installing
+            ) {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(9.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().text))
+                        .child(format!("v{} → v{}", state.current, latest))
+                        .when(!state.notes.is_empty(), |row| {
+                            row.child(div().flex_1()).child(
+                                div()
+                                    .id("update-release-notes")
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_url(this.update.release_url.clone(), cx);
+                                    }))
+                                    .child(tr!("发布说明", "Release notes")),
+                            )
+                        }),
+                );
+            }
+        }
+        if matches!(state.phase, update::UpdatePhase::Downloading) && state.asset_size > 0 {
+            let progress = state.progress();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(theme::colors().active))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(progress))
+                                    .rounded_full()
+                                    .bg(rgb(theme::colors().accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!(
+                                "{:.0}% · {} / {}",
+                                progress * 100.0,
+                                format_bytes(state.downloaded),
+                                format_bytes(state.asset_size)
+                            )),
+                    ),
+            );
+        }
+        if !state.notes.is_empty()
+            && matches!(
+                state.phase,
+                update::UpdatePhase::Available | update::UpdatePhase::Ready
+            )
+        {
+            let notes: String = state.notes.chars().take(600).collect();
+            card = card.child(
+                div()
+                    .max_h(px(120.))
+                    .overflow_hidden()
+                    .text_size(px(9.))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(notes),
+            );
+        }
+        let mut actions = div().flex().items_center().gap_2().child(
+            div()
+                .id(check_id)
+                .h(px(27.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .bg(rgb(if busy {
+                    theme::colors().active
+                } else {
+                    theme::colors().elevated
+                }))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .when(!busy, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.check_updates(false, cx);
+                        }))
+                })
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(if busy {
+                            theme::colors().faint
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(if busy {
+                            tr!("请稍候…", "Working…")
+                        } else {
+                            tr!("检查更新", "Check for updates")
+                        }),
+                ),
+        );
+        if matches!(state.phase, update::UpdatePhase::Ready) {
+            actions = actions.child(
+                div()
+                    .id("update-install")
+                    .h(px(27.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.install_update(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("安装更新", "Install update")),
+                    ),
+            );
+        }
+        card = card.child(actions).child(
+            div()
+                .text_size(px(8.5))
+                .line_height(px(13.))
+                .text_color(rgb(theme::colors().faint))
+                .child(tr!(
+                    "发现新版本后会后台自动下载；安装由你手动触发，安装前请保存笔记。",
+                    "New versions download in the background; installation is manual. Save your notes first."
+                )),
+        );
+        card
+    }
+
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let light = theme::is_light_mode();
+        let chinese = i18n::is_zh();
+        let option = |id: &'static str,
+                      icon_name: &'static str,
+                      title: &'static str,
+                      detail: &'static str,
+                      active: bool,
+                      selected: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_start()
+                .gap_2()
+                .p(px(12.))
+                .rounded(px(7.))
+                .bg(rgb(if active {
+                    theme::colors().selection
+                } else {
+                    theme::colors().panel_alt
+                }))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().border
+                }))
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                .child(ui::icon(
+                    icon_name,
+                    16.,
+                    if active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().muted
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(theme::colors().text_strong))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .line_height(px(14.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(detail),
+                        ),
+                )
+                .child(div().flex_1())
+                .when(selected, |element| {
+                    element.child(ui::icon("check", 13., theme::colors().accent))
+                })
+        };
+        let heading = |title: &'static str, detail: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb(px(2.))
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(detail),
+                )
+        };
+        let hint = |text: String| {
+            div()
+                .text_size(px(9.5))
+                .line_height(px(15.))
+                .text_color(rgb(theme::colors().faint))
+                .child(text)
+        };
+        let shortcut = |keys: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .py(px(5.))
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().text))
+                        .child(keys),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(label),
+                )
+        };
+
+        let mut content = div()
+            .w_full()
+            .max_w(px(760.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pb(px(24.));
+
+        match self.settings_section {
+            SettingsSection::General => {
+                content = content
+                    .child(heading(
+                        tr!("通用", "General"),
+                        tr!(
+                            "界面语言与常用快捷键。",
+                            "Interface language and common shortcuts."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                option(
+                                    "language-zh",
+                                    "book-open",
+                                    "中文",
+                                    tr!("中文界面与提示", "Chinese interface and messages"),
+                                    chinese,
+                                    chinese,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_language(i18n::Lang::Zh, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                option(
+                                    "language-en",
+                                    "book-open",
+                                    "English",
+                                    tr!("英文界面与提示", "English interface and messages"),
+                                    !chinese,
+                                    !chinese,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_language(i18n::Lang::En, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("快捷键", "KEYBOARD SHORTCUTS")))
+                    .child(shortcut("Ctrl+F", tr!("聚焦搜索", "Focus search")))
+                    .child(shortcut("Ctrl+P", tr!("快速打开文献", "Quick open")))
+                    .child(shortcut("Ctrl+Shift+P", tr!("命令面板", "Command palette")))
+                    .child(shortcut("Ctrl+B", tr!("显示/隐藏侧边栏", "Toggle sidebar")))
+                    .child(shortcut("Ctrl+W", tr!("关闭当前标签", "Close current tab")))
+                    .child(shortcut("Ctrl+,", tr!("打开设置", "Open settings")));
+            }
+            SettingsSection::Appearance => {
+                content = content
+                    .child(heading(
+                        tr!("外观", "Appearance"),
+                        tr!(
+                            "选择适合阅读与写作的界面明暗。",
+                            "Pick the interface tone that suits reading and writing."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("主题", "THEME")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                option(
+                                    "theme-light",
+                                    "sun",
+                                    tr!("亮色", "Light"),
+                                    tr!("明亮、低对比度的编辑界面", "Bright, low-contrast workspace"),
+                                    light,
+                                    light,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_theme(true, window, cx);
+                                })),
+                            )
+                            .child(
+                                option(
+                                    "theme-dark",
+                                    "moon",
+                                    tr!("暗色", "Dark"),
+                                    tr!("适合长时间阅读的深色界面", "Dark surface for long reading sessions"),
+                                    !light,
+                                    !light,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_theme(false, window, cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        hint(tr!(
+                            "主题会立即应用到书库、笔记、PDF 与右侧 Agent。",
+                            "The theme applies immediately to the library, notes, PDFs and the agent sidebar."
+                        )
+                        .to_string()),
+                    );
+            }
+            SettingsSection::Library => {
+                content = content
+                    .child(heading(
+                        tr!("书库", "Library"),
+                        tr!(
+                            "选择书库根目录；每篇文献保存在独立文件夹中。",
+                            "Choose the library root; each paper lives in its own folder."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("书库文件夹", "LIBRARY FOLDER")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("folder-open", 14., theme::colors().muted))
+                            .child(
+                                div()
+                                    .h(px(34.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .px(px(9.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::colors().bg))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().accent))
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.apply_settings_library(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.settings_path_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-browse-folder")
+                                    .h(px(34.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.browse_settings_library(cx);
+                                    }))
+                                    .child(ui::icon("folder", 12., theme::colors().muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("浏览", "Browse")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-apply-folder")
+                                    .h(px(34.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::colors().accent))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_settings_library(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(tr!("应用", "Apply")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(if self.settings_path_error.is_some() {
+                                theme::colors().red
+                            } else {
+                                theme::colors().faint
+                            }))
+                            .child(if let Some(error) = &self.settings_path_error {
+                                error.clone()
+                            } else {
+                                tr!(
+                                    "切换后会在新文件夹中创建或载入书库；当前打开的标签页会关闭。",
+                                    "Switching creates or opens a library there; open tabs will be closed."
+                                )
+                                .to_string()
+                            }),
+                    )
+                    .child(
+                        hint(tr!(
+                            "每篇文献都保存在独立文件夹中：paper.pdf、notes.md、images/ 与 metadata.json。",
+                            "Every paper lives in its own folder: paper.pdf, notes.md, images/ and metadata.json."
+                        )
+                        .to_string()),
+                    );
+            }
+            SettingsSection::Agent => {
+                content = content
+                    .child(heading(
+                        tr!("Agent", "Agent"),
+                        tr!(
+                            "右侧栏文献 agent 的供应商、模型与上下文管理。",
+                            "Providers, models and context management for the sidebar agent."
+                        ),
+                    ))
+                    .child(
+                        self.agent
+                            .update(cx, |agent, cx| agent.render_settings_section(cx)),
+                    );
+            }
+            SettingsSection::About => {
+                content = content
+                    .child(heading(
+                        tr!("关于", "About"),
+                        tr!(
+                            "本机文献库与写作工作区。",
+                            "A local-first library and writing workspace."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("版本", "VERSION")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("library", 15., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child("OpenLiterature"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("软件更新", "SOFTWARE UPDATES")))
+                    .child(self.render_update_section(cx))
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("本地数据", "LOCAL DATA")))
+                    .child(hint(format!(
+                        "{} {}",
+                        tr!("当前书库：", "Current library:"),
+                        self.library_root.display()
+                    )))
+                    .child(
+                        hint(tr!(
+                            "所有文献、笔记与 PDF 都保存在本机；设置与 Agent 供应商配置保存在应用配置目录。",
+                            "Papers, notes and PDFs stay on this machine; settings and agent providers live in the app config directory."
+                        )
+                        .to_string()),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("提示", "TIPS")))
+                    .child(shortcut("Ctrl+,", tr!("打开设置", "Open settings")))
+                    .child(shortcut("Esc", tr!("关闭设置", "Close settings")));
+            }
+        }
+
+        if let Some(notice) = &self.notice {
+            content = content.child(
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().yellow))
+                    .child(notice.text().to_string()),
+            );
+        }
+
+        let sidebar = self.render_settings_sidebar(cx);
+        div()
+            .id("settings-page")
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .bg(rgb(theme::colors().bg))
+            .key_context("Settings")
+            .child(sidebar)
+            .child(
+                div()
+                    .id("settings-content-scroll")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(div().w_full().px(px(28.)).py(px(26.)).child(content)),
+            )
+            .into_any_element()
+    }
+
+    fn render_import_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.import_busy;
+        let can_import = !busy && !self.import_input.read(cx).content().trim().is_empty();
+        let mut panel = div()
+            .id("import-panel")
+            .occlude()
+            .mt(px(88.))
+            .w(px(620.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("plus", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("添加文献", "Add paper")),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(16.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "输入 arXiv ID（如 1706.03762）或 DOI。应用会下载开放获取 PDF、抓取元数据，并创建独立文献文件夹、notes.md 和首页预览图。",
+                                "Enter an arXiv ID (such as 1706.03762) or DOI. The app downloads the open-access PDF, fetches metadata, and creates an item folder, notes.md and a first-page preview."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(self.import_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child("arXiv · DOI · doi.org · arxiv.org/abs/…"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("import-cancel")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_import(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("取消", "Cancel")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("import-confirm")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if can_import {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .when(can_import, |element| {
+                                        element.hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_import(cx);
+                                    }))
+                                    .child(ui::icon(
+                                        if busy { "clock" } else { "plus" },
+                                        12.,
+                                        theme::colors().bg,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(if busy {
+                                                tr!("导入中…", "Importing…")
+                                            } else {
+                                                tr!("导入", "Import")
+                                            }),
+                                    ),
+                            ),
+                    ),
+            );
+
+        if let Some(error) = &self.import_error {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .text_size(px(10.))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+        if busy {
+            panel = panel.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(16.))
+                    .text_size(px(10.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().accent))
+                    .child(tr!(
+                        "正在下载 PDF 并生成首页预览，请稍候…",
+                        "Downloading the PDF and rendering the first page…"
+                    )),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("Import")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        if this.import_open {
+                            this.start_import(cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    "escape" => {
+                        if this.import_open {
+                            this.close_import(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("import-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000077))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_import(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_palette(&self, cx: &mut Context<Self>) -> Div {
+        let Some(palette) = self.palette else {
+            return div();
+        };
+        let query = self.palette_query(cx);
+        let mut panel = div()
+            .id("palette-panel")
+            .occlude()
+            .mt(px(88.))
+            .w(px(600.))
+            .max_h(px(430.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(44.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("command", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.palette_input.clone()),
+                    )
+                    .child(ui::keycap("Esc")),
+            );
+
+        let mut results = div().flex().flex_col().py(px(4.));
+        match palette.mode {
+            PaletteMode::Commands => {
+                let commands = self.filtered_commands(&query);
+                if commands.is_empty() {
+                    results =
+                        results.child(palette_empty(tr!("没有匹配的命令", "No matching commands")));
+                } else {
+                    for (index, command) in commands.iter().enumerate() {
+                        let selected = index == palette.index;
+                        let action = command.action;
+                        let shortcut: AnyElement = if command.shortcut.is_empty() {
+                            div().into_any_element()
+                        } else {
+                            ui::keycap(command.shortcut).into_any_element()
+                        };
+                        results = results.child(
+                            div()
+                                .id(ElementId::named_usize("palette-command", index))
+                                .h(px(38.))
+                                .ml(px(6.))
+                                .mr(px(6.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .rounded_sm()
+                                .bg(if selected {
+                                    rgb(theme::colors().selection)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_palette(window, cx);
+                                    this.run_command(action, window, cx);
+                                }))
+                                .child(ui::icon(
+                                    "command",
+                                    13.,
+                                    if selected {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(theme::colors().text_strong))
+                                                .child(command.name()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().muted))
+                                                .child(command.detail()),
+                                        ),
+                                )
+                                .child(shortcut),
+                        );
+                    }
+                }
+            }
+            PaletteMode::QuickOpen => {
+                let matches = self.palette_item_matches(&query);
+                if matches.is_empty() {
+                    results =
+                        results.child(palette_empty(tr!("没有匹配的文献", "No matching items")));
+                } else {
+                    for (index, item_index) in matches.iter().enumerate() {
+                        let item = &self.library.items[*item_index];
+                        let selected = index == palette.index;
+                        let item_id = item.id;
+                        let meta = format!(
+                            "{}  ·  {}  ·  {}",
+                            item.creator_summary(2),
+                            item.year_label(),
+                            item_type_label(&item.item_type)
+                        );
+                        results = results.child(
+                            div()
+                                .id(ElementId::named_usize("palette-item", index))
+                                .h(px(38.))
+                                .ml(px(6.))
+                                .mr(px(6.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .rounded_sm()
+                                .bg(if selected {
+                                    rgb(theme::colors().selection)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_palette(window, cx);
+                                    this.quick_open(item_id, window, cx);
+                                }))
+                                .child(ui::icon(
+                                    "file-text",
+                                    13.,
+                                    theme::item_type_color(&item.item_type),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(theme::colors().text_strong))
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().muted))
+                                                .child(meta),
+                                        ),
+                                )
+                                .child(ui::icon("chevron-right", 11., theme::colors().faint)),
+                        );
+                    }
+                }
+            }
+        }
+        panel = panel.child(results).child(
+            div()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(12.))
+                .border_t_1()
+                .border_color(rgb(theme::colors().border))
+                .child(ui::keycap("↑↓"))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("导航", "navigate")),
+                )
+                .child(ui::keycap("↵"))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("选择", "select")),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .child(if palette.mode == PaletteMode::Commands {
+                            tr!("命令面板", "COMMAND PALETTE")
+                        } else {
+                            tr!("快速打开", "QUICK OPEN")
+                        }),
+                ),
+        );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .key_context("Palette")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.palette_confirm_action(&PaletteConfirm, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.close_palette(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("palette-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000077))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx))),
+            )
+            .child(panel)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn native_window_handle(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    Some(win32.hwnd.get())
+}
+
+fn apply_windows_titlebar_theme(window: &Window) {
+    let Some(hwnd) = native_window_handle(window) else {
+        return;
+    };
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    // COLORREF is 0x00BBGGRR.
+    let colorref = |color: u32| -> u32 {
+        let red = (color >> 16) & 0xff;
+        let green = (color >> 8) & 0xff;
+        let blue = color & 0xff;
+        red | (green << 8) | (blue << 16)
+    };
+    let light = theme::is_light_mode();
+    let palette = theme::colors();
+    let immersive_dark: u32 = if light { 0 } else { 1 };
+    let caption = colorref(palette.titlebar_bg);
+    let border = colorref(palette.border);
+    let text = colorref(palette.titlebar_text);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &immersive_dark as *const _ as _,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text as *const _ as _, 4);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_windows_titlebar_theme(_window: &Window) {}
+
+fn default_columns() -> Vec<ColumnState> {
+    let mut columns = CORE_COLUMNS
+        .iter()
+        .map(|column| ColumnState {
+            key: column.key.to_string(),
+            visible: column.visible,
+            width: column.width,
+        })
+        .collect::<Vec<_>>();
+    for (key, _, _) in meta::EXTRA_FIELDS {
+        columns.push(ColumnState {
+            key: (*key).to_string(),
+            visible: false,
+            width: 110.0,
+        });
+    }
+    columns
+}
+
+fn load_columns() -> Vec<ColumnState> {
+    let mut columns = default_columns();
+    let prefs = config::load().overview_columns;
+    for pref in prefs {
+        if let Some(column) = columns.iter_mut().find(|column| column.key == pref.key) {
+            column.visible = pref.visible;
+            column.width = pref.width.clamp(44.0, 720.0);
+        }
+    }
+    columns
+}
+
+fn column_label(key: &str) -> String {
+    if let Some(column) = CORE_COLUMNS.iter().find(|column| column.key == key) {
+        return if i18n::is_zh() { column.zh } else { column.en }.to_string();
+    }
+    if let Some((zh, en)) = meta::extra_field_label(key) {
+        return if i18n::is_zh() { zh } else { en }.to_string();
+    }
+    match key {
+        "title" => tr!("标题", "Title"),
+        "creators" => tr!("作者", "Creators"),
+        "itemType" => tr!("类型", "Type"),
+        "year" => tr!("年份", "Year"),
+        "date" => tr!("日期", "Date"),
+        "publication" => tr!("来源", "Publication"),
+        "volume" => tr!("卷", "Volume"),
+        "issue" => tr!("期", "Issue"),
+        "pages" => tr!("页码", "Pages"),
+        "publisher" => tr!("出版社", "Publisher"),
+        "doi" => "DOI",
+        "url" => "URL",
+        "isbn" => "ISBN",
+        "issn" => "ISSN",
+        "language" => tr!("语言", "Language"),
+        "tags" => tr!("标签", "Tags"),
+        "abstractNote" => tr!("摘要", "Abstract"),
+        "key" => tr!("文献标识", "Item Key"),
+        _ => key,
+    }
+    .to_string()
+}
+
+fn field_label(field: EditField) -> &'static str {
+    match field {
+        EditField::Title => tr!("标题", "Title"),
+        EditField::Authors => tr!("作者", "Authors"),
+        EditField::ItemType => tr!("类型", "Type"),
+        EditField::Date => tr!("日期", "Date"),
+        EditField::Publication => tr!("来源", "Publication"),
+        EditField::Volume => tr!("卷", "Volume"),
+        EditField::Issue => tr!("期", "Issue"),
+        EditField::Pages => tr!("页码", "Pages"),
+        EditField::Doi => "DOI",
+        EditField::Url => "URL",
+        EditField::Publisher => tr!("出版社", "Publisher"),
+        EditField::Language => tr!("语言", "Language"),
+        EditField::Tags => tr!("标签", "Tags"),
+        EditField::Issn => "ISSN",
+        EditField::Isbn => "ISBN",
+        EditField::Metadata(key) => meta::extra_field_label(key)
+            .map(|(zh, en)| if i18n::is_zh() { zh } else { en })
+            .unwrap_or(key),
+        EditField::Abstract => tr!("摘要", "Abstract"),
+    }
+}
+
+fn field_value(item: &Item, field: EditField) -> String {
+    match field {
+        EditField::Title => item.title.clone(),
+        EditField::Authors => item
+            .creators
+            .iter()
+            .map(|creator| {
+                if creator.first_name.is_empty() {
+                    creator.last_name.clone()
+                } else {
+                    format!("{} {}", creator.first_name, creator.last_name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        EditField::ItemType => item.item_type.clone(),
+        EditField::Date => item.date.clone(),
+        EditField::Publication => item.publication.clone(),
+        EditField::Volume => item.volume.clone(),
+        EditField::Issue => item.issue.clone(),
+        EditField::Pages => item.pages.clone(),
+        EditField::Doi => item.doi.clone(),
+        EditField::Url => item.url.clone(),
+        EditField::Publisher => item.publisher.clone(),
+        EditField::Language => item.language.clone(),
+        EditField::Tags => item.tags.join(", "),
+        EditField::Issn => item.issn.clone(),
+        EditField::Isbn => item.isbn.clone(),
+        EditField::Metadata(key) => item.metadata_value(key),
+        EditField::Abstract => item.abstract_note.clone(),
+    }
+}
+
+fn apply_field(fields: &mut library_db::ItemFields, field: EditField, value: &str) {
+    let value = value.trim();
+    match field {
+        EditField::Title => fields.title = value.to_string(),
+        EditField::ItemType => fields.item_type = value.to_string(),
+        EditField::Authors => {
+            fields.creators = value
+                .split([',', ';', '，'])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(split_creator_name)
+                .collect()
+        }
+        EditField::Date => fields.date = value.to_string(),
+        EditField::Publication => fields.publication = value.to_string(),
+        EditField::Volume => fields.volume = value.to_string(),
+        EditField::Issue => fields.issue = value.to_string(),
+        EditField::Pages => fields.pages = value.to_string(),
+        EditField::Doi => fields.doi = value.to_string(),
+        EditField::Url => fields.url = value.to_string(),
+        EditField::Publisher => fields.publisher = value.to_string(),
+        EditField::Language => fields.language = value.to_string(),
+        EditField::Tags => {
+            fields.tags = value
+                .split([',', ';', '，'])
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+        EditField::Issn => fields.issn = value.to_string(),
+        EditField::Isbn => fields.isbn = value.to_string(),
+        EditField::Metadata(key) => {
+            if value.is_empty() {
+                fields.metadata.remove(key);
+            } else {
+                fields.metadata.insert(key.to_string(), value.to_string());
+            }
+        }
+        EditField::Abstract => fields.abstract_note = value.to_string(),
+    }
+}
+
+fn split_creator_name(name: &str) -> (String, String) {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    match name.rsplit_once(' ') {
+        Some((first, last)) => (first.to_string(), last.to_string()),
+        None => (String::new(), name),
+    }
+}
+
+fn next_markdown_path(folder: &Path) -> PathBuf {
+    let base = folder.join("note.md");
+    if !base.exists() {
+        return base;
+    }
+    let mut index = 2;
+    loop {
+        let path = folder.join(format!("note-{index}.md"));
+        if !path.exists() {
+            return path;
+        }
+        index += 1;
+    }
+}
+
+fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                collect(&path, depth + 1, files);
+            } else if name != "metadata.json" {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect(folder, 0, &mut files);
+    files.sort_by(|a, b| {
+        let rank = |path: &Path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if name == "notes.md" {
+                0
+            } else if ext == "pdf" {
+                1
+            } else if ext == "md" {
+                2
+            } else if matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+            ) {
+                3
+            } else {
+                4
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            a.to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.to_string_lossy().to_lowercase())
+        })
+    });
+    files
+}
+
+fn palette_empty(text: &str) -> Div {
+    div()
+        .h(px(52.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.5))
+        .text_color(rgb(theme::colors().muted))
+        .child(text.to_string())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1_024 {
+        format!("{:.0} KB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_count(count: usize) -> String {
+    let text = count.to_string();
+    let mut output = String::with_capacity(text.len() + text.len() / 3);
+    for (index, ch) in text.chars().enumerate() {
+        if index > 0 && (text.len() - index).is_multiple_of(3) {
+            output.push(',');
+        }
+        output.push(ch);
+    }
+    output
+}
