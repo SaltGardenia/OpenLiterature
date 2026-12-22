@@ -1,5 +1,6 @@
 import { Fragment } from 'react'
-import readme from '../../README.md?raw'
+import readmeZh from '../../README.md?raw'
+import readmeEn from '../../README.en.md?raw'
 import iconSvg from '../../assets/branding/icon.svg'
 import iconPng from '../../img/icon-256.png'
 import badgeWindows from '../../img/badge-windows.svg'
@@ -7,7 +8,9 @@ import badgeMacos from '../../img/badge-macos.svg'
 import badgeLinux from '../../img/badge-linux.svg'
 import badgeLicense from '../../img/badge-license.svg'
 import badgeRust from '../../img/badge-rust.svg'
+import badgeQq from '../../img/badge-qq.svg'
 import Demo from './Demo'
+import { useI18n } from './i18n.jsx'
 
 const REPO = 'https://github.com/SaltGardenia/OpenLiterature'
 const LATEST = `${REPO}/releases/latest`
@@ -25,6 +28,7 @@ const metaBadges = [
     href: `${REPO}/blob/dev/LICENSE`,
   },
   { src: badgeRust, alt: 'Built with Rust 2024' },
+  { src: badgeQq, alt: 'QQ Group: 1067469631' },
 ]
 
 function parseScenes(raw) {
@@ -37,11 +41,8 @@ function parseScenes(raw) {
   for (const line of lines) {
     if (!started) {
       if (line.startsWith('### ')) {
-        const title = line.slice(4).trim()
-        if (title.startsWith('很难想象')) {
-          intro = title
-          started = true
-        }
+        intro = line.slice(4).trim()
+        started = true
       }
       continue
     }
@@ -60,7 +61,10 @@ function parseScenes(raw) {
   return { intro, sections }
 }
 
-const { intro, sections } = parseScenes(readme)
+const docs = {
+  zh: parseScenes(readmeZh),
+  en: parseScenes(readmeEn),
+}
 
 function parseTagline(raw) {
   const lines = raw.replace(/\r\n/g, '\n').split('\n')
@@ -78,7 +82,10 @@ function parseTagline(raw) {
   return tagline
 }
 
-const tagline = parseTagline(readme)
+const taglines = {
+  zh: parseTagline(readmeZh),
+  en: parseTagline(readmeEn),
+}
 
 function InlineText({ text }) {
   return text.split(/(`[^`]+`)/g).map((part, index) => {
@@ -94,19 +101,47 @@ function sceneNumber(index) {
 }
 
 function sceneTitle(title) {
-  return title.replace(/^\d+、/, '')
+  return title.replace(/^\d+[、.]\s*/, '')
+}
+
+function LanguageSwitch() {
+  const { lang, setLang, t } = useI18n()
+
+  return (
+    <div className="lang-switch" role="group" aria-label={t('语言', 'Language')}>
+      <button
+        type="button"
+        className={lang === 'zh' ? 'active' : ''}
+        aria-pressed={lang === 'zh'}
+        onClick={() => setLang('zh')}
+      >
+        中文
+      </button>
+      <button
+        type="button"
+        className={lang === 'en' ? 'active' : ''}
+        aria-pressed={lang === 'en'}
+        onClick={() => setLang('en')}
+      >
+        EN
+      </button>
+    </div>
+  )
 }
 
 function SiteHeader() {
+  const { t } = useI18n()
+
   return (
     <header className="topbar">
       <div className="topbar-inner">
-        <a className="brand" href="#top" aria-label="OpenLiterature 首页">
+        <a className="brand" href="#top" aria-label={t('OpenLiterature 首页', 'OpenLiterature home')}>
           <img className="brand-icon" src={iconSvg} alt="" width="30" height="30" />
           <span className="brand-name">OpenLiterature</span>
         </a>
 
-        <nav className="topnav" aria-label="主导航">
+        <nav className="topnav" aria-label={t('主导航', 'Main navigation')}>
+          <LanguageSwitch />
           <a className="topnav-external" href={REPO} target="_blank" rel="noreferrer">
             GitHub
             <svg viewBox="0 0 12 12" aria-hidden="true">
@@ -120,12 +155,15 @@ function SiteHeader() {
 }
 
 function Hero() {
+  const { lang, t } = useI18n()
+  const tagline = taglines[lang]
+
   return (
     <section className="hero" id="top">
       <img
         className="hero-icon"
         src={iconPng}
-        alt="OpenLiterature 图标"
+        alt={t('OpenLiterature 图标', 'OpenLiterature icon')}
         width="88"
         height="88"
       />
@@ -153,9 +191,10 @@ function Hero() {
 
       {tagline.length > 0 && (
         <p className="hero-tagline">
-          {tagline.map((line) => (
+          {tagline.map((line, index) => (
             <span className="hero-tagline-line" key={line}>
               {line}
+              {lang === 'en' && index < tagline.length - 1 ? ' ' : null}
             </span>
           ))}
         </p>
@@ -165,9 +204,15 @@ function Hero() {
 }
 
 function SceneIndex({ mobile = false }) {
+  const { lang, t } = useI18n()
+  const { sections } = docs[lang]
+
   return (
-    <nav className={mobile ? 'scene-index-mobile' : 'scene-index'} aria-label="场景目录">
-      <p className="index-label">场景</p>
+    <nav
+      className={mobile ? 'scene-index-mobile' : 'scene-index'}
+      aria-label={t('场景目录', 'Scene index')}
+    >
+      <p className="index-label">{t('场景', 'Scenes')}</p>
       <ol>
         {sections.map((section, index) => (
           <li key={section.title}>
@@ -183,13 +228,16 @@ function SceneIndex({ mobile = false }) {
 }
 
 function Scenes() {
+  const { lang, t } = useI18n()
+  const { intro, sections } = docs[lang]
+
   return (
     <section className="scenes" id="scenes">
       <div className="scenes-inner">
         <h2 className="scenes-intro">{intro}</h2>
 
         <details className="scene-disclosure">
-          <summary>场景目录</summary>
+          <summary>{t('场景目录', 'Scene index')}</summary>
           <SceneIndex mobile />
         </details>
 
@@ -226,10 +274,12 @@ function Scenes() {
 }
 
 function Download() {
+  const { t } = useI18n()
+
   return (
     <section className="download" id="download">
       <div className="download-inner">
-        <h2>下载</h2>
+        <h2>{t('下载', 'Download')}</h2>
 
         <div className="badge-row download-badges">
           {downloadBadges.map((badge) => (
@@ -256,6 +306,8 @@ function Download() {
 }
 
 function Footer() {
+  const { t } = useI18n()
+
   return (
     <footer className="footer">
       <div className="footer-inner">
@@ -270,7 +322,7 @@ function Footer() {
           <a href={`${REPO}/blob/dev/LICENSE`} target="_blank" rel="noreferrer">
             Apache-2.0
           </a>
-          <a href="#top">回到顶部</a>
+          <a href="#top">{t('回到顶部', 'Back to top')}</a>
         </div>
       </div>
     </footer>
@@ -278,10 +330,12 @@ function Footer() {
 }
 
 export default function App() {
+  const { t } = useI18n()
+
   return (
     <div className="site">
       <a className="skip-link" href="#scenes">
-        跳到场景
+        {t('跳到场景', 'Skip to scenes')}
       </a>
       <SiteHeader />
       <main>

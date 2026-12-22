@@ -13,6 +13,8 @@
 <p align="center">
   <a href="LICENSE"><img src="img/badge-license.svg" height="28" alt="License: Apache-2.0"></a>
   <img src="img/badge-rust.svg" height="28" alt="Built with Rust 2024">
+  <img src="img/badge-qq.svg" height="28" alt="QQ 交流群：1067469631">
+  <a href="README.en.md"><img src="img/badge-english.svg" height="28" alt="Language: English"></a>
 </p>
 
 > hello，这是一个现代极简文献管理器，深度融合AI能力，助力文献高效管理。
