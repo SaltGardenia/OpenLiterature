@@ -5,10 +5,6 @@
 <h1 align="center">OpenLiterature</h1>
 
 <p align="center">
-  本地优先的文献工作区：书库、PDF、Markdown 笔记、知识图谱和文献 Agent，都在同一个原生桌面窗口里。
-</p>
-
-<p align="center">
   <a href="https://github.com/SaltGardenia/OpenLiterature/releases/latest"><img src="img/badge-windows.svg" height="28" alt="Download for Windows"></a>
   <a href="https://github.com/SaltGardenia/OpenLiterature/releases/latest"><img src="img/badge-macos.svg" height="28" alt="Download for macOS"></a>
   <a href="https://github.com/SaltGardenia/OpenLiterature/releases/latest"><img src="img/badge-linux.svg" height="28" alt="Download for Linux"></a>
@@ -19,7 +15,6 @@
   <img src="img/badge-rust.svg" height="28" alt="Built with Rust 2024">
 </p>
 
----
 
 <p align="center">
   <img src="img/1.png" alt="OpenLiterature 主界面" width="100%">
