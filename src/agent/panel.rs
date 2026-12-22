@@ -4,13 +4,14 @@
 use std::{
     cell::Cell,
     collections::HashSet,
+    fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{
@@ -23,6 +24,7 @@ use gpui_component::{
     input::{InlineToken, InputEvent, Textarea, TextareaState},
     text::{TextView, TextViewStyle},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{ChatMessage, TodoItem, TodoStatus, Usage, config, llm, tools},
@@ -158,6 +160,22 @@ struct RequestSpec {
     max_steps: u32,
 }
 
+const HISTORY_LIMIT: usize = 60;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredConversation {
+    id: String,
+    title: String,
+    updated_at: u64,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ConversationStore {
+    #[serde(default)]
+    conversations: Vec<StoredConversation>,
+}
+
 pub struct AgentPanel {
     root: PathBuf,
     width: f32,
@@ -167,6 +185,9 @@ pub struct AgentPanel {
     tags: Vec<String>,
     config: config::AgentConfig,
     messages: Vec<ChatMessage>,
+    conversation_id: Option<String>,
+    history: Vec<StoredConversation>,
+    history_menu: bool,
     input: gpui::Entity<TextareaState>,
     scroll: ScrollHandle,
     entries: Vec<Entry>,
@@ -250,6 +271,9 @@ impl AgentPanel {
             tags,
             config,
             messages: Vec::new(),
+            conversation_id: None,
+            history: load_conversations(),
+            history_menu: false,
             input,
             scroll: ScrollHandle::new(),
             entries: Vec::new(),
@@ -383,10 +407,13 @@ impl AgentPanel {
     }
 
     fn reset_conversation(&mut self, cx: &mut Context<Self>) {
+        self.persist_conversation();
         self.generation = self.generation.wrapping_add(1);
         self.stop.store(true, Ordering::Relaxed);
         self.running = false;
         self.messages.clear();
+        self.conversation_id = None;
+        self.history_menu = false;
         self.entries.clear();
         self.todos.clear();
         self.todo_entry = None;
@@ -410,6 +437,234 @@ impl AgentPanel {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.focus_composer(window, cx);
+    }
+
+    fn persist_conversation(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let id = match &self.conversation_id {
+            Some(id) => id.clone(),
+            None => {
+                let id = format!("{}-{}", now_secs(), self.generation);
+                self.conversation_id = Some(id.clone());
+                id
+            }
+        };
+        let record = StoredConversation {
+            id: id.clone(),
+            title: conversation_title(&self.messages),
+            updated_at: now_secs(),
+            messages: self.messages.clone(),
+        };
+        self.history.retain(|conversation| conversation.id != id);
+        self.history.insert(0, record);
+        self.history.truncate(HISTORY_LIMIT);
+        let _ = save_conversations(&self.history);
+    }
+
+    fn open_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(record) = self
+            .history
+            .iter()
+            .find(|conversation| conversation.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.stop.store(true, Ordering::Relaxed);
+        self.running = false;
+        self.conversation_id = Some(record.id);
+        self.messages = record.messages;
+        self.rebuild_transcript();
+        self.context_tokens = estimate_messages_tokens(&self.messages);
+        self.usage = Usage::default();
+        self.todos.clear();
+        self.todo_entry = None;
+        self.compaction_cooldown = 0;
+        self.steps = 0;
+        self.error = None;
+        self.history_menu = false;
+        self.model_menu = false;
+        self.status = if self.config.active_route().is_some() {
+            tr!("已载入历史对话", "History loaded").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+        self.expanded_reasoning.clear();
+        self.expanded_tools.clear();
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn rebuild_transcript(&mut self) {
+        self.entries.clear();
+        let tool_results = self
+            .messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| {
+                message
+                    .tool_call_id
+                    .clone()
+                    .map(|id| (id, message.content.clone()))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        for message in self.messages.clone() {
+            match message.role.as_str() {
+                "user" => {
+                    let id = self.next_id();
+                    self.entries.push(Entry::User {
+                        id,
+                        text: message.content,
+                    });
+                }
+                "assistant" => {
+                    if !message.content.trim().is_empty() {
+                        let id = self.next_id();
+                        self.entries.push(Entry::Assistant {
+                            id,
+                            reasoning: String::new(),
+                            text: message.content,
+                            streaming: false,
+                        });
+                    }
+                    for call in message.tool_calls {
+                        let id = self.next_id();
+                        let result = tool_results.get(&call.id).cloned().unwrap_or_default();
+                        self.entries.push(Entry::Tool {
+                            id,
+                            summary: tools::argument_preview(&call.name, &call.arguments),
+                            name: call.name,
+                            arguments: call.arguments,
+                            status: ToolStatus::Ok,
+                            result,
+                            duration_ms: 0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn history_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap(px(1.)).p(px(5.));
+        if self.history.is_empty() {
+            rows = rows.child(
+                div()
+                    .px(px(9.))
+                    .py(px(14.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!("还没有保存的对话", "No saved chats yet")),
+            );
+        } else {
+            for conversation in self.history.clone() {
+                let id = conversation.id.clone();
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("agent-history-{}", conversation.id).into(),
+                        ))
+                        .w_full()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_conversation(&id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(conversation.title),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(format!(
+                                    "{} · {} {}",
+                                    relative_time(conversation.updated_at),
+                                    conversation.messages.len(),
+                                    tr!("条消息", "messages")
+                                )),
+                        ),
+                );
+            }
+        }
+        let menu = div()
+            .id("agent-history-menu")
+            .absolute()
+            .top(px(38.))
+            .right(px(8.))
+            .w(px(320.))
+            .max_h(px(430.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::section_label(tr!("历史对话", "CHAT HISTORY")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("agent-history-close")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history_menu = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            )
+            .child(rows);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("agent-history-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_menu = false;
+                        cx.notify();
+                    })),
+            )
+            .child(menu)
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,6 +695,7 @@ impl AgentPanel {
             text: text.clone(),
         });
         self.messages.push(ChatMessage::user(text));
+        self.persist_conversation();
         self.error = None;
         self.todos.clear();
         self.todo_entry = None;
@@ -508,6 +764,7 @@ impl AgentPanel {
 
     fn apply_compaction(&mut self, spec: CompactionSpec, summary: String, cx: &mut Context<Self>) {
         self.messages = compacted_messages(&spec.plan, &summary);
+        self.persist_conversation();
         let new_tokens = estimate_messages_tokens(&self.messages);
         self.context_tokens = new_tokens;
         let cooldown = (context_limit(&self.config) / 20).clamp(1_000, 4_000);
@@ -837,6 +1094,7 @@ impl AgentPanel {
                         result.content.clone(),
                         tool_calls.clone(),
                     ));
+                    this.persist_conversation();
                     this.context_tokens = if result.usage.prompt_tokens > 0 {
                         result.usage.prompt_tokens + result.usage.completion_tokens
                     } else {
@@ -962,6 +1220,7 @@ impl AgentPanel {
                             }
                         }
                         this.messages.push(ChatMessage::tool(call_id, content));
+                        this.persist_conversation();
                         if let Some(todos) = todos {
                             this.todos = todos;
                             this.upsert_todo_entry();
@@ -1498,6 +1757,24 @@ impl AgentPanel {
             .child(div().flex_1())
             .child(
                 div()
+                    .id("agent-history")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("历史对话", "Chat history")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_menu = !this.history_menu;
+                        this.model_menu = false;
+                        cx.notify();
+                    }))
+                    .child(ui::icon("clock", 12., theme::colors().muted)),
+            )
+            .child(
+                div()
                     .id("agent-settings")
                     .size(px(22.))
                     .flex()
@@ -1509,6 +1786,7 @@ impl AgentPanel {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model_menu = false;
+                        this.history_menu = false;
                         cx.emit(AgentEvent::OpenSettings);
                     }))
                     .child(ui::icon("settings", 12., theme::colors().muted)),
@@ -2340,6 +2618,7 @@ impl AgentPanel {
                                     .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model_menu = !this.model_menu;
+                                        this.history_menu = false;
                                         cx.notify();
                                     }))
                                     .child(ui::icon(
@@ -3461,6 +3740,9 @@ impl Render for AgentPanel {
         if menu_open {
             panel = panel.child(self.model_menu(cx));
         }
+        if self.history_menu {
+            panel = panel.child(self.history_popup(cx));
+        }
         panel
     }
 }
@@ -3769,6 +4051,69 @@ fn compaction_prompt(transcript: &str) -> String {
 较早对话：
 {transcript}"#
     )
+}
+
+fn conversations_path() -> PathBuf {
+    crate::config::config_path().with_file_name("agent_conversations.json")
+}
+
+fn load_conversations() -> Vec<StoredConversation> {
+    let Ok(text) = fs::read_to_string(conversations_path()) else {
+        return Vec::new();
+    };
+    let mut conversations = serde_json::from_str::<ConversationStore>(&text)
+        .map(|store| store.conversations)
+        .unwrap_or_default();
+    conversations.retain(|conversation| !conversation.messages.is_empty());
+    conversations.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    conversations.truncate(HISTORY_LIMIT);
+    conversations
+}
+
+fn save_conversations(conversations: &[StoredConversation]) -> std::io::Result<()> {
+    let path = conversations_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let store = ConversationStore {
+        conversations: conversations.to_vec(),
+    };
+    let data = serde_json::to_vec_pretty(&store)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, data)?;
+    fs::rename(temporary, path)
+}
+
+fn conversation_title(messages: &[ChatMessage]) -> String {
+    let first = messages
+        .iter()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.trim())
+        .unwrap_or_default();
+    let line = first.lines().next().unwrap_or_default().trim();
+    if line.is_empty() {
+        tr!("新对话", "New chat").to_string()
+    } else {
+        truncate(line, 48)
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+fn relative_time(updated_at: u64) -> String {
+    let elapsed = now_secs().saturating_sub(updated_at);
+    match elapsed {
+        0..=59 => tr!("刚刚", "just now").to_string(),
+        60..=3599 => format!("{} {}", elapsed / 60, tr!("分钟前", "min ago")),
+        3600..=86399 => format!("{} {}", elapsed / 3600, tr!("小时前", "h ago")),
+        _ => format!("{} {}", elapsed / 86400, tr!("天前", "d ago")),
+    }
 }
 
 fn truncate(text: &str, max: usize) -> String {

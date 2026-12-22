@@ -4252,14 +4252,10 @@ impl OpenLiterature {
                     .pl(px(14.))
                     .pr(px(14.))
                     .child(
-                        div()
+                        gpui::img("branding/icon-256.png".to_string())
                             .size(px(24.))
                             .rounded(px(6.))
-                            .bg(rgb(theme::colors().accent))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(ui::icon("book-open", 15., theme::colors().bg)),
+                            .overflow_hidden(),
                     )
                     .child(
                         div()
