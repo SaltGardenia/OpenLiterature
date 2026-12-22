@@ -15,6 +15,8 @@ use gpui::{
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_platform::application;
 
+const AUTHOR_PREVIEW_LIMIT: usize = 6;
+
 use crate::{
     agent::{AgentEvent, AgentPanel},
     assets, config,
@@ -615,6 +617,7 @@ struct OpenLiterature {
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
+    expanded_authors: HashSet<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1000,6 +1003,7 @@ impl OpenLiterature {
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
+            expanded_authors: HashSet::new(),
         }
     }
 
@@ -3107,6 +3111,7 @@ impl OpenLiterature {
         self.query.clear();
         self.filter = ViewFilter::All;
         self.selected = None;
+        self.expanded_authors.clear();
         self.expanded_dirs.clear();
         let items = path.join("items");
         self.expanded_dirs.insert(path.clone());
@@ -6867,6 +6872,27 @@ impl OpenLiterature {
             );
         }
 
+        let authors = item.authors();
+        let author_count = authors.len();
+        let authors_expanded = self.expanded_authors.contains(&item_id);
+        let authors_text = if author_count > AUTHOR_PREVIEW_LIMIT && !authors_expanded {
+            let names = authors
+                .iter()
+                .take(AUTHOR_PREVIEW_LIMIT)
+                .map(|creator| creator.display_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if i18n::is_zh() {
+                format!("{names} 等 {author_count} 位作者")
+            } else {
+                format!(
+                    "{names} and {} more authors",
+                    author_count - AUTHOR_PREVIEW_LIMIT
+                )
+            }
+        } else {
+            item.authors_line()
+        };
         let mut inner = inner
             .child(
                 div()
@@ -6917,10 +6943,54 @@ impl OpenLiterature {
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(rgb(theme::colors().text))
-                        .child(item.authors_line()),
+                        .child(authors_text),
                     cx,
                 ),
             );
+        if author_count > AUTHOR_PREVIEW_LIMIT {
+            let label = if authors_expanded {
+                tr!("收起作者列表", "Collapse authors").to_string()
+            } else if i18n::is_zh() {
+                format!("展开全部 {author_count} 位作者")
+            } else {
+                format!("Show all {author_count} authors")
+            };
+            inner = inner.child(
+                div()
+                    .id(ElementId::Name(format!("authors-toggle-{item_id}").into()))
+                    .h(px(20.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().accent))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .tooltip(ui::tooltip(if authors_expanded {
+                        tr!("折叠作者列表", "Collapse the author list")
+                    } else {
+                        tr!("展开完整作者列表", "Show the full author list")
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_authors.insert(item_id) {
+                            this.expanded_authors.remove(&item_id);
+                        }
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        if authors_expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        9.,
+                        theme::colors().accent,
+                    ))
+                    .child(label),
+            );
+        }
 
         let editors = item.editors();
         if !editors.is_empty() {

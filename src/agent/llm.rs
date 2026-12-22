@@ -70,6 +70,10 @@ pub fn messages_json(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
                 "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
                 "content": message.content,
             })),
+            "system" => output.push(json!({
+                "role": "system",
+                "content": message.content,
+            })),
             _ => output.push(json!({
                 "role": "user",
                 "content": message.content,
@@ -100,15 +104,17 @@ pub fn stream_chat(
     cancel: &std::sync::atomic::AtomicBool,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<ChatResult> {
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
         "temperature": 0.2,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
     let mut request = http_agent()
         .post(endpoint)
         .header("Content-Type", "application/json")

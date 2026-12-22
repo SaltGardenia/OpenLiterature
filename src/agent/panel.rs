@@ -28,6 +28,11 @@ use crate::{
     ui::{self, text_input::TextInput},
 };
 
+const DEFAULT_CONTEXT_LIMIT: u64 = 96_000;
+const COMPACT_KEEP_TAIL: usize = 8;
+const COMPACT_KEEP_USERS: usize = 2;
+const COMPACT_MIN_MESSAGES: usize = 10;
+
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     LibraryChanged,
@@ -98,6 +103,23 @@ struct ProviderForm {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct CompactionPlan {
+    keep_head: Vec<ChatMessage>,
+    keep_tail: Vec<ChatMessage>,
+    summarize: Vec<ChatMessage>,
+    old_tokens: u64,
+}
+
+struct CompactionSpec {
+    provider_name: String,
+    endpoint: String,
+    api_key: String,
+    model: String,
+    wire_messages: Vec<serde_json::Value>,
+    plan: CompactionPlan,
+}
+
 struct RequestSpec {
     provider_name: String,
     endpoint: String,
@@ -127,6 +149,8 @@ pub struct AgentPanel {
     todos: Vec<TodoItem>,
     todo_entry: Option<usize>,
     usage: Usage,
+    context_tokens: u64,
+    compaction_cooldown: u64,
     steps: u32,
     model_menu: bool,
     expanded_reasoning: HashSet<u64>,
@@ -200,6 +224,8 @@ impl AgentPanel {
             todos: Vec::new(),
             todo_entry: None,
             usage: Usage::default(),
+            context_tokens: 0,
+            compaction_cooldown: 0,
             steps: 0,
             model_menu: false,
             expanded_reasoning: HashSet::new(),
@@ -287,6 +313,8 @@ impl AgentPanel {
         self.todos.clear();
         self.todo_entry = None;
         self.usage = Usage::default();
+        self.context_tokens = 0;
+        self.compaction_cooldown = 0;
         self.steps = 0;
         self.error = None;
         self.status = if self.config.active_route().is_some() {
@@ -355,15 +383,111 @@ impl AgentPanel {
         cx.notify();
     }
 
+    fn needs_compaction(&self) -> bool {
+        self.context_tokens >= context_limit()
+            && self.context_tokens > self.compaction_cooldown
+            && plan_compaction(&self.messages).is_some()
+    }
+
+    fn begin_compaction(&mut self, cx: &mut Context<Self>) -> Option<CompactionSpec> {
+        let plan = plan_compaction(&self.messages)?;
+        let (provider_name, endpoint, api_key, model) = {
+            let (provider, model) = self.config.active_route()?;
+            (
+                provider.name.clone(),
+                provider.endpoint(),
+                provider.api_key.clone(),
+                model,
+            )
+        };
+        let transcript = render_compaction_transcript(&plan.summarize);
+        let prompt = compaction_prompt(&transcript);
+        self.status = tr!("正在压缩上下文…", "Compacting context…").to_string();
+        self.push_notice(
+            format!(
+                "{}（{} tokens）",
+                tr!(
+                    "上下文达到阈值，正在自动压缩较早的对话与工具结果",
+                    "Context limit reached; automatically compacting older messages and tool results"
+                ),
+                format_tokens(self.context_tokens)
+            ),
+            false,
+        );
+        cx.notify();
+        Some(CompactionSpec {
+            provider_name,
+            endpoint,
+            api_key,
+            model,
+            wire_messages: vec![serde_json::json!({
+                "role": "user",
+                "content": prompt,
+            })],
+            plan,
+        })
+    }
+
+    fn apply_compaction(&mut self, spec: CompactionSpec, summary: String, cx: &mut Context<Self>) {
+        self.messages = compacted_messages(&spec.plan, &summary);
+        let new_tokens = estimate_messages_tokens(&self.messages);
+        self.context_tokens = new_tokens;
+        self.compaction_cooldown = new_tokens.saturating_add(4_000);
+        self.status = tr!("上下文已压缩", "Context compacted").to_string();
+        self.push_notice(
+            format!(
+                "{} {} → {} tokens。{}",
+                tr!("上下文已自动压缩：", "Context compacted:"),
+                format_tokens(spec.plan.old_tokens),
+                format_tokens(new_tokens),
+                tr!(
+                    "聊天记录仍保留，模型接下来使用摘要和最近消息。",
+                    "The visible transcript is kept; the model continues with the summary and recent messages."
+                )
+            ),
+            false,
+        );
+        cx.notify();
+    }
+
+    fn fail_compaction(&mut self, message: String, cx: &mut Context<Self>) {
+        self.compaction_cooldown = self.context_tokens.saturating_add(10_000);
+        self.status = tr!("上下文压缩失败", "Context compaction failed").to_string();
+        self.push_notice(
+            format!(
+                "{}：{}",
+                tr!(
+                    "自动上下文压缩失败，继续使用现有上下文",
+                    "Auto-compaction failed; continuing with the current context"
+                ),
+                truncate(&message, 300)
+            ),
+            true,
+        );
+        cx.notify();
+    }
+
     fn prepare_request(&self) -> Option<RequestSpec> {
         let (provider, model) = self.config.active_route()?;
         let selected_line = match (self.selected, self.selected_title.as_ref()) {
             (Some(id), Some(title)) => format!("当前打开的条目：{title}（item_id={id}）。"),
             _ => "当前没有打开条目。".to_string(),
         };
-        let system =
+        let mut system =
             tools::system_prompt(&self.root, &selected_line, self.library_items, &self.tags);
-        let messages = llm::messages_json(&system, &self.messages);
+        // Compaction stores its summary as a system message. Fold any system
+        // messages into the single leading system prompt so providers that
+        // reject mid-conversation system turns still work.
+        let mut history = Vec::with_capacity(self.messages.len());
+        for message in &self.messages {
+            if message.role == "system" {
+                system.push_str("\n\n");
+                system.push_str(message.content.trim());
+            } else {
+                history.push(message.clone());
+            }
+        }
+        let messages = llm::messages_json(&system, &history);
         Some(RequestSpec {
             provider_name: provider.name.clone(),
             endpoint: provider.endpoint(),
@@ -380,6 +504,97 @@ impl AgentPanel {
         cx.spawn(async move |this, cx| {
             let mut step = 0u32;
             loop {
+                // Compact before the next request when the previous round
+                // pushed the wire context past the threshold. The summary
+                // request intentionally carries no tools so it cannot start
+                // another tool round of its own.
+                let compaction = this
+                    .update(cx, |this, cx| {
+                        if generation != this.generation || !this.needs_compaction() {
+                            return None;
+                        }
+                        this.begin_compaction(cx)
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(compact) = compaction {
+                    let cancel = this
+                        .update(cx, |this, _| this.stop.clone())
+                        .unwrap_or_else(|_| Arc::new(AtomicBool::new(true)));
+                    let provider_name = compact.provider_name.clone();
+                    let endpoint = compact.endpoint.clone();
+                    let api_key = compact.api_key.clone();
+                    let model = compact.model.clone();
+                    let wire_messages = compact.wire_messages.clone();
+                    let worker_cancel = cancel.clone();
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            llm::stream_chat(
+                                &provider_name,
+                                &endpoint,
+                                &api_key,
+                                &model,
+                                &wire_messages,
+                                &[],
+                                &worker_cancel,
+                                |_| {},
+                            )
+                        })
+                        .await;
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = this.update(cx, |this, cx| {
+                            if generation != this.generation {
+                                return;
+                            }
+                            this.running = false;
+                            this.status = tr!("已停止", "Stopped").to_string();
+                            this.push_notice(
+                                tr!("已停止本轮任务。", "This turn was stopped."),
+                                false,
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    match outcome {
+                        Ok(result) if !result.content.trim().is_empty() => {
+                            let _ = this.update(cx, |this, cx| {
+                                if generation != this.generation {
+                                    return;
+                                }
+                                this.apply_compaction(compact, result.content, cx);
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = this.update(cx, |this, cx| {
+                                if generation != this.generation {
+                                    return;
+                                }
+                                this.fail_compaction(
+                                    tr!("模型返回了空摘要", "the model returned an empty summary")
+                                        .to_string(),
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(error) => {
+                            let _ = this.update(cx, |this, cx| {
+                                if generation != this.generation {
+                                    return;
+                                }
+                                this.fail_compaction(format!("{error:#}"), cx);
+                            });
+                        }
+                    }
+                    if this
+                        .update(cx, |this, _| generation != this.generation)
+                        .unwrap_or(true)
+                    {
+                        break;
+                    }
+                }
+
                 let Some(spec) = this
                     .update(cx, |this, _| this.prepare_request())
                     .ok()
@@ -542,6 +757,11 @@ impl AgentPanel {
                         result.content.clone(),
                         tool_calls.clone(),
                     ));
+                    this.context_tokens = if result.usage.prompt_tokens > 0 {
+                        result.usage.prompt_tokens + result.usage.completion_tokens
+                    } else {
+                        estimate_messages_tokens(&this.messages)
+                    };
                     if !tool_calls.is_empty() {
                         this.status = tr!("准备调用工具…", "Preparing tools…").to_string();
                     }
@@ -1829,17 +2049,47 @@ impl AgentPanel {
                             .child(ui::icon("chevron-down", 8., theme::colors().faint)),
                     )
                     .child(div().flex_1())
-                    .child(
+                    .child({
+                        let ctx = self.context_tokens;
+                        let limit = context_limit();
+                        let hint = format!(
+                            "{}\n{}\n{}",
+                            format!(
+                                "{} {} tokens",
+                                tr!("当前上下文约", "Current context:"),
+                                format_tokens(ctx)
+                            ),
+                            format!(
+                                "{}{} tokens {}",
+                                tr!("达到 ", "Auto-compaction at "),
+                                format_tokens(limit),
+                                tr!(
+                                    "时自动压缩较早的消息与工具结果。",
+                                    "– older messages and tool results are compacted automatically."
+                                )
+                            ),
+                            format!(
+                                "{} {} tokens",
+                                tr!("本轮累计用量", "Cumulative usage:"),
+                                format_tokens(self.usage.total_tokens)
+                            ),
+                        );
                         div()
+                            .id("agent-context-meter")
                             .text_size(px(8.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(if self.usage.total_tokens > 0 {
-                                format!("{} tok", format_tokens(self.usage.total_tokens))
+                            .text_color(rgb(if ctx >= limit {
+                                theme::colors().yellow
+                            } else {
+                                theme::colors().faint
+                            }))
+                            .tooltip(ui::tooltip(hint))
+                            .child(if ctx > 0 {
+                                format!("ctx {}", format_tokens(ctx))
                             } else {
                                 String::new()
-                            }),
-                    )
+                            })
+                    })
                     .child(
                         div()
                             .id("agent-send")
@@ -2431,6 +2681,29 @@ impl AgentPanel {
                     ),
             );
         }
+        section = section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt(px(4.))
+                .child(ui::section_label(tr!("上下文管理", "CONTEXT MANAGEMENT")))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(15.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(format!(
+                            "{} {} tokens {}",
+                            tr!("对话接近", "Compaction runs near"),
+                            format_tokens(context_limit()),
+                            tr!(
+                                "时会自动压缩较早的消息与工具结果，保留任务目标、关键条目 ID、最近对话和压缩摘要；聊天记录仍可在侧栏中查看。",
+                                "tokens: older messages and tool results are compacted automatically, keeping goals, key item IDs, recent turns and a summary. The visible transcript stays in the sidebar."
+                            )
+                        )),
+                ),
+        );
         if let Some(notice) = &self.settings_notice {
             section = section.child(
                 div()
@@ -2578,6 +2851,181 @@ fn wrap_long_lines(text: &str, width: usize) -> String {
     output
 }
 
+fn context_limit() -> u64 {
+    std::env::var("OPENLITERATURE_AGENT_COMPACT_TOKENS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value >= 500)
+        .unwrap_or(DEFAULT_CONTEXT_LIMIT)
+}
+
+fn estimate_messages_tokens(messages: &[ChatMessage]) -> u64 {
+    let chars: usize = messages
+        .iter()
+        .map(|message| {
+            message.content.chars().count()
+                + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.name.chars().count() + call.arguments.chars().count())
+                    .sum::<usize>()
+        })
+        .sum();
+    (chars as u64 / 3).saturating_add(1_500)
+}
+
+fn plan_compaction(messages: &[ChatMessage]) -> Option<CompactionPlan> {
+    if messages.len() < COMPACT_MIN_MESSAGES {
+        return None;
+    }
+    let last_user = messages
+        .iter()
+        .rposition(|message| message.role == "user")?;
+    let preferred = messages
+        .len()
+        .saturating_sub(COMPACT_KEEP_TAIL)
+        .max(last_user + 1);
+    let mut tail_start = preferred;
+    while tail_start < messages.len() {
+        let message = &messages[tail_start];
+        let safe_start = message.role == "user"
+            || (message.role == "assistant" && !message.tool_calls.is_empty());
+        if safe_start {
+            break;
+        }
+        tail_start += 1;
+    }
+    if tail_start >= messages.len() {
+        return None;
+    }
+    let keep_tail = messages[tail_start..].to_vec();
+    if keep_tail.is_empty() {
+        return None;
+    }
+
+    let mut head_indices = Vec::new();
+    if let Some(first_user) = messages[..tail_start]
+        .iter()
+        .position(|message| message.role == "user")
+    {
+        head_indices.push(first_user);
+    }
+    let users: Vec<usize> = messages[..tail_start]
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == "user")
+        .map(|(index, _)| index)
+        .collect();
+    for index in users.iter().rev().take(COMPACT_KEEP_USERS) {
+        if !head_indices.contains(index) {
+            head_indices.push(*index);
+        }
+    }
+    head_indices.sort_unstable();
+    let keep_head = head_indices
+        .iter()
+        .map(|index| messages[*index].clone())
+        .collect::<Vec<_>>();
+    let summarize = messages[..tail_start]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !head_indices.contains(index))
+        .map(|(_, message)| message.clone())
+        .collect::<Vec<_>>();
+    if summarize.is_empty() {
+        return None;
+    }
+    let old_tokens = estimate_messages_tokens(&messages[..tail_start]);
+    Some(CompactionPlan {
+        keep_head,
+        keep_tail,
+        summarize,
+        old_tokens,
+    })
+}
+
+fn compacted_messages(plan: &CompactionPlan, summary: &str) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(1 + plan.keep_head.len() + plan.keep_tail.len());
+    messages.push(ChatMessage {
+        role: "system".into(),
+        content: format!("[此前对话的压缩摘要]\n{}", summary.trim()),
+        ..ChatMessage::default()
+    });
+    messages.extend(plan.keep_head.iter().cloned());
+    messages.extend(plan.keep_tail.iter().cloned());
+    messages
+}
+
+fn render_compaction_transcript(messages: &[ChatMessage]) -> String {
+    let mut output = String::new();
+    for message in messages {
+        match message.role.as_str() {
+            "user" => {
+                output.push_str("用户：");
+                output.push_str(&truncate(&message.content, 1_500));
+                output.push('\n');
+            }
+            "assistant" => {
+                if !message.content.trim().is_empty() {
+                    output.push_str("助手：");
+                    output.push_str(&truncate(&message.content, 1_200));
+                    output.push('\n');
+                }
+                for call in &message.tool_calls {
+                    output.push_str("助手调用工具 ");
+                    output.push_str(&call.name);
+                    output.push('(');
+                    output.push_str(&truncate(&call.arguments, 500));
+                    output.push_str(")\n");
+                }
+            }
+            "tool" => {
+                output.push_str("工具结果：");
+                output.push_str(&truncate(&message.content, 2_000));
+                output.push('\n');
+            }
+            "system" => {
+                output.push_str("系统：");
+                output.push_str(&truncate(&message.content, 800));
+                output.push('\n');
+            }
+            _ => {}
+        }
+    }
+    let max_chars = 80_000;
+    if output.chars().count() <= max_chars {
+        return output;
+    }
+    let head: String = output.chars().take(50_000).collect();
+    let tail: String = output
+        .chars()
+        .rev()
+        .take(30_000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}\n\n…[中间内容省略]…\n\n{tail}")
+}
+
+fn compaction_prompt(transcript: &str) -> String {
+    format!(
+        r#"你是文献整理 agent 的上下文压缩器。请把下面的较早对话压缩成一份中文摘要（最多 1200 字），供后续继续完成任务。
+
+摘要必须保留：
+1. 用户的目标、偏好、范围和明确约束；
+2. 已完成的检索、导入、元数据更新、笔记写入操作，尽量保留 item_id、key、标题、数量、标签；
+3. 关键检索结论、重要元数据，以及失败、跳过或重复的原因；
+4. 尚未完成的任务、下一步和需要向用户报告的事项；
+5. 当前打开的条目（如果有）。
+
+不要编造事实，不要输出寒暄或额外说明，只输出摘要正文。工具原始结果可以概括，但关键计数和条目标识必须保留。
+
+较早对话：
+{transcript}"#
+    )
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -2600,6 +3048,7 @@ fn format_tokens(tokens: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::ToolCall;
 
     #[test]
     fn turns_markdown_tables_into_compact_rows() {
@@ -2610,5 +3059,144 @@ mod tests {
         assert!(output.contains("- GPT · 2020 · 10.1/y"));
         assert!(!output.contains("| ---"));
         assert!(output.contains("后文"));
+    }
+
+    #[test]
+    fn token_estimate_grows_with_content() {
+        let short = vec![ChatMessage::user("hello")];
+        let long = vec![
+            ChatMessage::user("x".repeat(3_000)),
+            ChatMessage::assistant("y".repeat(3_000), vec![]),
+        ];
+        assert!(estimate_messages_tokens(&long) > estimate_messages_tokens(&short));
+        assert!(estimate_messages_tokens(&long) >= 2_000);
+    }
+
+    #[test]
+    fn compaction_plan_never_starts_tail_on_a_tool_result() {
+        let messages = vec![
+            ChatMessage::user("整理 LLM 经典论文"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_a".into(),
+                    name: "search_papers".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_a", "results"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_b".into(),
+                    name: "library_import".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_b", "imported"),
+            ChatMessage::assistant("先导入第一批。", vec![]),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_c".into(),
+                    name: "library_list".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_c", "9 items"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_d".into(),
+                    name: "library_list".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_d", "30 items"),
+        ];
+        let plan = plan_compaction(&messages).expect("compaction plan");
+        assert_eq!(plan.keep_head[0].content, "整理 LLM 经典论文");
+        assert_eq!(plan.keep_tail[0].role, "assistant");
+        assert!(!plan.keep_tail[0].tool_calls.is_empty());
+        let available: HashSet<String> = plan
+            .keep_tail
+            .iter()
+            .flat_map(|message| message.tool_calls.iter().map(|call| call.id.clone()))
+            .collect();
+        for message in &plan.keep_tail {
+            if let Some(id) = &message.tool_call_id {
+                assert!(available.contains(id), "orphan tool result {id}");
+            }
+        }
+        assert!(!plan.summarize.is_empty());
+        assert!(plan.old_tokens > 0);
+    }
+
+    #[test]
+    fn compacted_messages_keep_summary_and_valid_tool_pairs() {
+        let messages = vec![
+            ChatMessage::user("整理 LLM 经典论文"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_a".into(),
+                    name: "search_papers".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_a", "results"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_b".into(),
+                    name: "library_import".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_b", "imported"),
+            ChatMessage::assistant("先导入第一批。", vec![]),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_c".into(),
+                    name: "library_list".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_c", "9 items"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_d".into(),
+                    name: "library_list".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool("call_d", "30 items"),
+        ];
+        let plan = plan_compaction(&messages).expect("compaction plan");
+        let compacted = compacted_messages(&plan, "已导入 30 篇，下一步补 DOI。");
+        assert_eq!(compacted[0].role, "system");
+        assert!(compacted[0].content.contains("30 篇"));
+        assert!(compacted.len() < messages.len());
+        let available: HashSet<String> = compacted
+            .iter()
+            .flat_map(|message| message.tool_calls.iter().map(|call| call.id.clone()))
+            .collect();
+        for message in &compacted {
+            if let Some(id) = &message.tool_call_id {
+                assert!(available.contains(id), "orphan tool result {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_plan_requires_enough_history() {
+        let messages = vec![
+            ChatMessage::user("a"),
+            ChatMessage::assistant("b", vec![]),
+            ChatMessage::user("c"),
+        ];
+        assert!(plan_compaction(&messages).is_none());
     }
 }
