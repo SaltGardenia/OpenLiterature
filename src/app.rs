@@ -10,7 +10,7 @@ use gpui::{
     ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy,
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, prelude::*, px, rgb, rgba, size, uniform_list,
+    WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_platform::application;
@@ -33,6 +33,7 @@ use crate::{
         pdf_workspace::{PdfEvent, PdfWorkspace},
         text_input::TextInput,
     },
+    update,
 };
 
 actions!(
@@ -657,6 +658,9 @@ struct OpenLiterature {
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
     expanded_authors: HashSet<i64>,
+    update: update::UpdateState,
+    update_generation: u64,
+    update_auto_checked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1043,6 +1047,9 @@ impl OpenLiterature {
             agent,
             pending_open_settings: false,
             expanded_authors: HashSet::new(),
+            update: update::UpdateState::new(),
+            update_generation: 0,
+            update_auto_checked: false,
         }
     }
 
@@ -3820,6 +3827,12 @@ impl Render for OpenLiterature {
         if self.pending_open_settings {
             self.pending_open_settings = false;
             self.open_settings(window, cx);
+        }
+        if !self.update_auto_checked {
+            self.update_auto_checked = true;
+            if std::env::var_os("OPENLITERATURE_DISABLE_UPDATE_CHECK").is_none() {
+                cx.defer_in(window, |this, _, cx| this.check_updates(true, cx));
+            }
         }
         if let Some(path) = self.pending_graph_note.take() {
             self.open_graph_note(path, window, cx);
@@ -8555,7 +8568,7 @@ impl OpenLiterature {
                     .text_size(px(9.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    .child(format!("v{}", crate::version())),
             );
         if let Some(message) = &self.status_message {
             right = div()
@@ -8697,6 +8710,437 @@ impl OpenLiterature {
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("Ctrl+, 打开 · Esc 关闭", "Ctrl+, open · Esc close")),
             )
+    }
+
+    fn check_updates(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update.phase,
+            update::UpdatePhase::Checking
+                | update::UpdatePhase::Downloading
+                | update::UpdatePhase::Installing
+        ) {
+            return;
+        }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let generation = self.update_generation;
+        self.update.phase = update::UpdatePhase::Checking;
+        self.update.message = if auto {
+            tr!("启动时自动检查更新…", "Checking for updates…").to_string()
+        } else {
+            tr!("正在检查更新…", "Checking for updates…").to_string()
+        };
+        self.update.latest = None;
+        self.update.notes.clear();
+        self.update.release_url.clear();
+        self.update.asset_name = None;
+        self.update.asset_url = None;
+        self.update.asset_size = 0;
+        self.update.downloaded = 0;
+        self.update.downloaded_path = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { update::check_latest() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.update_generation {
+                    return;
+                }
+                match result {
+                    Ok(update::CheckResult::NoRelease) => {
+                        this.update.phase = update::UpdatePhase::NoRelease;
+                        this.update.message = tr!(
+                            "项目尚未发布任何版本，发版后可在这里检查更新。",
+                            "No release has been published yet; updates will appear here after the first release."
+                        )
+                        .to_string();
+                        cx.notify();
+                    }
+                    Ok(update::CheckResult::UpToDate { version }) => {
+                        this.update.phase = update::UpdatePhase::UpToDate;
+                        this.update.latest = Some(version);
+                        this.update.message =
+                            tr!("已是最新版本", "You are on the latest version").to_string();
+                        cx.notify();
+                    }
+                    Ok(update::CheckResult::Available(candidate)) => {
+                        let version = candidate.version.clone();
+                        this.update.phase = update::UpdatePhase::Available;
+                        this.update.latest = Some(version.clone());
+                        this.update.notes = candidate.notes.clone();
+                        this.update.release_url = candidate.release_url.clone();
+                        this.update.asset_name = Some(candidate.asset.name.clone());
+                        this.update.asset_url = Some(candidate.asset.url.clone());
+                        this.update.asset_size = candidate.asset.size;
+                        this.update.message = format!(
+                            "{} v{version}，{}",
+                            tr!("发现新版本", "Update available:"),
+                            tr!("正在自动下载…", "downloading automatically…")
+                        );
+                        cx.notify();
+                        this.begin_update_download(candidate, cx);
+                    }
+                    Err(error) => {
+                        this.update.phase = update::UpdatePhase::Error;
+                        this.update.message =
+                            format!("{}：{}", tr!("检查更新失败", "Update check failed"), error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_update_download(
+        &mut self,
+        candidate: update::UpdateCandidate,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.update_generation;
+        self.update.phase = update::UpdatePhase::Downloading;
+        self.update.downloaded = 0;
+        self.update.asset_size = candidate.asset.size;
+        self.update.asset_name = Some(candidate.asset.name.clone());
+        self.update.message = format!(
+            "{} v{}，{}",
+            tr!("正在下载更新", "Downloading update"),
+            candidate.version,
+            tr!(
+                "下载完成后可手动安装。",
+                "you can install it once the download finishes."
+            )
+        );
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = async_channel::unbounded::<u64>();
+            let drain_this = this.clone();
+            let drain = cx.spawn(async move |cx| {
+                while let Ok(downloaded) = rx.recv().await {
+                    let _ = drain_this.update(cx, |this, cx| {
+                        if generation == this.update_generation {
+                            this.update.downloaded = downloaded;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            let worker_candidate = candidate.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    update::download(&worker_candidate, move |downloaded, _total| {
+                        let _ = tx.send_blocking(downloaded);
+                    })
+                })
+                .await;
+            let _ = drain.await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.update_generation {
+                    return;
+                }
+                match outcome {
+                    Ok(path) => {
+                        this.update.phase = update::UpdatePhase::Ready;
+                        this.update.downloaded = this.update.asset_size;
+                        this.update.downloaded_path = Some(path);
+                        this.update.message = format!(
+                            "{} v{}。{}",
+                            tr!("更新已下载", "Update downloaded"),
+                            this.update.latest.clone().unwrap_or_default(),
+                            tr!(
+                                "点击“安装更新”启动安装程序。",
+                                "Click “Install update” to launch the installer."
+                            )
+                        );
+                    }
+                    Err(error) => {
+                        this.update.phase = update::UpdatePhase::Error;
+                        this.update.message =
+                            format!("{}：{}", tr!("自动下载失败", "Download failed"), error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.update.downloaded_path.clone() else {
+            self.update.phase = update::UpdatePhase::Error;
+            self.update.message = tr!(
+                "没有可安装的更新，请先检查更新",
+                "No downloaded update; check again"
+            )
+            .to_string();
+            cx.notify();
+            return;
+        };
+        self.update.phase = update::UpdatePhase::Installing;
+        self.update.message = tr!("正在启动安装程序…", "Launching the installer…").to_string();
+        match update::install(&path) {
+            Ok(quit) => {
+                if quit {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(900))
+                            .await;
+                        let _ = this.update(cx, |_, cx| cx.quit());
+                    })
+                    .detach();
+                }
+            }
+            Err(error) => {
+                self.update.phase = update::UpdatePhase::Error;
+                self.update.message =
+                    format!("{}：{}", tr!("安装更新失败", "Install failed"), error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_update_section(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.update;
+        let busy = matches!(
+            state.phase,
+            update::UpdatePhase::Checking
+                | update::UpdatePhase::Downloading
+                | update::UpdatePhase::Installing
+        );
+        let (status, color) = match state.phase {
+            update::UpdatePhase::Idle => (tr!("未检查", "NOT CHECKED"), theme::colors().faint),
+            update::UpdatePhase::Checking => (tr!("检查中", "CHECKING"), theme::colors().yellow),
+            update::UpdatePhase::NoRelease => {
+                (tr!("无发布版本", "NO RELEASE"), theme::colors().faint)
+            }
+            update::UpdatePhase::UpToDate => (tr!("已是最新", "UP TO DATE"), theme::colors().green),
+            update::UpdatePhase::Available => {
+                (tr!("有新版本", "AVAILABLE"), theme::colors().yellow)
+            }
+            update::UpdatePhase::Downloading => {
+                (tr!("下载中", "DOWNLOADING"), theme::colors().yellow)
+            }
+            update::UpdatePhase::Ready => (tr!("可安装", "READY"), theme::colors().accent),
+            update::UpdatePhase::Installing => {
+                (tr!("安装中", "INSTALLING"), theme::colors().accent)
+            }
+            update::UpdatePhase::Error => (tr!("失败", "ERROR"), theme::colors().red),
+        };
+        let check_id = if busy {
+            "update-check-busy"
+        } else {
+            "update-check"
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(12.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("download", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("软件更新", "Software update")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!("v{}", state.current)),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::chip(status, color)),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(match state.phase {
+                        update::UpdatePhase::Error => theme::colors().red,
+                        _ => theme::colors().muted,
+                    }))
+                    .child(if state.message.is_empty() {
+                        tr!(
+                            "检查 GitHub Releases 上的最新版本，发现更新后会自动下载。",
+                            "Check the latest GitHub release; new versions are downloaded automatically."
+                        )
+                        .to_string()
+                    } else {
+                        state.message.clone()
+                    }),
+            );
+        if let Some(latest) = &state.latest {
+            if matches!(
+                state.phase,
+                update::UpdatePhase::Available
+                    | update::UpdatePhase::Downloading
+                    | update::UpdatePhase::Ready
+                    | update::UpdatePhase::Installing
+            ) {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(9.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().text))
+                        .child(format!("v{} → v{}", state.current, latest))
+                        .when(!state.notes.is_empty(), |row| {
+                            row.child(div().flex_1()).child(
+                                div()
+                                    .id("update-release-notes")
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_url(this.update.release_url.clone(), cx);
+                                    }))
+                                    .child(tr!("发布说明", "Release notes")),
+                            )
+                        }),
+                );
+            }
+        }
+        if matches!(state.phase, update::UpdatePhase::Downloading) && state.asset_size > 0 {
+            let progress = state.progress();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(theme::colors().active))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(progress))
+                                    .rounded_full()
+                                    .bg(rgb(theme::colors().accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!(
+                                "{:.0}% · {} / {}",
+                                progress * 100.0,
+                                format_bytes(state.downloaded),
+                                format_bytes(state.asset_size)
+                            )),
+                    ),
+            );
+        }
+        if !state.notes.is_empty()
+            && matches!(
+                state.phase,
+                update::UpdatePhase::Available | update::UpdatePhase::Ready
+            )
+        {
+            let notes: String = state.notes.chars().take(600).collect();
+            card = card.child(
+                div()
+                    .max_h(px(120.))
+                    .overflow_hidden()
+                    .text_size(px(9.))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(notes),
+            );
+        }
+        let mut actions = div().flex().items_center().gap_2().child(
+            div()
+                .id(check_id)
+                .h(px(27.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .bg(rgb(if busy {
+                    theme::colors().active
+                } else {
+                    theme::colors().elevated
+                }))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .when(!busy, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.check_updates(false, cx);
+                        }))
+                })
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(if busy {
+                            theme::colors().faint
+                        } else {
+                            theme::colors().text
+                        }))
+                        .child(if busy {
+                            tr!("请稍候…", "Working…")
+                        } else {
+                            tr!("检查更新", "Check for updates")
+                        }),
+                ),
+        );
+        if matches!(state.phase, update::UpdatePhase::Ready) {
+            actions = actions.child(
+                div()
+                    .id("update-install")
+                    .h(px(27.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.install_update(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("安装更新", "Install update")),
+                    ),
+            );
+        }
+        card = card.child(actions).child(
+            div()
+                .text_size(px(8.5))
+                .line_height(px(13.))
+                .text_color(rgb(theme::colors().faint))
+                .child(tr!(
+                    "发现新版本后会后台自动下载；安装由你手动触发，安装前请保存笔记。",
+                    "New versions download in the background; installation is manual. Save your notes first."
+                )),
+        );
+        card
     }
 
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -9092,6 +9536,9 @@ impl OpenLiterature {
                                     .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                             ),
                     )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("软件更新", "SOFTWARE UPDATES")))
+                    .child(self.render_update_section(cx))
                     .child(ui::divider())
                     .child(ui::section_label(tr!("本地数据", "LOCAL DATA")))
                     .child(hint(format!(
@@ -9937,6 +10384,16 @@ fn palette_empty(text: &str) -> Div {
         .text_size(px(10.5))
         .text_color(rgb(theme::colors().muted))
         .child(text.to_string())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1_024 {
+        format!("{:.0} KB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn format_count(count: usize) -> String {
