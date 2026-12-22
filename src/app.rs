@@ -3951,6 +3951,7 @@ impl OpenLiterature {
             "panel-right" => tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
             "table" => tr!("总览页", "Overview"),
             "network" => tr!("关系图", "Graph"),
+            "file-text" => tr!("模板", "Templates"),
             "refresh" => tr!("刷新", "Refresh"),
             "plus" => tr!("新建文献", "New item"),
             "folder-plus" => tr!("新建文件夹", "New folder"),
@@ -4302,7 +4303,7 @@ impl OpenLiterature {
                     ))
                     .child(self.icon_button(
                         "open-templates",
-                        "file-plus",
+                        "file-text",
                         self.active_tab.is_some_and(|id| {
                             self.tabs
                                 .iter()
@@ -5464,6 +5465,15 @@ impl OpenLiterature {
                     .is_some_and(|name| name.eq_ignore_ascii_case("items"))
             {
                 self.collect_folder_rows(&child, depth, rows, cx);
+                continue;
+            }
+            // Templates have their own page; keep them out of the library tree.
+            if dir == self.library_root
+                && child.is_dir()
+                && child
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("templates"))
+            {
                 continue;
             }
             let is_dir = child.is_dir();
