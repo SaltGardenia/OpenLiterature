@@ -9533,7 +9533,7 @@ impl OpenLiterature {
                                     .text_size(px(9.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
-                                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                    .child(format!("v{}", crate::version())),
                             ),
                     )
                     .child(ui::divider())
