@@ -125,6 +125,144 @@ pub fn page_sizes(pdf_path: &Path) -> Result<Vec<(f32, f32)>> {
         .collect())
 }
 
+/// Return the paper title stored in the PDF (document info or, as a fallback,
+/// the largest text line on the first page).
+pub fn document_title(pdf_path: &Path) -> Option<String> {
+    // The largest line on the first page is usually the real title; many
+    // publisher PDFs put author names or filenames in the document info dict.
+    if let Ok(words) = extract_text(pdf_path, 0)
+        && let Some(title) = guess_title_from_words(&words)
+    {
+        return Some(title);
+    }
+    let data = fs::read(pdf_path).ok()?;
+    let pdf = Pdf::new(data).ok()?;
+    let raw_title = pdf.metadata().title.as_deref()?;
+    let title = clean_title(&decode_pdf_text(raw_title));
+    plausible_title(&title).then_some(title)
+}
+
+fn decode_pdf_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes)
+            .trim_matches(char::from(0))
+            .to_string()
+    }
+}
+
+fn clean_title(title: &str) -> String {
+    let mut title = title.trim().trim_matches(char::from(0)).trim().to_string();
+    for prefix in ["Microsoft Word - ", "Microsoft Word -"] {
+        if let Some(rest) = title.strip_prefix(prefix) {
+            title = rest.trim().to_string();
+        }
+    }
+    for suffix in [".docx", ".doc", ".pdf"] {
+        if title.to_ascii_lowercase().ends_with(suffix) {
+            title.truncate(title.len() - suffix.len());
+        }
+    }
+    title.trim().to_string()
+}
+
+fn plausible_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.len() < 4 || trimmed.len() > 300 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "untitled"
+        || lower == "title"
+        || lower.contains("microsoft word")
+        || lower.contains("untitled document")
+    {
+        return false;
+    }
+    trimmed.chars().any(|character| character.is_alphanumeric())
+}
+
+fn guess_title_from_words(words: &[TextWord]) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<(f32, f32, Vec<&TextWord>)> = Vec::new();
+    for word in words {
+        if word.y < 0.02 || word.y > 0.58 || word.x < 0.08 || word.x > 0.92 {
+            continue;
+        }
+        if let Some((_, _, line)) = lines
+            .iter_mut()
+            .find(|(y, _, _)| (word.y - *y).abs() <= word.h * 0.6)
+        {
+            line.push(word);
+        } else {
+            lines.push((word.y, word.h, vec![word]));
+        }
+    }
+    let mut candidates = lines
+        .into_iter()
+        .filter_map(|(y, _, mut line)| {
+            line.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            line.retain(|word| word.text.chars().any(char::is_alphabetic));
+            if line.is_empty() {
+                return None;
+            }
+            let mut sizes = line.iter().map(|word| word.h).collect::<Vec<_>>();
+            sizes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let size = sizes[sizes.len() / 2];
+            let text = linear_words(&line);
+            let lower = text.to_ascii_lowercase();
+            let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+            if !plausible_title(&text)
+                || letters < 8
+                || (line.len() < 2 && letters < 12)
+                || lower.contains("arxiv")
+                || lower.contains("preprint")
+                || lower.contains("doi:")
+                || lower.contains("copyright")
+                || lower.contains("abstract")
+                || lower.contains("openai")
+                || lower.contains("conference")
+                || lower.contains("proceedings")
+                || lower.starts_with("introduction")
+            {
+                return None;
+            }
+            Some((y, size, text))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let (_, _, text) = candidates.first()?;
+    Some(text.clone())
+}
+
+fn linear_words(words: &[&TextWord]) -> String {
+    let mut text = String::new();
+    let mut previous: Option<&TextWord> = None;
+    for word in words {
+        if let Some(last) = previous {
+            let left = last.text.chars().last().unwrap_or(' ');
+            let right = word.text.chars().next().unwrap_or(' ');
+            if space_between(left, right) {
+                text.push(' ');
+            }
+        }
+        text.push_str(&word.text);
+        previous = Some(word);
+    }
+    text.trim().to_string()
+}
+
 /// Render the first page as a stable preview image used by imported notes.
 pub fn render_cover(pdf_path: &Path, output_dir: &Path) -> Result<(PathBuf, usize)> {
     let rendered = render_page(pdf_path, 0, output_dir)?;

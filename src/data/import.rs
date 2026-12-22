@@ -126,6 +126,13 @@ pub fn import_with_pdf(
     let note = notes_template(&paper, cover.as_deref());
     let note_path = folder.join("notes.md");
     fs::write(&note_path, note).with_context(|| format!("writing {}", note_path.display()))?;
+    let pdf_link = paper.pdf_url.trim();
+    let paper_url = if pdf_link.to_ascii_lowercase().contains(".pdf") || pdf_link.contains("/pdf/")
+    {
+        pdf_link.to_string()
+    } else {
+        paper.url.clone()
+    };
     let metadata = serde_json::json!({
         "key": key,
         "type": paper.item_type,
@@ -146,6 +153,9 @@ pub fn import_with_pdf(
         "tags": paper.tags,
         "pdf": "paper.pdf",
         "notes": "notes.md",
+        "fields": {
+            "paperUrl": paper_url.clone(),
+        },
     });
     fs::write(
         folder.join("metadata.json"),
@@ -173,7 +183,7 @@ pub fn import_with_pdf(
         language: String::new(),
         abstract_note: paper.abstract_note.clone(),
         tags: paper.tags.clone(),
-        metadata: std::collections::BTreeMap::new(),
+        metadata: std::collections::BTreeMap::from([("paperUrl".to_string(), paper_url)]),
         pdf_relative_path: relative_pdf,
     };
     library_db::add_item(root, &record)?;
@@ -243,11 +253,12 @@ pub fn import_local_pdf(root: &Path, source: &Path) -> Result<ImportSummary> {
         .unwrap_or("paper")
         .trim()
         .to_string();
-    let title = if stem.is_empty() {
+    let fallback = if stem.is_empty() {
         "未命名文献".to_string()
     } else {
         stem.replace(['_', '-'], " ")
     };
+    let title = pdf::document_title(source).unwrap_or(fallback);
     import_pdf_data(root, &data, &title)
 }
 

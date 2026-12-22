@@ -160,6 +160,7 @@ struct RequestSpec {
 
 pub struct AgentPanel {
     root: PathBuf,
+    width: f32,
     selected: Option<i64>,
     selected_title: Option<String>,
     library_items: usize,
@@ -242,6 +243,7 @@ impl AgentPanel {
         };
         Self {
             root,
+            width: 400.0,
             selected,
             selected_title,
             library_items,
@@ -307,6 +309,11 @@ impl AgentPanel {
         self.references.clear();
         let focus = self.input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.width = width;
         cx.notify();
     }
 
@@ -3439,8 +3446,9 @@ impl Render for AgentPanel {
         let menu_open = self.model_menu;
         let mut panel = div()
             .relative()
-            .w(px(400.))
+            .w(px(self.width))
             .h_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().panel))

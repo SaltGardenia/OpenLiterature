@@ -386,7 +386,9 @@ enum EditField {
     Issue,
     Pages,
     Doi,
-    Url,
+    PaperUrl,
+    CodeUrl,
+    ProjectUrl,
     Publisher,
     Language,
     Tags,
@@ -396,7 +398,42 @@ enum EditField {
     Abstract,
 }
 
+const PAPER_URL_FIELD: &str = "paperUrl";
+const CODE_URL_FIELD: &str = "codeUrl";
+const PROJECT_URL_FIELD: &str = "projectUrl";
+
 const ITEM_TYPE_CHOICES: &[&str] = crate::data::meta::ITEM_TYPES;
+
+fn item_paper_url(item: &Item) -> String {
+    if let Some(stored) = item.metadata.get(PAPER_URL_FIELD) {
+        let stored = stored.trim();
+        if !stored.is_empty() {
+            return stored.to_string();
+        }
+    }
+    let url = item.url.trim();
+    if url.is_empty() {
+        return String::new();
+    }
+    if url.contains("arxiv.org/abs/") {
+        return url.replacen("/abs/", "/pdf/", 1);
+    }
+    url.to_string()
+}
+
+fn item_code_url(item: &Item) -> String {
+    item.metadata
+        .get(CODE_URL_FIELD)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn item_project_url(item: &Item) -> String {
+    item.metadata
+        .get(PROJECT_URL_FIELD)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
 
 enum FieldInput {
     Single(Entity<TextInput>),
@@ -461,6 +498,18 @@ struct ColumnState {
 
 struct ColumnResize {
     index: usize,
+    start_x: f32,
+    start_width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizePanel {
+    Sidebar,
+    Agent,
+}
+
+struct PanelResize {
+    panel: ResizePanel,
     start_x: f32,
     start_width: f32,
 }
@@ -619,6 +668,9 @@ struct OpenLiterature {
     selected: Option<i64>,
     show_sidebar: bool,
     show_details: bool,
+    sidebar_width: f32,
+    agent_width: f32,
+    panel_resize: Option<PanelResize>,
     search_input: Entity<TextInput>,
     palette_input: Entity<TextInput>,
     palette: Option<Palette>,
@@ -1014,6 +1066,9 @@ impl OpenLiterature {
             selected,
             show_sidebar: true,
             show_details: true,
+            sidebar_width: f32::from(theme::SIDEBAR_W),
+            agent_width: 400.0,
+            panel_resize: None,
             search_input,
             palette_input,
             palette: None,
@@ -4057,9 +4112,11 @@ impl Render for OpenLiterature {
             .overflow_hidden();
         if self.show_sidebar {
             body = body.child(self.render_sidebar(cx));
+            body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
         }
         body = body.child(self.render_workspace(window, cx));
         if self.show_details {
+            body = body.child(self.render_panel_resize_handle(ResizePanel::Agent, cx));
             body = body.child(self.agent.clone());
         }
 
@@ -4107,9 +4164,11 @@ impl Render for OpenLiterature {
             .on_action(cx.listener(Self::palette_confirm_action))
             .on_action(cx.listener(Self::palette_dismiss))
             .child(self.render_top_bar(window, cx))
-            .child(body)
-            .child(self.render_status_bar(cx));
+            .child(body);
 
+        if self.panel_resize.is_some() {
+            root = root.child(self.render_panel_resize_overlay(cx));
+        }
         if self.palette.is_some() {
             root = root.child(self.render_palette(cx));
         }
@@ -4962,6 +5021,78 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    fn render_panel_resize_handle(&self, panel: ResizePanel, cx: &mut Context<Self>) -> AnyElement {
+        let start_width = match panel {
+            ResizePanel::Sidebar => self.sidebar_width,
+            ResizePanel::Agent => self.agent_width,
+        };
+        let id = match panel {
+            ResizePanel::Sidebar => "sidebar-resize-handle",
+            ResizePanel::Agent => "agent-resize-handle",
+        };
+        div()
+            .id(id)
+            .w(px(8.))
+            .h_full()
+            .flex_shrink_0()
+            .occlude()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.panel_resize = Some(PanelResize {
+                        panel,
+                        start_x: f32::from(event.position.x),
+                        start_width,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_panel_resize_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(resize) = &self.panel_resize else {
+            return div().into_any_element();
+        };
+        let panel = resize.panel;
+        let start_x = resize.start_x;
+        let start_width = resize.start_width;
+        div()
+            .id("panel-resize-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let delta = f32::from(event.position.x) - start_x;
+                match panel {
+                    ResizePanel::Sidebar => {
+                        this.sidebar_width = (start_width + delta).clamp(170.0, 480.0);
+                    }
+                    ResizePanel::Agent => {
+                        this.agent_width = (start_width - delta).clamp(300.0, 720.0);
+                        let width = this.agent_width;
+                        this.agent
+                            .update(cx, |panel, cx| panel.set_width(width, cx));
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.panel_resize = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let mut rows: Vec<AnyElement> = Vec::new();
         self.collect_folder_rows(&self.library_root, 0, &mut rows, cx);
@@ -5107,7 +5238,7 @@ impl OpenLiterature {
             .child(ui::icon("plus", 12., theme::colors().faint));
 
         div()
-            .w(theme::SIDEBAR_W)
+            .w(px(self.sidebar_width))
             .h_full()
             .flex()
             .flex_col()
@@ -6070,7 +6201,7 @@ impl OpenLiterature {
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_x_scroll()
+                .overflow_scroll()
                 .track_scroll(&self.table_scroll)
                 .child(
                     div()
@@ -7400,13 +7531,9 @@ impl OpenLiterature {
                 .into_any_element();
         };
 
-        let url = if !item.url.is_empty() {
-            item.url.clone()
-        } else if !item.doi.is_empty() {
-            format!("https://doi.org/{}", item.doi)
-        } else {
-            String::new()
-        };
+        let paper_url = item_paper_url(&item);
+        let code_url = item_code_url(&item);
+        let project_url = item_project_url(&item);
         let note_path = item
             .note_path
             .clone()
@@ -7424,6 +7551,37 @@ impl OpenLiterature {
         let inner = div().w_full().max_w(px(900.)).flex().flex_col().gap_3();
 
         let mut actions = div().flex().items_center().gap_1();
+        for (id, label, link) in [
+            ("open-paper-link", "Paper", paper_url),
+            ("open-code-link", "Code", code_url),
+            ("open-project-link", "Project", project_url),
+        ] {
+            if link.is_empty() {
+                continue;
+            }
+            actions = actions.child(
+                div()
+                    .id(id)
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_url(link.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(label),
+                    ),
+            );
+        }
         actions = actions
             .child(
                 div()
@@ -7495,25 +7653,6 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx)))
                     .child(ui::icon("copy", 13., theme::colors().muted)),
             );
-        if !url.is_empty() {
-            actions = actions.child(
-                div()
-                    .id("open-link-detail")
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("打开链接", "Open link")))
-                    .on_click(cx.listener({
-                        let url = url.clone();
-                        move |this, _, _, cx| this.open_url(url.clone(), cx)
-                    }))
-                    .child(ui::icon("external-link", 13., theme::colors().muted)),
-            );
-        }
 
         let authors = item.authors();
         let author_count = authors.len();
@@ -7677,54 +7816,6 @@ impl OpenLiterature {
         );
 
         let mut links = div().flex().flex_wrap().gap_1();
-        if !item.doi.is_empty() {
-            let url = format!("https://doi.org/{}", item.doi);
-            links = links.child(
-                div()
-                    .id("doi-link")
-                    .h(px(21.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().elevated))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().accent))
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_url(url.clone(), cx);
-                    }))
-                    .child("DOI"),
-            );
-        }
-        if !item.url.is_empty() {
-            let url = item.url.clone();
-            links = links.child(
-                div()
-                    .id("url-link")
-                    .h(px(21.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().elevated))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().accent))
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_url(url.clone(), cx);
-                    }))
-                    .child("URL"),
-            );
-        }
         for (index, tag) in item.tags.iter().enumerate() {
             let tag_name = tag.clone();
             let tag_color = self.tag_color_for(tag);
@@ -7739,7 +7830,7 @@ impl OpenLiterature {
                     })),
             );
         }
-        if !item.tags.is_empty() || !item.doi.is_empty() || !item.url.is_empty() {
+        if !item.tags.is_empty() {
             inner = inner.child(links);
         }
 
@@ -8049,7 +8140,21 @@ impl OpenLiterature {
             item.language.clone(),
         ));
         metadata.push((Some(EditField::Doi), "DOI".into(), item.doi.clone()));
-        metadata.push((Some(EditField::Url), "URL".into(), item.url.clone()));
+        metadata.push((
+            Some(EditField::PaperUrl),
+            tr!("Paper URL", "Paper URL").into(),
+            item_paper_url(&item),
+        ));
+        metadata.push((
+            Some(EditField::CodeUrl),
+            tr!("Code URL", "Code URL").into(),
+            item_code_url(&item),
+        ));
+        metadata.push((
+            Some(EditField::ProjectUrl),
+            tr!("Project URL", "Project URL").into(),
+            item_project_url(&item),
+        ));
         metadata.push((
             Some(EditField::Tags),
             tr!("标签", "Tags").into(),
@@ -9137,88 +9242,6 @@ impl OpenLiterature {
                     })),
             )
             .child(panel)
-    }
-
-    fn render_status_bar(&self, _cx: &mut Context<Self>) -> Div {
-        let source_color = if self.library.source.is_demo() {
-            theme::colors().yellow
-        } else {
-            theme::colors().green
-        };
-        let mut right = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(9.))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().faint))
-                    .child("RUST · GPUI"),
-            )
-            .child(
-                div()
-                    .text_size(px(9.))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().faint))
-                    .child(format!("v{}", crate::version())),
-            );
-        if let Some(message) = &self.status_message {
-            right = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(ui::dot(theme::colors().accent))
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .font_family(theme::MONO)
-                        .text_color(rgb(theme::colors().accent))
-                        .child(message.clone()),
-                );
-        }
-
-        div()
-            .h(theme::STATUS_H)
-            .flex()
-            .items_center()
-            .gap_2()
-            .px(px(12.))
-            .bg(rgb(theme::colors().statusbar_bg))
-            .border_t_1()
-            .border_color(rgb(theme::colors().border))
-            .text_size(px(9.5))
-            .font_family(theme::MONO)
-            .text_color(rgb(theme::colors().muted))
-            .child(ui::dot(source_color))
-            .child(
-                div()
-                    .text_color(rgb(theme::colors().muted))
-                    .child(self.library.source.label()),
-            )
-            .child(div().w(px(1.)).h(px(10.)).bg(rgb(theme::colors().border)))
-            .child(
-                div()
-                    .text_color(rgb(theme::colors().faint))
-                    .child(format_count(self.library.stats.items)),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme::colors().faint))
-                    .child(tr!("文献", "ITEMS")),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme::colors().faint))
-                    .child(format_count(self.library.stats.collections)),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme::colors().faint))
-                    .child(tr!("合集", "COLLECTIONS")),
-            )
-            .child(div().flex_1())
-            .child(right)
     }
 
     fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> Div {
@@ -11040,7 +11063,9 @@ fn field_label(field: EditField) -> &'static str {
         EditField::Issue => tr!("期", "Issue"),
         EditField::Pages => tr!("页码", "Pages"),
         EditField::Doi => "DOI",
-        EditField::Url => "URL",
+        EditField::PaperUrl => tr!("Paper URL", "Paper URL"),
+        EditField::CodeUrl => tr!("Code URL", "Code URL"),
+        EditField::ProjectUrl => tr!("Project URL", "Project URL"),
         EditField::Publisher => tr!("出版社", "Publisher"),
         EditField::Language => tr!("语言", "Language"),
         EditField::Tags => tr!("标签", "Tags"),
@@ -11075,7 +11100,9 @@ fn field_value(item: &Item, field: EditField) -> String {
         EditField::Issue => item.issue.clone(),
         EditField::Pages => item.pages.clone(),
         EditField::Doi => item.doi.clone(),
-        EditField::Url => item.url.clone(),
+        EditField::PaperUrl => item_paper_url(&item),
+        EditField::CodeUrl => item_code_url(&item),
+        EditField::ProjectUrl => item_project_url(&item),
         EditField::Publisher => item.publisher.clone(),
         EditField::Language => item.language.clone(),
         EditField::Tags => item.tags.join(", "),
@@ -11105,7 +11132,22 @@ fn apply_field(fields: &mut library_db::ItemFields, field: EditField, value: &st
         EditField::Issue => fields.issue = value.to_string(),
         EditField::Pages => fields.pages = value.to_string(),
         EditField::Doi => fields.doi = value.to_string(),
-        EditField::Url => fields.url = value.to_string(),
+        EditField::PaperUrl => {
+            fields.url = value.to_string();
+            fields
+                .metadata
+                .insert(PAPER_URL_FIELD.to_string(), value.to_string());
+        }
+        EditField::CodeUrl => {
+            fields
+                .metadata
+                .insert(CODE_URL_FIELD.to_string(), value.to_string());
+        }
+        EditField::ProjectUrl => {
+            fields
+                .metadata
+                .insert(PROJECT_URL_FIELD.to_string(), value.to_string());
+        }
         EditField::Publisher => fields.publisher = value.to_string(),
         EditField::Language => fields.language = value.to_string(),
         EditField::Tags => {
