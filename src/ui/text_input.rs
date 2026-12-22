@@ -722,6 +722,8 @@ impl Render for TextInput {
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
             .h(px(22.))
             .line_height(px(20.))
             .text_size(px(12.5))

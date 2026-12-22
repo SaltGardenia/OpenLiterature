@@ -550,6 +550,18 @@ impl AgentPanel {
         }
     }
 
+    fn delete_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.history.retain(|conversation| conversation.id != id);
+        let _ = save_conversations(&self.history);
+        if self.conversation_id.as_deref() == Some(id) {
+            // Avoid re-saving the conversation we are deleting.
+            self.messages.clear();
+            self.reset_conversation(cx);
+            self.history_menu = true;
+        }
+        cx.notify();
+    }
+
     fn history_popup(&mut self, cx: &mut Context<Self>) -> Div {
         let mut rows = div().flex().flex_col().gap(px(1.)).p(px(5.));
         if self.history.is_empty() {
@@ -564,12 +576,16 @@ impl AgentPanel {
         } else {
             for conversation in self.history.clone() {
                 let id = conversation.id.clone();
+                let delete_id = conversation.id.clone();
                 rows = rows.child(
                     div()
                         .id(ElementId::Name(
                             format!("agent-history-{}", conversation.id).into(),
                         ))
                         .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
                         .px(px(9.))
                         .py(px(7.))
                         .rounded(px(5.))
@@ -580,23 +596,50 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(rgb(theme::colors().text))
-                                .child(conversation.title),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(conversation.title),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .text_size(px(8.5))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(theme::colors().faint))
+                                        .child(format!(
+                                            "{} · {} {}",
+                                            relative_time(conversation.updated_at),
+                                            conversation.messages.len(),
+                                            tr!("条消息", "messages")
+                                        )),
+                                ),
                         )
                         .child(
                             div()
-                                .mt(px(2.))
-                                .text_size(px(8.5))
-                                .font_family(theme::MONO)
-                                .text_color(rgb(theme::colors().faint))
-                                .child(format!(
-                                    "{} · {} {}",
-                                    relative_time(conversation.updated_at),
-                                    conversation.messages.len(),
-                                    tr!("条消息", "messages")
-                                )),
+                                .id(ElementId::Name(
+                                    format!("agent-history-delete-{}", conversation.id).into(),
+                                ))
+                                .size(px(22.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("删除对话", "Delete chat")))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_conversation(&delete_id, cx);
+                                }))
+                                .child(ui::icon("trash", 10., theme::colors().faint)),
                         ),
                 );
             }
@@ -1710,12 +1753,6 @@ impl AgentPanel {
     }
 
     fn header(&mut self, cx: &mut Context<Self>) -> Div {
-        let configured = self.config.active_route().is_some();
-        let dot = if configured {
-            theme::colors().green
-        } else {
-            theme::colors().yellow
-        };
         div()
             .h(theme::TAB_BAR_H)
             .flex()
@@ -1724,34 +1761,12 @@ impl AgentPanel {
             .px(px(12.))
             .border_b_1()
             .border_color(rgb(theme::colors().border))
-            .child(ui::icon("sparkles", 13., theme::colors().accent))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child(tr!("文献 Agent", "Library AGENT")),
-                            )
-                            .child(div().size(px(5.)).rounded(px(2.5)).bg(rgb(dot))),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(self.provider_label()),
-                    ),
+                    .text_size(px(11.5))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(tr!("Agent", "Agent")),
             )
             .child(div().flex_1())
             .child(
