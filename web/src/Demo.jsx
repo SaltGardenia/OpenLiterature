@@ -1,18 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import iconSvg from '../../assets/branding/icon.svg'
+import iconPng from '../../assets/branding/icon-256.png'
 import shotMemory from '../../img/3.png'
 import shotDisk from '../../img/4.png'
-import { collections, initialPrompts, initialTemplates, papers } from './demoData'
-import DemoIcon from './demoIcons'
+import {
+  items,
+  libraryPath,
+  prompts as promptData,
+  stats,
+  templates as templateData,
+} from './demoData'
+import AppIcon from './demoIcons'
 import { AgentPanel, Graph, Prompts, Templates } from './demoPanels'
-import { Detail, Overview, Sidebar } from './demoViews'
+import { buildTagColors, Detail, Home, Overview, Sidebar } from './demoViews'
 import './demo.css'
 
-const baseTabs = [
-  { id: 'overview', label: '总览' },
-  { id: 'graph', label: '关系图' },
-  { id: 'templates', label: '模板' },
-  { id: 'prompts', label: '提示词' },
+const HOME_TAB = { id: 'tab-home', kind: 'home', title: '主页', icon: 'library' }
+
+const PAGE_TABS = {
+  library: { title: '总览', icon: 'table' },
+  graph: { title: '关系图', icon: 'network' },
+  templates: { title: '模板', icon: 'file-text' },
+  prompts: { title: '提示词', icon: 'sparkles' },
+}
+
+const NAV_ITEMS = [
+  { kind: 'library', icon: 'table', label: '总览页' },
+  { kind: 'graph', icon: 'network', label: '关系图' },
+  { kind: 'templates', icon: 'file-text', label: '模板' },
+  { kind: 'prompts', icon: 'sparkles', label: '提示词' },
 ]
 
 function buildReply(text, paper) {
@@ -27,12 +42,17 @@ function buildReply(text, paper) {
     }
   }
 
-  if (text.includes('总结') || text.includes('笔记')) {
+  if (
+    text.includes('总结') ||
+    text.includes('笔记') ||
+    text.includes('notes.md') ||
+    text.includes('阅读当前打开的论文')
+  ) {
     return paper
       ? {
           text: `已读取《${paper.title}》，并把结构化笔记写入 notes.md。`,
           tools: [
-            { name: 'read_paper', result: paper.id },
+            { name: 'read_paper', result: paper.key },
             { name: 'note_write', result: 'notes.md' },
           ],
         }
@@ -42,68 +62,110 @@ function buildReply(text, paper) {
         }
   }
 
-  if (text.includes('书库')) {
-    return {
-      text: '扫描完成：演示书库中有 3 条记录缺少 DOI，2 条记录缺少年份。',
-      tools: [
-        { name: 'library_scan', result: '16 records' },
-        { name: 'metadata_check', result: '5 issues' },
-      ],
-    }
-  }
-
   if (text.includes('DOI') || text.includes('元数据')) {
+    if (text.includes('书库')) {
+      return {
+        text: '扫描完成：演示书库中有 3 条记录缺少 DOI，2 条记录缺少年份。',
+        tools: [
+          { name: 'library_scan', result: '24 records' },
+          { name: 'metadata_check', result: '5 issues' },
+        ],
+      }
+    }
     return paper
       ? {
           text: `已抓取《${paper.title}》的元数据与链接，并写入记录。`,
           tools: [
-            { name: 'metadata_fetch', result: paper.id },
+            { name: 'metadata_fetch', result: paper.key },
             { name: 'metadata_write', result: 'records.json' },
           ],
         }
       : {
           text: '扫描完成：演示书库中有 3 条记录缺少 DOI，2 条记录缺少年份。',
           tools: [
-            { name: 'library_scan', result: '16 records' },
+            { name: 'library_scan', result: '24 records' },
             { name: 'metadata_check', result: '5 issues' },
           ],
         }
   }
 
   return {
-    text: '收到。演示模式下只模拟 Agent 的工具调用，不会修改本地书库。',
+    text: '这是在线演示：Agent 的工具调用与结果均为模拟，不会修改本地书库。',
     tools: [{ name: 'demo', result: 'ok' }],
   }
 }
 
 export default function Demo() {
-  const [activeTab, setActiveTab] = useState('overview')
-  const [collection, setCollection] = useState('all')
+  const [tabs, setTabs] = useState([HOME_TAB])
+  const [activeId, setActiveId] = useState(HOME_TAB.id)
+  const [selectedId, setSelectedId] = useState(items[0].id)
   const [query, setQuery] = useState('')
-  const [selectedPaper, setSelectedPaper] = useState(null)
+  const [tagFilter, setTagFilter] = useState('')
+  const [searchMenuOpen, setSearchMenuOpen] = useState(false)
+  const [sort, setSort] = useState('added')
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [agentOpen, setAgentOpen] = useState(true)
   const [agentInput, setAgentInput] = useState('')
   const [messages, setMessages] = useState([])
-  const [templates, setTemplates] = useState(initialTemplates)
-  const [activeTemplateId, setActiveTemplateId] = useState(initialTemplates[0].id)
-  const [prompts, setPrompts] = useState(initialPrompts)
+  const [prompts, setPrompts] = useState(promptData)
+  const [templates, setTemplates] = useState(templateData)
   const [toast, setToast] = useState('')
+  const [appScale, setAppScale] = useState(1)
+  const [sidebarWidth, setSidebarWidth] = useState(248)
+  const [agentWidth, setAgentWidth] = useState(404)
+  const [resizing, setResizing] = useState(null)
   const toastTimer = useRef(null)
   const agentTimers = useRef(new Set())
+  const searchRef = useRef(null)
+  const stageRef = useRef(null)
 
-  const activeCollection = collections.find((item) => item.id === collection) || collections[0]
+  const activeTab = tabs.find((tab) => tab.id === activeId) || tabs[0] || HOME_TAB
+  const selectedItem = items.find((item) => item.id === selectedId) || items[0]
+  const tagColors = useMemo(() => buildTagColors(items), [])
+  const sidebarItems = useMemo(
+    () => [...items].sort((a, b) => a.key.localeCompare(b.key)),
+    [],
+  )
+  const tagCounts = useMemo(() => {
+    const counts = new Map()
+    for (const item of items) {
+      for (const tag of item.tags) {
+        counts.set(tag, (counts.get(tag) || 0) + 1)
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  }, [])
 
-  const visiblePapers = useMemo(() => {
+  const visibleItems = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    return papers.filter(activeCollection.match).filter((paper) => {
-      if (!needle) return true
-      return [paper.title, paper.source, paper.publisher, String(paper.year), ...paper.tags]
-        .join(' ')
-        .toLowerCase()
-        .includes(needle)
-    })
-  }, [activeCollection, query])
+    let list = tagFilter
+      ? items.filter((item) => item.tags.includes(tagFilter))
+      : [...items]
+    if (needle) {
+      list = list.filter((item) =>
+        [
+          item.title,
+          item.key,
+          item.typeLabel,
+          item.year,
+          item.publication,
+          item.publisher,
+          ...item.tags,
+          ...item.creators.map((creator) => `${creator.first} ${creator.last}`),
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(needle),
+      )
+    }
+
+    if (sort === 'year') {
+      list.sort((a, b) => String(b.year).localeCompare(String(a.year)))
+    } else if (sort === 'title') {
+      list.sort((a, b) => a.title.localeCompare(b.title))
+    }
+    return list
+  }, [query, sort, tagFilter])
 
   useEffect(() => {
     const query900 = window.matchMedia('(max-width: 900px)')
@@ -111,11 +173,48 @@ export default function Demo() {
       if (query900.matches) {
         setSidebarOpen(false)
         setAgentOpen(false)
+      } else {
+        setSidebarOpen(true)
+        setAgentOpen(true)
       }
     }
     sync()
     query900.addEventListener('change', sync)
     return () => query900.removeEventListener('change', sync)
+  }, [])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage) return
+
+    const media = window.matchMedia('(max-width: 900px)')
+    const update = () => {
+      if (media.matches) {
+        setAppScale(1)
+      } else {
+        setAppScale(Math.min(1, stage.clientWidth / 1400))
+      }
+    }
+
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(stage)
+    media.addEventListener('change', update)
+    return () => {
+      observer.disconnect()
+      media.removeEventListener('change', update)
+    }
+  }, [])
+
+  useEffect(() => {
+    function onKeyDown(event) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        searchRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   useEffect(
@@ -128,10 +227,142 @@ export default function Demo() {
     [],
   )
 
+  function beginResize(panel, event) {
+    event.preventDefault()
+    const startX = event.clientX
+    const startWidth = panel === 'sidebar' ? sidebarWidth : agentWidth
+    setResizing(panel)
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    function onMove(moveEvent) {
+      const delta = (moveEvent.clientX - startX) / appScale
+      if (panel === 'sidebar') {
+        setSidebarWidth(Math.min(480, Math.max(170, startWidth + delta)))
+      } else {
+        setAgentWidth(Math.min(720, Math.max(300, startWidth - delta)))
+      }
+    }
+
+    function onUp() {
+      setResizing(null)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
   function showToast(message) {
     setToast(message)
     clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => setToast(''), 1800)
+  }
+
+  function titleFor(tab) {
+    if (tab.kind === 'library' && query.trim()) {
+      return `搜索 · ${query.trim()}`
+    }
+    return tab.title
+  }
+
+  function openPage(kind) {
+    const existing = tabs.find((tab) => tab.kind === kind)
+    if (existing) {
+      setActiveId(existing.id)
+    } else {
+      const meta = PAGE_TABS[kind]
+      const tab = { id: `tab-${kind}`, kind, title: meta.title, icon: meta.icon }
+      setTabs((current) => [...current, tab])
+      setActiveId(tab.id)
+    }
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      setSidebarOpen(false)
+    }
+  }
+
+  function openItem(item) {
+    setSelectedId(item.id)
+    const existing = tabs.find((tab) => tab.kind === 'item' && tab.itemId === item.id)
+    if (existing) {
+      setActiveId(existing.id)
+    } else {
+      const tab = {
+        id: `tab-item-${item.id}`,
+        kind: 'item',
+        itemId: item.id,
+        title: item.title,
+        icon: 'book-open',
+      }
+      setTabs((current) => [...current, tab])
+      setActiveId(tab.id)
+    }
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      setSidebarOpen(false)
+      setAgentOpen(false)
+    }
+  }
+
+  function closeTab(id) {
+    const index = tabs.findIndex((tab) => tab.id === id)
+    let next = tabs.filter((tab) => tab.id !== id)
+    if (next.length === 0) {
+      next = [HOME_TAB]
+    }
+    setTabs(next)
+    if (activeId === id) {
+      setActiveId(next[Math.max(0, Math.min(index - 1, next.length - 1))].id)
+    }
+  }
+
+  function goHome() {
+    const home = tabs.find((tab) => tab.kind === 'home')
+    if (home) {
+      setActiveId(home.id)
+    } else {
+      setTabs((current) => [...current, HOME_TAB])
+      setActiveId(HOME_TAB.id)
+    }
+  }
+
+  function applyTag(tag) {
+    setTagFilter(tag)
+    setQuery('')
+    setSearchMenuOpen(false)
+    openPage('library')
+  }
+
+  function cycleSort() {
+    setSort((current) => (current === 'added' ? 'year' : current === 'year' ? 'title' : 'added'))
+  }
+
+  function addTemplate() {
+    const index = templates.length + 1
+    setTemplates((current) => [
+      ...current,
+      { name: `未命名模板 ${index}.md`, title: `未命名模板 ${index}` },
+    ])
+    showToast('已新建模板')
+  }
+
+  function addPrompt() {
+    setPrompts((current) => [
+      ...current,
+      {
+        title: `新提示词 ${current.length + 1}`,
+        text: '在这里输入你的常用指令，然后插入右侧 Agent。',
+      },
+    ])
+    showToast('已新建提示词')
+  }
+
+  function insertPrompt(text) {
+    setAgentInput(text)
+    setAgentOpen(true)
+    showToast('提示词已插入 Agent 对话框')
   }
 
   function runAgent(text) {
@@ -139,7 +370,7 @@ export default function Demo() {
     if (!prompt) return
 
     const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`
-    const reply = buildReply(prompt, selectedPaper)
+    const reply = buildReply(prompt, selectedItem)
 
     setMessages((current) => [
       ...current,
@@ -168,113 +399,75 @@ export default function Demo() {
     agentTimers.current.add(timer)
   }
 
-  function sendAgent() {
-    runAgent(agentInput)
-  }
-
-  function insertPrompt(text) {
-    setAgentInput(text)
+  function handleSuggestion(suggestion) {
+    setAgentInput(suggestion.prompt)
     setAgentOpen(true)
-    showToast('已插入 Agent 输入框')
-  }
-
-  function openPaper(paper) {
-    setSelectedPaper(paper)
-    setActiveTab('paper')
-    if (window.matchMedia('(max-width: 900px)').matches) {
-      setSidebarOpen(false)
-      setAgentOpen(false)
-    }
-  }
-
-  function selectTab(tab) {
-    setActiveTab(tab)
-    if (window.matchMedia('(max-width: 900px)').matches) {
-      setSidebarOpen(false)
-    }
-  }
-
-  function selectCollection(next) {
-    setCollection(next)
-    setActiveTab('overview')
-    if (window.matchMedia('(max-width: 900px)').matches) {
-      setSidebarOpen(false)
-    }
-  }
-
-  function addTemplate() {
-    const id = `template-${Date.now()}`
-    setTemplates((current) => [
-      ...current,
-      {
-        id,
-        name: '未命名模板.md',
-        sections: [
-          { heading: '新模板', body: '从这里开始编辑模板内容。' },
-          { heading: '提示', body: '在真实应用中，模板会保存到书库的 templates 文件夹。' },
-        ],
-      },
-    ])
-    setActiveTemplateId(id)
-    showToast('已新建模板')
-  }
-
-  function addPrompt() {
-    setPrompts((current) => [
-      ...current,
-      {
-        id: `prompt-${Date.now()}`,
-        title: '新提示词',
-        text: '在这里输入你的常用指令，然后插入右侧 Agent。',
-      },
-    ])
-    showToast('已新建提示词')
+    requestAnimationFrame(() => {
+      document.querySelector('.app-composer textarea')?.focus()
+    })
   }
 
   let content = null
-  if (activeTab === 'graph') {
-    content = <Graph selectedPaper={selectedPaper} onOpenPaper={openPaper} showToast={showToast} />
-  } else if (activeTab === 'templates') {
+  if (activeTab.kind === 'home') {
     content = (
-      <Templates
-        templates={templates}
-        activeId={activeTemplateId}
-        onSelect={setActiveTemplateId}
-        onNew={addTemplate}
-        showToast={showToast}
+      <Home
+        items={items}
+        stats={stats}
+        libraryPath={libraryPath}
+        onOpenLibrary={() => openPage('library')}
+        onOpenItem={openItem}
+        onToast={showToast}
       />
     )
-  } else if (activeTab === 'prompts') {
-    content = <Prompts prompts={prompts} onInsert={insertPrompt} onNew={addPrompt} />
-  } else if (activeTab === 'paper' && selectedPaper) {
+  } else if (activeTab.kind === 'library') {
     content = (
+      <Overview
+        items={visibleItems}
+        total={items.length}
+        selectedId={selectedId}
+        query={query}
+        tagFilter={tagFilter}
+        onOpenItem={openItem}
+        onClearQuery={() => setQuery('')}
+        onClearTag={() => setTagFilter('')}
+        sort={sort}
+        onSort={cycleSort}
+        onToast={showToast}
+      />
+    )
+  } else if (activeTab.kind === 'graph') {
+    content = (
+      <Graph
+        items={items}
+        selectedId={selectedId}
+        onOpenItem={openItem}
+        onToast={showToast}
+      />
+    )
+  } else if (activeTab.kind === 'templates') {
+    content = <Templates templates={templates} onNew={addTemplate} onToast={showToast} />
+  } else if (activeTab.kind === 'prompts') {
+    content = (
+      <Prompts prompts={prompts} onInsert={insertPrompt} onNew={addPrompt} onToast={showToast} />
+    )
+  } else if (activeTab.kind === 'item') {
+    const item = items.find((entry) => entry.id === activeTab.itemId)
+    content = item ? (
       <Detail
-        key={selectedPaper.id}
-        paper={selectedPaper}
+        key={item.id}
+        item={item}
+        tagColors={tagColors}
+        onTag={applyTag}
         onAgent={(text) => {
           runAgent(text)
           showToast('已交给 Agent')
         }}
-        showToast={showToast}
+        onToast={showToast}
       />
-    )
-  } else {
-    content = (
-      <Overview
-        items={visiblePapers}
-        total={papers.length}
-        selectedPaper={selectedPaper}
-        onOpenPaper={openPaper}
-        onClear={() => {
-          setCollection('all')
-          setQuery('')
-        }}
-        collectionLabel={activeCollection.label}
-        query={query}
-        showToast={showToast}
-      />
-    )
+    ) : null
   }
+
+  const compactTabs = tabs.length > 6
 
   return (
     <section className="demo-section" id="demo" aria-label="OpenLiterature 在线演示">
@@ -284,151 +477,252 @@ export default function Demo() {
             <span className="demo-heading-dot" aria-hidden="true" />
             在线演示
           </h2>
-          <p>点击标签页、文献条目和 Agent 建议，直接体验。</p>
+          <p>点击侧栏、标签页、表格和 Agent 建议，直接体验。</p>
         </div>
 
-        <div className="demo-window">
-          <div className="demo-titlebar">
-            <div className="demo-brand">
-              <img src={iconSvg} alt="" width="22" height="22" />
-              <span className="demo-brand-name">OpenLiterature</span>
-              <span className="demo-mode-chip">演示</span>
+        {/* Mirrors src/app.rs::render: top bar + body(sidebar, workspace, agent, resize handles). */}
+        <div className="app-stage" ref={stageRef} style={{ '--app-scale': appScale }}>
+          <div className="app-window">
+          <header className="app-topbar">
+            <div className="app-brand">
+              <img src={iconPng} alt="" width="24" height="24" />
+              <span>OpenLiterature</span>
             </div>
 
-            <label className="demo-search">
-              <DemoIcon name="search" size={12} />
+            <div className="app-nav">
+              {NAV_ITEMS.map((nav) => {
+                const active = activeTab.kind === nav.kind
+                return (
+                  <button
+                    type="button"
+                    key={nav.kind}
+                    className={`app-icon-button app-nav-button ${active ? 'active' : ''}`}
+                    title={nav.label}
+                    aria-label={nav.label}
+                    onClick={() => openPage(nav.kind)}
+                  >
+                    <AppIcon name={nav.icon} size={15} />
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="app-drag-spacer" />
+
+            <label className="app-search">
+              <AppIcon name="search" size={13} />
               <input
+                ref={searchRef}
                 value={query}
-                aria-label="搜索文献"
+                aria-label="搜索标题、作者、标签"
                 placeholder="搜索标题、作者、标签..."
+                onFocus={() => setSearchMenuOpen(true)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    setSearchMenuOpen(false)
+                  }
+                }}
                 onChange={(event) => {
-                  setQuery(event.target.value)
-                  if (activeTab !== 'overview') setActiveTab('overview')
+                  const value = event.target.value
+                  setQuery(value)
+                  if (value.trim() && !tabs.some((tab) => tab.kind === 'library')) {
+                    openPage('library')
+                  }
                 }}
               />
               <kbd>Ctrl F</kbd>
             </label>
 
-            <div className="demo-titlebar-actions">
+            <div className="app-drag-spacer" />
+
+            <div className="app-topbar-actions">
               <button
                 type="button"
-                className="demo-icon-button demo-optional"
+                className="app-icon-button"
                 title="设置"
                 onClick={() => showToast('演示：设置面板')}
               >
-                <DemoIcon name="settings" size={13} />
+                <AppIcon name="settings" size={15} />
               </button>
               <button
                 type="button"
-                className={`demo-icon-button ${sidebarOpen ? 'active' : ''}`}
-                title="显示/隐藏侧栏"
+                className={`app-icon-button ${sidebarOpen ? 'active' : ''}`}
+                title="显示或隐藏左侧边栏"
                 aria-pressed={sidebarOpen}
                 onClick={() => setSidebarOpen((value) => !value)}
               >
-                <DemoIcon name="panel-left" size={13} />
+                <AppIcon name="panel-left" size={15} />
               </button>
               <button
                 type="button"
-                className={`demo-icon-button ${agentOpen ? 'active' : ''}`}
-                title="显示/隐藏 Agent"
+                className={`app-icon-button ${agentOpen ? 'active' : ''}`}
+                title="显示或隐藏右侧边栏"
                 aria-pressed={agentOpen}
                 onClick={() => setAgentOpen((value) => !value)}
               >
-                <DemoIcon name="panel-right" size={13} />
+                <AppIcon name="panel-right" size={15} />
               </button>
-              <div className="demo-window-controls demo-optional" aria-hidden="true">
-                <span>—</span>
-                <span>□</span>
-                <span>×</span>
-              </div>
             </div>
-          </div>
 
-          <div className="demo-tabs">
-            {baseTabs.map((tab) => (
-              <button
-                type="button"
-                key={tab.id}
-                className={`demo-tab ${activeTab === tab.id ? 'active' : ''}`}
-                onClick={() => selectTab(tab.id)}
-              >
-                {tab.label}
+            <span className="app-topbar-divider" />
+
+            <div className="app-window-controls">
+              <button type="button" title="最小化" onClick={() => showToast('演示：窗口保持打开')}>
+                <AppIcon name="window-minimize" size={12} />
               </button>
-            ))}
+              <button type="button" title="最大化" onClick={() => showToast('演示：窗口保持打开')}>
+                <AppIcon name="window-maximize" size={12} />
+              </button>
+              <button type="button" className="close" title="关闭窗口" onClick={() => showToast('演示：窗口保持打开')}>
+                <AppIcon name="x" size={12} />
+              </button>
+            </div>
+          </header>
 
-            {selectedPaper && (
-              <div className={`demo-tab demo-paper-tab ${activeTab === 'paper' ? 'active' : ''}`}>
-                <button
-                  type="button"
-                  className="demo-tab-main"
-                  onClick={() => selectTab('paper')}
-                  title={selectedPaper.title}
-                >
-                  <DemoIcon name="doc" size={10} />
-                  <span>{selectedPaper.title}</span>
-                </button>
-                <button
-                  type="button"
-                  className="demo-tab-close"
-                  aria-label="关闭论文标签页"
-                  onClick={() => {
-                    setSelectedPaper(null)
-                    setActiveTab('overview')
-                  }}
-                >
-                  <DemoIcon name="close" size={9} />
-                </button>
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="demo-tab-add"
-              title="打开最近文献"
-              onClick={() => openPaper(papers[0])}
-            >
-              <DemoIcon name="plus" size={12} />
-            </button>
-          </div>
-
-          <div className="demo-body">
+          <div
+            className="app-body"
+            style={{
+              '--sidebar-width': `${sidebarWidth}px`,
+              '--agent-width': `${agentWidth}px`,
+            }}
+          >
             {sidebarOpen && (
               <Sidebar
-                collection={collection}
-                onCollection={selectCollection}
-                onOpenPaper={openPaper}
-                selectedPaper={selectedPaper}
-                showToast={showToast}
+                items={sidebarItems}
+                selectedId={selectedId}
+                onOpenItem={openItem}
+                onToast={showToast}
               />
             )}
 
-            <main className="demo-main">
-              <div className="demo-content">{content}</div>
-            </main>
+            <div className="app-workspace">
+              <div className="app-tabbar">
+                <div className="app-tabs">
+                  {tabs.map((tab) => {
+                    const active = tab.id === activeId
+                    const title = titleFor(tab)
+                    const width = compactTabs
+                      ? 132
+                      : Math.min(220, Math.max(92, title.length * 7 + 58))
+                    return (
+                      <div
+                        key={tab.id}
+                        className={`app-tab ${active ? 'active' : ''}`}
+                        style={{ width }}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setActiveId(tab.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault()
+                            setActiveId(tab.id)
+                          }
+                        }}
+                      >
+                        {(!compactTabs || active) && (
+                          <AppIcon name={tab.icon} size={10} />
+                        )}
+                        <span>{title}</span>
+                        {(!compactTabs || active) && (
+                          <button
+                            type="button"
+                            className="app-tab-close"
+                            aria-label="关闭标签页"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              closeTab(tab.id)
+                            }}
+                          >
+                            <AppIcon name="x" size={9} />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+                <button type="button" className="app-tab-new" title="新建标签页" onClick={goHome}>
+                  <AppIcon name="plus" size={12} />
+                </button>
+              </div>
+
+              <main className="app-main">{content}</main>
+            </div>
 
             {agentOpen && (
               <AgentPanel
                 messages={messages}
                 input={agentInput}
                 setInput={setAgentInput}
-                onSend={sendAgent}
-                onSuggestion={runAgent}
-                selectedPaper={selectedPaper}
+                onSend={() => runAgent(agentInput)}
+                onSuggestion={handleSuggestion}
                 onClose={() => setAgentOpen(false)}
+                onToast={showToast}
+              />
+            )}
+
+            {sidebarOpen && (
+              <div
+                className={`app-resize-handle sidebar ${resizing === 'sidebar' ? 'dragging' : ''}`}
+                onPointerDown={(event) => beginResize('sidebar', event)}
+              />
+            )}
+            {agentOpen && (
+              <div
+                className={`app-resize-handle agent ${resizing === 'agent' ? 'dragging' : ''}`}
+                onPointerDown={(event) => beginResize('agent', event)}
               />
             )}
           </div>
 
-          <div className="demo-status">
-            <span>本地书库 · {papers.length} 篇文献 · 演示数据</span>
-            <span>RUST · GPUI · 在线演示</span>
-          </div>
+          {searchMenuOpen && (
+            <div className="app-search-menu">
+              <div
+                className="app-search-backdrop"
+                onClick={() => setSearchMenuOpen(false)}
+              />
+              <div className="app-search-panel">
+                <div className="app-search-panel-head">
+                  <AppIcon name="tag" size={12} className="app-accent-icon" />
+                  <span>按标签筛选</span>
+                  <em>{tagCounts.length}</em>
+                </div>
+                <div className="app-search-tags">
+                  {tagFilter && (
+                    <button
+                      type="button"
+                      className="app-search-tag"
+                      onClick={() => {
+                        setTagFilter('')
+                        setSearchMenuOpen(false)
+                      }}
+                    >
+                      <AppIcon name="x" size={10} />
+                      <span>清除标签筛选</span>
+                    </button>
+                  )}
+                  {tagCounts.map(([tag, count]) => (
+                    <button
+                      type="button"
+                      key={tag}
+                      className={`app-search-tag ${tagFilter === tag ? 'active' : ''}`}
+                      onClick={() => applyTag(tag)}
+                    >
+                      <AppIcon name="tag" size={11} />
+                      <span>{tag}</span>
+                      <em>{count}</em>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
 
           {toast && (
-            <div className="demo-toast" role="status">
+            <div className="app-toast" role="status">
               {toast}
             </div>
           )}
+          </div>
         </div>
 
         <div className="demo-charts">
