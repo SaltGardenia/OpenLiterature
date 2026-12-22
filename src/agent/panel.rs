@@ -384,6 +384,25 @@ impl AgentPanel {
         window.focus(&focus, cx);
     }
 
+    /// Append a saved prompt to the composer and focus it, so the prompt card
+    /// can hand off immediately without replacing anything already typed.
+    pub fn insert_prompt(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            let end = input.value().len();
+            input.set_selected_range(end..end, cx);
+            if !input.value().trim().is_empty() {
+                input.insert("\n\n", window, cx);
+            }
+            input.insert(prompt, window, cx);
+        });
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     fn next_id(&mut self) -> u64 {
         let id = self.next_entry_id;
         self.next_entry_id += 1;

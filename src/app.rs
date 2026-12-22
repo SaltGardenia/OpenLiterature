@@ -470,6 +470,12 @@ struct TemplateRename {
     input: Entity<TextInput>,
 }
 
+struct PromptEdit {
+    path: PathBuf,
+    input: Entity<TextareaState>,
+    new_file: bool,
+}
+
 struct TreeMenu {
     position: gpui::Point<gpui::Pixels>,
     path: PathBuf,
@@ -733,6 +739,7 @@ struct OpenLiterature {
     pending_delete: Option<PendingDelete>,
     inline_edit: Option<InlineEdit>,
     template_rename: Option<TemplateRename>,
+    prompt_edit: Option<PromptEdit>,
     tree_menu: Option<TreeMenu>,
     quick_add_busy: bool,
     settings_path_input: Entity<TextInput>,
@@ -1135,6 +1142,7 @@ impl OpenLiterature {
             pending_delete: None,
             inline_edit: None,
             template_rename: None,
+            prompt_edit: None,
             tree_menu: None,
             quick_add_busy: false,
             settings_path_input,
@@ -1813,6 +1821,7 @@ impl OpenLiterature {
                 self.library = library;
                 self.library_root = root;
                 self.template_rename = None;
+                self.prompt_edit = None;
                 self.tree_dirty = true;
                 self.onboarding = false;
                 self.onboarding_error = None;
@@ -3182,6 +3191,91 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn start_prompt_edit(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_edit.is_some() {
+            self.save_prompt_edit(cx);
+            if self.prompt_edit.is_some() {
+                return;
+            }
+        }
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        let input = cx.new(|cx| TextareaState::new(window, cx).default_value(content));
+        let focus = input.read(cx).focus_handle(cx);
+        self.prompt_edit = Some(PromptEdit {
+            path,
+            input,
+            new_file: false,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn save_prompt_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((path, content, new_file)) = self.prompt_edit.as_ref().map(|edit| {
+            (
+                edit.path.clone(),
+                edit.input.read(cx).value().to_string(),
+                edit.new_file,
+            )
+        }) else {
+            return;
+        };
+        if new_file && content.trim().is_empty() {
+            self.prompt_edit = None;
+            let _ = fs::remove_file(&path);
+            self.set_status(tr!("已丢弃空提示词", "Discarded empty prompt"), cx);
+            return;
+        }
+        match fs::write(&path, content) {
+            Ok(()) => {
+                self.prompt_edit = None;
+                self.set_status(tr!("提示词已保存", "Prompt saved"), cx);
+            }
+            Err(error) => {
+                self.set_status(format!("{error}"), cx);
+            }
+        }
+    }
+
+    fn cancel_prompt_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.prompt_edit.take() {
+            if edit.new_file {
+                let _ = fs::remove_file(&edit.path);
+            }
+        }
+        cx.notify();
+    }
+
+    fn create_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_edit.is_some() {
+            self.save_prompt_edit(cx);
+            if self.prompt_edit.is_some() {
+                return;
+            }
+        }
+        let dir = self.library_root.join("prompts");
+        if let Err(error) = fs::create_dir_all(&dir) {
+            self.set_status(format!("{error}"), cx);
+            return;
+        }
+        let mut index = 1;
+        let path = loop {
+            let candidate = dir.join(format!("{} {}.md", tr!("提示词", "Prompt"), index));
+            if !candidate.exists() {
+                break candidate;
+            }
+            index += 1;
+        };
+        if let Err(error) = fs::write(&path, "") {
+            self.set_status(format!("{error}"), cx);
+            return;
+        }
+        self.start_prompt_edit(path, window, cx);
+        if let Some(edit) = self.prompt_edit.as_mut() {
+            edit.new_file = true;
+        }
+    }
+
     fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
         self.tree_dirty = true;
         let Some(edit) = self.inline_edit.as_ref() else {
@@ -3563,6 +3657,7 @@ impl OpenLiterature {
         self.library = loaded.library;
         self.notice = loaded.notice;
         self.template_rename = None;
+        self.prompt_edit = None;
         self.tree_dirty = true;
         self.startup.demo = false;
         self.startup.library = None;
@@ -4042,6 +4137,11 @@ impl OpenLiterature {
         }
         if self.template_rename.is_some() {
             self.template_rename = None;
+            cx.notify();
+            return;
+        }
+        if self.prompt_edit.is_some() {
+            self.prompt_edit = None;
             cx.notify();
             return;
         }
@@ -5720,9 +5820,9 @@ impl OpenLiterature {
             }
             if dir == self.library_root
                 && child.is_dir()
-                && child
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("templates"))
+                && child.file_name().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("templates") || name.eq_ignore_ascii_case("prompts")
+                })
             {
                 continue;
             }
@@ -6024,7 +6124,9 @@ impl OpenLiterature {
             Some((PageKind::Templates, _, _, _)) => {
                 self.render_templates_page(window, cx).into_any_element()
             }
-            Some((PageKind::Prompts, _, _, _)) => self.render_prompts_page().into_any_element(),
+            Some((PageKind::Prompts, _, _, _)) => {
+                self.render_prompts_page(window, cx).into_any_element()
+            }
             Some((PageKind::Item(item_id), _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
@@ -6852,41 +6954,355 @@ impl OpenLiterature {
             .into_any_element()
     }
 
-    fn render_prompts_page(&self) -> AnyElement {
-        div()
-            .id("prompts-page")
-            .flex()
-            .flex_1()
-            .min_h(px(0.))
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(theme::colors().bg))
-            .child(
+    fn render_prompts_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let prompts_dir = self.library_root.join("prompts");
+        let _ = fs::create_dir_all(&prompts_dir);
+        let mut files: Vec<PathBuf> = fs::read_dir(&prompts_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.is_file()
+                            && path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort_by(|left, right| {
+            let left_modified = left
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            let right_modified = right
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            right_modified
+                .cmp(&left_modified)
+                .then_with(|| left.file_name().cmp(&right.file_name()))
+        });
+
+        let editing_path = self.prompt_edit.as_ref().map(|edit| edit.path.clone());
+        let mut cards = div().flex().flex_wrap().items_start().gap_3();
+        for path in &files {
+            let title = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("prompt")
+                .to_string();
+            let row_id = format!("prompt-{}", path.display());
+            if editing_path.as_ref().is_some_and(|open| open == path) {
+                let input = self.prompt_edit.as_ref().map(|edit| edit.input.clone());
+                if let Some(input) = input {
+                    cards = cards.child(
+                        div()
+                            .id(ElementId::Name(format!("{row_id}-editor").into()))
+                            .w(px(300.))
+                            .h(px(244.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p(px(12.))
+                            .rounded(px(9.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter"
+                                    && event.keystroke.modifiers.control
+                                {
+                                    this.save_prompt_edit(cx);
+                                    cx.stop_propagation();
+                                } else if event.keystroke.key == "escape" {
+                                    this.cancel_prompt_edit(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ui::icon("sparkles", 12., theme::colors().accent))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .overflow_hidden()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::colors().bg))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .child(
+                                        Textarea::new(&input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .h_full()
+                                            .w_full()
+                                            .p(px(8.))
+                                            .text_size(px(11.5))
+                                            .line_height(px(18.)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(tr!(
+                                                "Ctrl+Enter 保存 · Esc 取消",
+                                                "Ctrl+Enter save · Esc cancel"
+                                            )),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(format!("{row_id}-cancel").into()))
+                                            .h(px(26.))
+                                            .px(px(9.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().border))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_prompt_edit(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(tr!("取消", "Cancel")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(format!("{row_id}-save").into()))
+                                            .h(px(26.))
+                                            .px(px(9.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme::colors().accent))
+                                            .cursor_pointer()
+                                            .hover(|style| style.opacity(0.9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_prompt_edit(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(theme::colors().bg))
+                                                    .child(tr!("保存", "Save")),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+                continue;
+            }
+
+            let content = fs::read_to_string(path).unwrap_or_default();
+            let preview = prompt_preview(&content);
+            let edit_path = path.clone();
+            let insert_content = content.clone();
+            cards = cards.child(
                 div()
+                    .id(ElementId::Name(row_id.clone().into()))
+                    .w(px(300.))
+                    .h(px(216.))
                     .flex()
                     .flex_col()
-                    .items_center()
                     .gap_2()
-                    .child(ui::icon("sparkles", 24., theme::colors().faint))
+                    .p(px(12.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
                     .child(
                         div()
-                            .text_size(px(16.))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("提示词", "Prompts")),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("sparkles", 12., theme::colors().accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("{row_id}-edit").into()))
+                                    .size(px(24.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("编辑提示词", "Edit prompt")))
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_prompt_edit(edit_path.clone(), window, cx);
+                                    }))
+                                    .child(ui::icon("pencil", 11., theme::colors().muted)),
+                            ),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_hidden()
                             .text_size(px(10.5))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(tr!(
-                                "提示词管理将在后续版本中实现。",
-                                "Prompt management will arrive in a later version."
-                            )),
+                            .line_height(px(17.))
+                            .text_color(if content.trim().is_empty() {
+                                rgb(theme::colors().faint)
+                            } else {
+                                rgb(theme::colors().text)
+                            })
+                            .child(preview),
+                    )
+                    .child(
+                        div().flex().items_center().child(div().flex_1()).child(
+                            div()
+                                .id(ElementId::Name(format!("{row_id}-insert").into()))
+                                .h(px(26.))
+                                .px(px(9.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(5.))
+                                .bg(rgb(theme::colors().accent))
+                                .cursor_pointer()
+                                .hover(|style| style.opacity(0.9))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.show_details = true;
+                                    let content = insert_content.clone();
+                                    this.agent.update(cx, |agent, cx| {
+                                        agent.insert_prompt(&content, window, cx);
+                                    });
+                                    this.set_status(
+                                        tr!(
+                                            "提示词已插入 Agent 对话框",
+                                            "Prompt inserted into the agent composer"
+                                        ),
+                                        cx,
+                                    );
+                                }))
+                                .child(ui::icon("arrow-up", 10., theme::colors().bg))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(theme::colors().bg))
+                                        .child(tr!("插入 Agent", "Insert into Agent")),
+                                ),
+                        ),
+                    ),
+            );
+        }
+        if files.is_empty() {
+            cards = cards.child(
+                div()
+                    .p(px(12.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "还没有提示词。点击“新建提示词”创建第一张卡片。",
+                        "No prompts yet. Create the first card with “New prompt”."
+                    )),
+            );
+        }
+
+        div()
+            .id("prompts-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(19.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("提示词", "Prompts")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "把常用指令保存成卡片，一键插入右侧 Agent。",
+                                        "Save frequent instructions as cards and insert them into the agent."
+                                    )),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("new-prompt")
+                            .h(px(30.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_prompt(window, cx);
+                            }))
+                            .child(ui::icon("plus", 11., theme::colors().bg))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("新建提示词", "New prompt")),
+                            ),
                     ),
             )
+            .child(div().h(px(14.)))
+            .child(cards)
             .into_any_element()
     }
 
@@ -11640,6 +12056,22 @@ const DEFAULT_TEMPLATE: &str = r#"### [论文题目](论文链接)
 
 ### 未来工作
 (此段发散性思考本文对未来工作有哪些启发，还有哪些可以研究的缺口)"#;
+
+fn prompt_preview(content: &str) -> String {
+    let content = content.trim();
+    if content.is_empty() {
+        return tr!(
+            "空提示词，点击铅笔编辑",
+            "Empty prompt — click the pencil to edit"
+        )
+        .to_string();
+    }
+    let mut preview = content.chars().take(220).collect::<String>();
+    if content.chars().count() > 220 {
+        preview.push('…');
+    }
+    preview
+}
 
 fn ensure_default_templates(root: &Path) {
     let dir = root.join("templates");
