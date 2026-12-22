@@ -13,6 +13,7 @@
 <p align="center">
   <a href="LICENSE"><img src="img/badge-license.svg" height="28" alt="License: Apache-2.0"></a>
   <img src="img/badge-rust.svg" height="28" alt="Built with Rust 2024">
+  <img src="img/badge-qq.svg" height="28" alt="QQ Group: 1067469631">
   <a href="README.md"><img src="img/badge-chinese.svg" height="28" alt="Language: 中文"></a>
 </p>
 

@@ -8,6 +8,7 @@ import badgeMacos from '../../img/badge-macos.svg'
 import badgeLinux from '../../img/badge-linux.svg'
 import badgeLicense from '../../img/badge-license.svg'
 import badgeRust from '../../img/badge-rust.svg'
+import badgeQq from '../../img/badge-qq.svg'
 import Demo from './Demo'
 import { useI18n } from './i18n.jsx'
 
@@ -27,6 +28,7 @@ const metaBadges = [
     href: `${REPO}/blob/dev/LICENSE`,
   },
   { src: badgeRust, alt: 'Built with Rust 2024' },
+  { src: badgeQq, alt: 'QQ Group: 1067469631' },
 ]
 
 function parseScenes(raw) {
