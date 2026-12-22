@@ -20,7 +20,6 @@
   --mono: "SFMono-Regular", "Cascadia Mono", "JetBrains Mono", Consolas,
     "Liberation Mono", monospace;
   --shell: 1180px;
-  --gallery: 1240px;
   --topbar: 66px;
 }
 
@@ -270,6 +269,22 @@ summary:focus-visible {
   opacity: 0.94;
 }
 
+.hero-tagline {
+  max-width: 640px;
+  margin: 36px auto 0;
+  color: var(--ink-soft);
+  font-family: var(--serif);
+  font-size: 1rem;
+  line-height: 1.95;
+  letter-spacing: 0.01em;
+  text-wrap: pretty;
+}
+
+.hero-tagline-line {
+  display: block;
+  text-wrap: balance;
+}
+
 .badge-row a,
 .badge-row > img {
   display: block;
@@ -285,86 +300,6 @@ summary:focus-visible {
 .badge-row img {
   width: auto;
   height: 28px;
-}
-
-/* --------------------------------------------------------------- gallery */
-
-.gallery {
-  padding: 76px 0 88px;
-  background:
-    radial-gradient(circle at 50% 0%, rgba(114, 140, 109, 0.1), transparent 38rem),
-    var(--dark);
-  color: var(--cream);
-  border-top: 1px solid rgba(247, 241, 227, 0.06);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.24);
-}
-
-.gallery-inner {
-  width: min(var(--gallery), calc(100% - 48px));
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 26px;
-}
-
-.shot {
-  margin: 0;
-}
-
-.shot-frame {
-  padding: 10px;
-  border-radius: 16px;
-  background: var(--cream);
-  box-shadow:
-    0 30px 80px rgba(0, 0, 0, 0.36),
-    0 0 0 1px rgba(247, 241, 227, 0.06);
-  overflow: hidden;
-}
-
-.shot-frame img {
-  width: 100%;
-  height: auto;
-  border-radius: 8px;
-}
-
-.shot figcaption {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  padding-left: 2px;
-  color: rgba(247, 241, 227, 0.58);
-  font-family: var(--mono);
-  font-size: 0.68rem;
-  letter-spacing: 0.06em;
-}
-
-.shot-mark {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  background: var(--accent);
-}
-
-.shot-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 26px;
-}
-
-.chart-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 26px;
-}
-
-.shot-chart .shot-frame {
-  padding: 24px;
-  background: var(--paper-raised);
-}
-
-.shot-chart .shot-frame img {
-  border-radius: 0;
 }
 
 /* ---------------------------------------------------------------- scenes */
@@ -740,31 +675,11 @@ summary:focus-visible {
     font-size: clamp(2.9rem, 13vw, 4.6rem);
   }
 
-  .gallery {
-    padding: 52px 0 64px;
-  }
-
-  .gallery-inner {
-    width: calc(100% - 32px);
-    gap: 18px;
-  }
-
-  .shot-grid {
-    grid-template-columns: 1fr;
-    gap: 18px;
-  }
-
-  .shot-frame {
-    padding: 6px;
-    border-radius: 12px;
-  }
-
-  .chart-stack {
-    gap: 18px;
-  }
-
-  .shot-chart .shot-frame {
-    padding: 12px;
+  .hero-tagline {
+    max-width: 520px;
+    margin-top: 28px;
+    font-size: 0.94rem;
+    line-height: 1.85;
   }
 
   .scenes {
@@ -842,6 +757,12 @@ summary:focus-visible {
   .footer-links {
     flex-wrap: wrap;
     gap: 14px 18px;
+  }
+}
+
+@media (max-width: 520px) {
+  .hero-tagline-line {
+    display: inline;
   }
 }
 

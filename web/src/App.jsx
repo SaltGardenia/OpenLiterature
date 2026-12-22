@@ -2,18 +2,12 @@ import { Fragment } from 'react'
 import readme from '../../README.md?raw'
 import iconSvg from '../../assets/branding/icon.svg'
 import iconPng from '../../img/icon-256.png'
-import shotMain from '../../img/1.png'
-import shotGraph from '../../img/2.1.png'
-import shotPaper from '../../img/2.2.png'
-import shotTemplates from '../../img/2.3.png'
-import shotPrompts from '../../img/2.4.png'
-import shotMemory from '../../img/3.png'
-import shotDisk from '../../img/4.png'
 import badgeWindows from '../../img/badge-windows.svg'
 import badgeMacos from '../../img/badge-macos.svg'
 import badgeLinux from '../../img/badge-linux.svg'
 import badgeLicense from '../../img/badge-license.svg'
 import badgeRust from '../../img/badge-rust.svg'
+import Demo from './Demo'
 
 const REPO = 'https://github.com/SaltGardenia/OpenLiterature'
 const LATEST = `${REPO}/releases/latest`
@@ -31,54 +25,6 @@ const metaBadges = [
     href: `${REPO}/blob/dev/LICENSE`,
   },
   { src: badgeRust, alt: 'Built with Rust 2024' },
-]
-
-const shots = [
-  {
-    src: shotMain,
-    alt: 'OpenLiterature 主界面',
-    width: 2240,
-    height: 1260,
-    layout: 'full',
-  },
-  {
-    src: shotGraph,
-    alt: '关系图',
-    width: 2240,
-    height: 1260,
-  },
-  {
-    src: shotPaper,
-    alt: '论文条目页',
-    width: 2240,
-    height: 1260,
-  },
-  {
-    src: shotTemplates,
-    alt: '模板管理',
-    width: 2240,
-    height: 1260,
-  },
-  {
-    src: shotPrompts,
-    alt: '提示词卡片',
-    width: 2240,
-    height: 1260,
-  },
-  {
-    src: shotMemory,
-    alt: 'OpenLiterature 与 Zotero 内存占用对比',
-    width: 3173,
-    height: 1055,
-    layout: 'chart',
-  },
-  {
-    src: shotDisk,
-    alt: 'OpenLiterature 与 Zotero 磁盘占用对比',
-    width: 2380,
-    height: 978,
-    layout: 'chart',
-  },
 ]
 
 function parseScenes(raw) {
@@ -115,6 +61,24 @@ function parseScenes(raw) {
 }
 
 const { intro, sections } = parseScenes(readme)
+
+function parseTagline(raw) {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  const tagline = []
+
+  for (const line of lines) {
+    if (line.startsWith('### ')) break
+
+    const match = line.match(/^>\s?(.*)$/)
+    if (match && match[1].trim()) {
+      tagline.push(match[1].trim())
+    }
+  }
+
+  return tagline
+}
+
+const tagline = parseTagline(readme)
 
 function InlineText({ text }) {
   return text.split(/(`[^`]+`)/g).map((part, index) => {
@@ -186,51 +150,16 @@ function Hero() {
           ),
         )}
       </div>
-    </section>
-  )
-}
 
-function Screenshot({ shot }) {
-  return (
-    <figure className={`shot shot-${shot.layout || 'grid'}`}>
-      <div className="shot-frame">
-        <img
-          src={shot.src}
-          alt={shot.alt}
-          width={shot.width}
-          height={shot.height}
-          loading={shot.layout === 'full' ? 'eager' : 'lazy'}
-          decoding="async"
-        />
-      </div>
-      <figcaption>
-        <span className="shot-mark" aria-hidden="true" />
-        {shot.alt}
-      </figcaption>
-    </figure>
-  )
-}
-
-function Gallery() {
-  const main = shots[0]
-  const grid = shots.slice(1, 5)
-  const charts = shots.slice(5)
-
-  return (
-    <section className="gallery" id="screens" aria-label="界面截图">
-      <div className="gallery-inner">
-        <Screenshot shot={main} />
-        <div className="shot-grid">
-          {grid.map((shot) => (
-            <Screenshot key={shot.src} shot={shot} />
+      {tagline.length > 0 && (
+        <p className="hero-tagline">
+          {tagline.map((line) => (
+            <span className="hero-tagline-line" key={line}>
+              {line}
+            </span>
           ))}
-        </div>
-        <div className="chart-stack">
-          {charts.map((shot) => (
-            <Screenshot key={shot.src} shot={shot} />
-          ))}
-        </div>
-      </div>
+        </p>
+      )}
     </section>
   )
 }
@@ -357,7 +286,7 @@ export default function App() {
       <SiteHeader />
       <main>
         <Hero />
-        <Gallery />
+        <Demo />
         <Scenes />
         <Download />
       </main>
