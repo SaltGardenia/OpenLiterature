@@ -33,7 +33,7 @@ use crate::{
     ui::{self, text_input::TextInput},
 };
 
-const DEFAULT_CONTEXT_LIMIT: u64 = 96_000;
+const DEFAULT_CONTEXT_LIMIT: u64 = 500_000;
 const COMPACT_KEEP_TAIL: usize = 8;
 const COMPACT_KEEP_USERS: usize = 2;
 const COMPACT_MIN_MESSAGES: usize = 10;
