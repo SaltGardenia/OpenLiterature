@@ -9,11 +9,12 @@ DEB="$ROOT/dist/OpenLiterature-linux-x64.deb"
 TARBALL="$ROOT/dist/OpenLiterature-linux-x64.tar.gz"
 
 rm -rf "$PKG_ROOT"
-mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/scalable/apps" "$ROOT/dist"
+mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/scalable/apps" "$PKG/usr/share/icons/hicolor/256x256/apps" "$ROOT/dist"
 cp "$ROOT/target/release/openliterature" "$PKG/usr/bin/openliterature"
 chmod 755 "$PKG/usr/bin/openliterature"
 cp "$ROOT/packaging/linux/openliterature.desktop" "$PKG/usr/share/applications/openliterature.desktop"
 cp "$ROOT/assets/branding/icon.svg" "$PKG/usr/share/icons/hicolor/scalable/apps/openliterature.svg"
+cp "$ROOT/assets/branding/icon-256.png" "$PKG/usr/share/icons/hicolor/256x256/apps/openliterature.png"
 
 cat > "$PKG/DEBIAN/control" <<CONTROL
 Package: openliterature
