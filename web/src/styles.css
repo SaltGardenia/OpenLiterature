@@ -269,6 +269,22 @@ summary:focus-visible {
   opacity: 0.94;
 }
 
+.hero-tagline {
+  max-width: 640px;
+  margin: 36px auto 0;
+  color: var(--ink-soft);
+  font-family: var(--serif);
+  font-size: 1rem;
+  line-height: 1.95;
+  letter-spacing: 0.01em;
+  text-wrap: pretty;
+}
+
+.hero-tagline-line {
+  display: block;
+  text-wrap: balance;
+}
+
 .badge-row a,
 .badge-row > img {
   display: block;
@@ -659,6 +675,13 @@ summary:focus-visible {
     font-size: clamp(2.9rem, 13vw, 4.6rem);
   }
 
+  .hero-tagline {
+    max-width: 520px;
+    margin-top: 28px;
+    font-size: 0.94rem;
+    line-height: 1.85;
+  }
+
   .scenes {
     padding: 64px 0 72px;
   }
@@ -734,6 +757,12 @@ summary:focus-visible {
   .footer-links {
     flex-wrap: wrap;
     gap: 14px 18px;
+  }
+}
+
+@media (max-width: 520px) {
+  .hero-tagline-line {
+    display: inline;
   }
 }
 

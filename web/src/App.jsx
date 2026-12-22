@@ -62,6 +62,24 @@ function parseScenes(raw) {
 
 const { intro, sections } = parseScenes(readme)
 
+function parseTagline(raw) {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  const tagline = []
+
+  for (const line of lines) {
+    if (line.startsWith('### ')) break
+
+    const match = line.match(/^>\s?(.*)$/)
+    if (match && match[1].trim()) {
+      tagline.push(match[1].trim())
+    }
+  }
+
+  return tagline
+}
+
+const tagline = parseTagline(readme)
+
 function InlineText({ text }) {
   return text.split(/(`[^`]+`)/g).map((part, index) => {
     if (part.startsWith('`') && part.endsWith('`')) {
@@ -132,6 +150,16 @@ function Hero() {
           ),
         )}
       </div>
+
+      {tagline.length > 0 && (
+        <p className="hero-tagline">
+          {tagline.map((line) => (
+            <span className="hero-tagline-line" key={line}>
+              {line}
+            </span>
+          ))}
+        </p>
+      )}
     </section>
   )
 }
