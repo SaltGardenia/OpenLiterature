@@ -5,7 +5,7 @@
 //! in `~/.zcode/v2/provider_config.json`, which is how the `mavis` model route
 //! becomes available without copying secrets into the source tree.
 
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,10 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub api_key: String,
     pub models: Vec<String>,
+    /// Optional per-model context window in tokens. Values below 1k are
+    /// treated as unset so an accidental zero cannot disable compaction.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_limits: BTreeMap<String, u64>,
     pub enabled: bool,
 }
 
@@ -29,6 +33,7 @@ impl Default for ProviderConfig {
             base_url: String::new(),
             api_key: String::new(),
             models: Vec::new(),
+            context_limits: BTreeMap::new(),
             enabled: true,
         }
     }
@@ -42,6 +47,23 @@ impl ProviderConfig {
         } else {
             format!("{base}/chat/completions")
         }
+    }
+
+    pub fn context_limit_for(&self, model: &str) -> Option<u64> {
+        self.context_limits
+            .get(model)
+            .copied()
+            .filter(|limit| *limit >= 1_000)
+    }
+
+    pub fn set_context_limit(&mut self, model: &str, limit: u64) {
+        if limit >= 1_000 {
+            self.context_limits.insert(model.to_string(), limit);
+        }
+    }
+
+    pub fn clear_context_limit(&mut self, model: &str) {
+        self.context_limits.remove(model);
     }
 }
 
@@ -97,6 +119,11 @@ impl AgentConfig {
             .filter(|model| provider.models.iter().any(|candidate| candidate == model))
             .or_else(|| provider.models.first().cloned())?;
         Some((provider, model))
+    }
+
+    pub fn active_context_limit(&self) -> Option<u64> {
+        let (provider, model) = self.active_route()?;
+        provider.context_limit_for(&model)
     }
 
     pub fn ensure_active(&mut self) {
@@ -313,6 +340,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             base_url,
             api_key,
             models,
+            context_limits: BTreeMap::new(),
             enabled: true,
         });
     }
@@ -425,6 +453,7 @@ mod tests {
                 base_url: "https://example.com/v1".into(),
                 api_key: String::new(),
                 models: vec!["a".into(), "b".into()],
+                context_limits: BTreeMap::new(),
                 enabled: true,
             }],
             active_provider: Some("p".into()),
@@ -438,6 +467,83 @@ mod tests {
     }
 
     #[test]
+    fn context_limits_are_per_model_and_ignore_invalid_values() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["a".into(), "b".into()],
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        provider.set_context_limit("a", 128_000);
+        assert_eq!(provider.context_limit_for("a"), Some(128_000));
+        assert_eq!(provider.context_limit_for("b"), None);
+        provider.context_limits.insert("b".into(), 500);
+        assert_eq!(provider.context_limit_for("b"), None);
+        provider.clear_context_limit("a");
+        assert_eq!(provider.context_limit_for("a"), None);
+    }
+
+    #[test]
+    fn older_provider_json_without_context_limits_still_loads() {
+        let provider: ProviderConfig = serde_json::from_value(json!({
+            "id": "p",
+            "name": "P",
+            "base_url": "https://example.com/v1",
+            "api_key": "",
+            "models": ["a"],
+            "enabled": true
+        }))
+        .unwrap();
+        assert!(provider.context_limits.is_empty());
+        assert_eq!(provider.context_limit_for("a"), None);
+    }
+
+    #[test]
+    fn context_limits_serialize_only_when_configured() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["a".into()],
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        let empty = serde_json::to_value(&provider).unwrap();
+        assert!(empty.get("context_limits").is_none());
+        provider.set_context_limit("a", 128_000);
+        let saved = serde_json::to_value(&provider).unwrap();
+        assert_eq!(saved["context_limits"]["a"], 128_000);
+    }
+
+    #[test]
+    fn active_context_limit_follows_the_selected_model() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["a".into(), "b".into()],
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        provider.set_context_limit("a", 32_000);
+        provider.set_context_limit("b", 128_000);
+        let mut config = AgentConfig {
+            providers: vec![provider],
+            active_provider: Some("p".into()),
+            active_model: Some("b".into()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(config.active_context_limit(), Some(128_000));
+        config.set_active("p", "a");
+        assert_eq!(config.active_context_limit(), Some(32_000));
+    }
+
+    #[test]
     fn importing_twice_updates_instead_of_duplicating() {
         let incoming = ProviderConfig {
             id: "zcode-new-provider-3".into(),
@@ -445,6 +551,7 @@ mod tests {
             base_url: "http://127.0.0.1:4605/v1/".into(),
             api_key: "secret".into(),
             models: vec!["deepseek-v4-1-flash-261017".into()],
+            context_limits: BTreeMap::new(),
             enabled: true,
         };
         let mut config = AgentConfig::default();

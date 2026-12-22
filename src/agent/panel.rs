@@ -103,6 +103,13 @@ struct ProviderForm {
     error: Option<String>,
 }
 
+struct ContextLimitForm {
+    provider_id: String,
+    model: String,
+    input: gpui::Entity<TextInput>,
+    error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct CompactionPlan {
     keep_head: Vec<ChatMessage>,
@@ -156,6 +163,7 @@ pub struct AgentPanel {
     expanded_reasoning: HashSet<u64>,
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
+    context_limit_form: Option<ContextLimitForm>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
     next_entry_id: u64,
@@ -231,6 +239,7 @@ impl AgentPanel {
             expanded_reasoning: HashSet::new(),
             expanded_tools: HashSet::new(),
             provider_form: None,
+            context_limit_form: None,
             settings_error: None,
             settings_notice: None,
             next_entry_id: 1,
@@ -384,7 +393,7 @@ impl AgentPanel {
     }
 
     fn needs_compaction(&self) -> bool {
-        self.context_tokens >= context_limit()
+        self.context_tokens >= compact_trigger(context_limit(&self.config))
             && self.context_tokens > self.compaction_cooldown
             && plan_compaction(&self.messages).is_some()
     }
@@ -432,7 +441,8 @@ impl AgentPanel {
         self.messages = compacted_messages(&spec.plan, &summary);
         let new_tokens = estimate_messages_tokens(&self.messages);
         self.context_tokens = new_tokens;
-        self.compaction_cooldown = new_tokens.saturating_add(4_000);
+        let cooldown = (context_limit(&self.config) / 20).clamp(1_000, 4_000);
+        self.compaction_cooldown = new_tokens.saturating_add(cooldown);
         self.status = tr!("上下文已压缩", "Context compacted").to_string();
         self.push_notice(
             format!(
@@ -451,7 +461,8 @@ impl AgentPanel {
     }
 
     fn fail_compaction(&mut self, message: String, cx: &mut Context<Self>) {
-        self.compaction_cooldown = self.context_tokens.saturating_add(10_000);
+        let backoff = (context_limit(&self.config) / 10).clamp(1_000, 10_000);
+        self.compaction_cooldown = self.context_tokens.saturating_add(backoff);
         self.status = tr!("上下文压缩失败", "Context compaction failed").to_string();
         self.push_notice(
             format!(
@@ -1033,6 +1044,7 @@ impl AgentPanel {
 
     fn open_provider_form(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         self.model_menu = false;
+        self.context_limit_form = None;
         self.settings_error = None;
         let provider = index.and_then(|index| self.config.providers.get(index));
         let (name, base_url, models) = provider
@@ -1129,6 +1141,9 @@ impl AgentPanel {
                     provider.api_key = api_key;
                 }
                 provider.models = models;
+                provider
+                    .context_limits
+                    .retain(|model, _| provider.models.contains(model));
                 provider.enabled = true;
             }
         } else {
@@ -1139,6 +1154,7 @@ impl AgentPanel {
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key,
                 models,
+                context_limits: Default::default(),
                 enabled: true,
             });
         }
@@ -1171,6 +1187,13 @@ impl AgentPanel {
         };
         let id = provider.id.clone();
         self.config.remove_provider(&id);
+        if self
+            .context_limit_form
+            .as_ref()
+            .is_some_and(|form| form.provider_id == id)
+        {
+            self.context_limit_form = None;
+        }
         if let Err(error) = config::save_agent(&self.config) {
             self.settings_error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
         } else {
@@ -1214,8 +1237,112 @@ impl AgentPanel {
         if let Err(error) = config::save_agent(&self.config) {
             self.error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
         }
+        self.context_limit_form = None;
         self.model_menu = false;
         self.status = tr!("就绪", "Ready").to_string();
+        cx.notify();
+    }
+
+    fn open_context_limit_form(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
+        let Some(provider) = self
+            .config
+            .providers
+            .iter()
+            .find(|provider| provider.id == provider_id)
+        else {
+            return;
+        };
+        let limit = provider
+            .context_limit_for(model)
+            .unwrap_or(DEFAULT_CONTEXT_LIMIT);
+        let input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("如 128000 或 128k", "e.g. 128000 or 128k"),
+                limit.to_string(),
+                cx,
+            )
+        });
+        self.provider_form = None;
+        self.context_limit_form = Some(ContextLimitForm {
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn save_context_limit_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.context_limit_form else {
+            return;
+        };
+        let provider_id = form.provider_id.clone();
+        let model = form.model.clone();
+        let raw = form.input.read(cx).content().to_string();
+        let limit = match parse_context_limit(&raw) {
+            Ok(limit) => limit,
+            Err(message) => {
+                if let Some(form) = &mut self.context_limit_form {
+                    form.error = Some(message);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(provider) = self
+            .config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == provider_id)
+        else {
+            return;
+        };
+        provider.set_context_limit(&model, limit);
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.context_limit_form = None;
+                self.settings_error = None;
+                self.settings_notice = Some(format!(
+                    "{} {} · {} tokens",
+                    tr!("上下文长度已更新", "Context window updated"),
+                    model,
+                    format_tokens(limit)
+                ));
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.context_limit_form {
+                    form.error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_context_limit(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
+        if let Some(provider) = self
+            .config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == provider_id)
+        {
+            provider.clear_context_limit(model);
+        }
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.context_limit_form = None;
+                self.settings_error = None;
+                self.settings_notice = Some(format!(
+                    "{} {} · {} tokens",
+                    tr!("已恢复默认上下文长度", "Restored default context window"),
+                    model,
+                    format_tokens(DEFAULT_CONTEXT_LIMIT)
+                ));
+            }
+            Err(error) => {
+                self.settings_error =
+                    Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+            }
+        }
         cx.notify();
     }
 
@@ -2051,21 +2178,27 @@ impl AgentPanel {
                     .child(div().flex_1())
                     .child({
                         let ctx = self.context_tokens;
-                        let limit = context_limit();
+                        let limit = context_limit(&self.config);
+                        let trigger = compact_trigger(limit);
                         let hint = format!(
-                            "{}\n{}\n{}",
+                            "{}\n{}\n{}\n{}",
                             format!(
                                 "{} {} tokens",
                                 tr!("当前上下文约", "Current context:"),
                                 format_tokens(ctx)
                             ),
                             format!(
+                                "{} {} tokens",
+                                tr!("模型上下文窗口", "Model context window:"),
+                                format_tokens(limit)
+                            ),
+                            format!(
                                 "{}{} tokens {}",
                                 tr!("达到 ", "Auto-compaction at "),
-                                format_tokens(limit),
+                                format_tokens(trigger),
                                 tr!(
-                                    "时自动压缩较早的消息与工具结果。",
-                                    "– older messages and tool results are compacted automatically."
+                                    "（窗口的 90%）时自动压缩较早的消息与工具结果。",
+                                    "(90% of the window) – older messages and tool results are compacted automatically."
                                 )
                             ),
                             format!(
@@ -2078,14 +2211,18 @@ impl AgentPanel {
                             .id("agent-context-meter")
                             .text_size(px(8.))
                             .font_family(theme::MONO)
-                            .text_color(rgb(if ctx >= limit {
+                            .text_color(rgb(if ctx >= trigger {
                                 theme::colors().yellow
                             } else {
                                 theme::colors().faint
                             }))
                             .tooltip(ui::tooltip(hint))
                             .child(if ctx > 0 {
-                                format!("ctx {}", format_tokens(ctx))
+                                format!(
+                                    "ctx {}/{}",
+                                    format_tokens(ctx),
+                                    format_tokens(limit)
+                                )
                             } else {
                                 String::new()
                             })
@@ -2622,6 +2759,13 @@ impl AgentPanel {
                     }
                     card = card.child(models);
                 }
+                if provider_active {
+                    if let Some(model) = active_model.as_deref() {
+                        if provider.models.iter().any(|candidate| candidate == model) {
+                            card = card.child(self.context_limit_row(provider, model, cx));
+                        }
+                    }
+                }
                 section = section.child(card);
             }
             section = section.child(
@@ -2694,12 +2838,14 @@ impl AgentPanel {
                         .line_height(px(15.))
                         .text_color(rgb(theme::colors().muted))
                         .child(format!(
-                            "{} {} tokens {}",
-                            tr!("对话接近", "Compaction runs near"),
-                            format_tokens(context_limit()),
+                            "{} {} tokens{} {} tokens {}",
+                            tr!("当前模型窗口", "Model window:"),
+                            format_tokens(context_limit(&self.config)),
+                            tr!("；约", ". Compaction near"),
+                            format_tokens(compact_trigger(context_limit(&self.config))),
                             tr!(
-                                "时会自动压缩较早的消息与工具结果，保留任务目标、关键条目 ID、最近对话和压缩摘要；聊天记录仍可在侧栏中查看。",
-                                "tokens: older messages and tool results are compacted automatically, keeping goals, key item IDs, recent turns and a summary. The visible transcript stays in the sidebar."
+                                "tokens 时自动压缩较早的消息与工具结果，保留任务目标、关键条目 ID、最近对话和压缩摘要。各模型的窗口可在上方模型处单独设置。",
+                                "tokens: older messages and tool results are compacted automatically, keeping goals, key item IDs, recent turns and a summary. Set each model's window above."
                             )
                         )),
                 ),
@@ -2721,6 +2867,222 @@ impl AgentPanel {
             );
         }
         section.into_any_element()
+    }
+
+    fn context_limit_row(
+        &self,
+        provider: &config::ProviderConfig,
+        model: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let provider_id = provider.id.clone();
+        let model_name = model.to_string();
+        let custom = provider.context_limit_for(model);
+        let limit = custom.unwrap_or(DEFAULT_CONTEXT_LIMIT);
+        let trigger = compact_trigger(limit);
+        let editing = self
+            .context_limit_form
+            .as_ref()
+            .filter(|form| form.provider_id == provider_id && form.model == model_name);
+        if let Some(form) = editing {
+            let mut editor = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt(px(2.))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!("上下文长度（tokens）", "CONTEXT WINDOW (TOKENS)")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .h(px(27.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .bg(rgb(theme::colors().bg))
+                                .border_1()
+                                .border_color(rgb(theme::colors().accent))
+                                .capture_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, _, cx| {
+                                        match event.keystroke.key.as_str() {
+                                            "enter" => {
+                                                this.save_context_limit_form(cx);
+                                                cx.stop_propagation();
+                                            }
+                                            "escape" => {
+                                                this.context_limit_form = None;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }
+                                            _ => {}
+                                        }
+                                    },
+                                ))
+                                .child(form.input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("agent-context-save")
+                                .h(px(27.))
+                                .px(px(9.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgb(theme::colors().accent))
+                                .cursor_pointer()
+                                .hover(|style| style.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_context_limit_form(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(theme::semibold())
+                                        .text_color(rgb(theme::colors().bg))
+                                        .child(tr!("保存", "Save")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("agent-context-cancel")
+                                .h(px(27.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(theme::colors().border))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_limit_form = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(tr!("取消", "Cancel")),
+                                ),
+                        )
+                        .when(custom.is_some(), |row| {
+                            row.child(
+                                div()
+                                    .id("agent-context-reset")
+                                    .h(px(27.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener({
+                                        let provider_id = provider_id.clone();
+                                        let model_name = model_name.clone();
+                                        move |this, _, _, cx| {
+                                            this.clear_context_limit(&provider_id, &model_name, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(tr!("恢复默认", "Reset")),
+                                    ),
+                            )
+                        }),
+                );
+            if let Some(error) = &form.error {
+                editor = editor.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::colors().red))
+                        .child(error.clone()),
+                );
+            }
+            return editor;
+        }
+
+        let edit_provider = provider_id.clone();
+        let edit_model = model_name.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("clock", 10., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("上下文长度", "CONTEXT WINDOW")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().text))
+                            .child(format!("{} tokens", format_tokens(limit))),
+                    )
+                    .when(custom.is_none(), |row| {
+                        row.child(ui::chip(tr!("默认", "DEFAULT"), theme::colors().faint))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("agent-context-edit-{}-{model}", provider.id).into(),
+                            ))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!(
+                                "自定义该模型的上下文长度",
+                                "Set this model's context window"
+                            )))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_context_limit_form(&edit_provider, &edit_model, cx);
+                            }))
+                            .child(ui::icon("pencil", 9., theme::colors().muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .line_height(px(12.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format!(
+                        "{} {} tokens {}",
+                        tr!("约", "About"),
+                        format_tokens(trigger),
+                        tr!(
+                            "时自动压缩",
+                            "before the window fills; compaction runs automatically"
+                        )
+                    )),
+            )
     }
 
     fn provider_field(&self, label: &str, input: gpui::Entity<TextInput>) -> Div {
@@ -2851,12 +3213,62 @@ fn wrap_long_lines(text: &str, width: usize) -> String {
     output
 }
 
-fn context_limit() -> u64 {
+fn context_limit(agent_config: &config::AgentConfig) -> u64 {
     std::env::var("OPENLITERATURE_AGENT_COMPACT_TOKENS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value >= 500)
+        .or_else(|| agent_config.active_context_limit())
         .unwrap_or(DEFAULT_CONTEXT_LIMIT)
+}
+
+/// Compact before the configured window is completely full. Keeping a tenth
+/// of the window as headroom means the summary request plus the next assistant
+/// turn still fit even when tool results are large.
+fn compact_trigger(limit: u64) -> u64 {
+    limit.saturating_sub(limit / 10).max(500)
+}
+
+fn parse_context_limit(raw: &str) -> Result<u64, String> {
+    let text = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(',', "")
+        .replace('_', "")
+        .replace(' ', "");
+    if text.is_empty() {
+        return Err(tr!("请输入上下文长度", "Enter a context window").to_string());
+    }
+    let (digits, multiplier) = if let Some(digits) = text.strip_suffix('k') {
+        (digits, 1_000u64)
+    } else if let Some(digits) = text.strip_suffix('m') {
+        (digits, 1_000_000u64)
+    } else {
+        (text.as_str(), 1u64)
+    };
+    let value = digits.parse::<u64>().map_err(|_| {
+        tr!(
+            "上下文长度必须是整数，如 128000 或 128k",
+            "Context window must be an integer such as 128000 or 128k"
+        )
+        .to_string()
+    })?;
+    let value = value.saturating_mul(multiplier);
+    if value < 1_000 {
+        return Err(tr!(
+            "上下文长度至少为 1000 tokens",
+            "Context window must be at least 1000 tokens"
+        )
+        .to_string());
+    }
+    if value > 10_000_000 {
+        return Err(tr!(
+            "上下文长度不能超过 10,000,000 tokens",
+            "Context window cannot exceed 10,000,000 tokens"
+        )
+        .to_string());
+    }
+    Ok(value)
 }
 
 fn estimate_messages_tokens(messages: &[ChatMessage]) -> u64 {
@@ -3188,6 +3600,26 @@ mod tests {
                 assert!(available.contains(id), "orphan tool result {id}");
             }
         }
+    }
+
+    #[test]
+    fn parses_custom_context_window_values() {
+        assert_eq!(parse_context_limit("128000").unwrap(), 128_000);
+        assert_eq!(parse_context_limit("128k").unwrap(), 128_000);
+        assert_eq!(parse_context_limit("1M").unwrap(), 1_000_000);
+        assert_eq!(parse_context_limit("96,000").unwrap(), 96_000);
+        assert_eq!(parse_context_limit(" 32_000 ").unwrap(), 32_000);
+        assert!(parse_context_limit("999").is_err());
+        assert!(parse_context_limit("abc").is_err());
+        assert!(parse_context_limit("").is_err());
+    }
+
+    #[test]
+    fn compaction_triggers_before_the_window_fills() {
+        assert_eq!(compact_trigger(100_000), 90_000);
+        assert_eq!(compact_trigger(8_000), 7_200);
+        assert_eq!(compact_trigger(1_000), 900);
+        assert!(compact_trigger(500) >= 500);
     }
 
     #[test]
