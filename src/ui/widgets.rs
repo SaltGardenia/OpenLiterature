@@ -1,4 +1,6 @@
-use gpui::{AnyView, App, AppContext, Div, Render, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnyView, App, AppContext, Div, Render, SharedString, Window, div, prelude::*, px, rgb, rgba,
+};
 
 use crate::theme;
 
@@ -74,6 +76,23 @@ pub fn chip(text: &str, color: u32) -> Div {
         .bg(rgb(theme::colors().elevated))
         .border_1()
         .border_color(rgb(theme::colors().border))
+        .text_size(px(10.))
+        .text_color(rgb(color))
+        .child(text.to_string())
+}
+
+/// A tag chip with a stable per-tag tint. `color` is allocated by the caller
+/// from [`theme::TAG_PALETTE`] so no two visible tags share a color.
+pub fn tag_chip(text: &str, color: u32) -> Div {
+    div()
+        .h(px(20.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .bg(rgba((color << 8) | 0x18))
+        .border_1()
+        .border_color(rgba((color << 8) | 0x55))
         .text_size(px(10.))
         .text_color(rgb(color))
         .child(text.to_string())

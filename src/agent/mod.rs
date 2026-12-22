@@ -7,7 +7,7 @@ pub mod tools;
 
 use serde::{Deserialize, Serialize};
 
-pub use panel::{AgentEvent, AgentPanel};
+pub use panel::{AgentEvent, AgentPanel, ReferenceTarget};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolCall {

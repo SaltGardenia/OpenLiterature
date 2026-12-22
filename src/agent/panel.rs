@@ -20,7 +20,7 @@ use gpui::{
 };
 use gpui_component::{
     highlighter::HighlightTheme,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InlineToken, InputEvent, Textarea, TextareaState},
     text::{TextView, TextViewStyle},
 };
 
@@ -97,6 +97,23 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ReferenceTarget {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+impl ReferenceTarget {
+    fn token(&self) -> InlineToken {
+        let url = format!(
+            "ol://{}",
+            self.path.display().to_string().replace('\\', "/")
+        );
+        InlineToken::new("reference", url).with_label(self.name.clone())
+    }
+}
+
 struct ProviderForm {
     editing: Option<usize>,
     name: gpui::Entity<TextInput>,
@@ -167,6 +184,9 @@ pub struct AgentPanel {
     /// Window-space bounds of the composer's model pill. The menu attaches to
     /// this instead of floating at a fixed corner of the sidebar.
     model_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Files and folders selected in the library tree, offered as inline
+    /// references in the composer.
+    references: Vec<ReferenceTarget>,
     expanded_reasoning: HashSet<u64>,
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
@@ -244,6 +264,7 @@ impl AgentPanel {
             steps: 0,
             model_menu: false,
             model_button_bounds: Rc::new(Cell::new(None)),
+            references: Vec::new(),
             expanded_reasoning: HashSet::new(),
             expanded_tools: HashSet::new(),
             provider_form: None,
@@ -254,6 +275,39 @@ impl AgentPanel {
             last_scroll: Instant::now(),
             pending_submit: false,
         }
+    }
+
+    /// Offer the current library-tree selection as inline references above the
+    /// composer. The selected paths stay hidden behind their display names.
+    pub fn set_references(&mut self, references: Vec<ReferenceTarget>, cx: &mut Context<Self>) {
+        if self.references.len() == references.len()
+            && self
+                .references
+                .iter()
+                .zip(&references)
+                .all(|(left, right)| left.path == right.path && left.name == right.name)
+        {
+            return;
+        }
+        self.references = references;
+        cx.notify();
+    }
+
+    fn insert_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.references.is_empty() {
+            return;
+        }
+        let references = self.references.clone();
+        self.input.update(cx, |input, cx| {
+            for reference in &references {
+                let _ = input.replace_with_token(reference.token(), window, cx);
+                input.insert(" ", window, cx);
+            }
+        });
+        self.references.clear();
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
     }
 
     /// Update the ambient library context. Returns true when something that the
@@ -2082,6 +2136,85 @@ impl AgentPanel {
         list
     }
 
+    fn reference_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.references.is_empty() {
+            return div();
+        }
+        let label = if self.references.len() == 1 {
+            self.references[0].name.clone()
+        } else {
+            format!("{} {}", self.references.len(), tr!("个条目", "items"))
+        };
+        let is_dir = self.references.len() == 1 && self.references[0].is_dir;
+        div()
+            .mx(px(10.))
+            .mb(px(6.))
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().selection))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .child(ui::icon(
+                if is_dir { "folder" } else { "file-text" },
+                11.,
+                theme::colors().accent,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().text))
+                    .child(format!(
+                        "{}「{label}」",
+                        tr!("插入到对话", "Insert into chat")
+                    )),
+            )
+            .child(
+                div()
+                    .id("agent-insert-references")
+                    .h(px(22.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_references(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("插入", "Insert")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("agent-clear-reference")
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.references.clear();
+                        cx.notify();
+                    }))
+                    .child(ui::icon("x", 8., theme::colors().faint)),
+            )
+    }
+
     fn composer(&mut self, cx: &mut Context<Self>) -> Div {
         let running = self.running;
         let has_text = !self.input.read(cx).value().trim().is_empty();
@@ -2156,7 +2289,15 @@ impl AgentPanel {
                             .w_full()
                             .p(px(0.))
                             .text_size(px(11.5))
-                            .line_height(px(18.)),
+                            .line_height(px(18.))
+                            .token(|context, _, _| {
+                                div()
+                                    .px(px(3.))
+                                    .rounded(px(3.))
+                                    .bg(rgba((theme::colors().accent << 8) | 0x24))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(context.token().label().clone())
+                            }),
                     ),
             )
             .child(
@@ -3307,6 +3448,7 @@ impl Render for AgentPanel {
             .border_color(rgb(theme::colors().border))
             .child(self.header(cx))
             .child(self.transcript(cx))
+            .child(self.reference_bar(cx))
             .child(self.composer(cx));
         if menu_open {
             panel = panel.child(self.model_menu(cx));
