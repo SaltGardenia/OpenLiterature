@@ -23,6 +23,7 @@ pub struct ColumnPref {
 pub struct Config {
     pub library_root: Option<PathBuf>,
     pub overview_columns: Vec<ColumnPref>,
+    pub agent: crate::agent::config::AgentConfig,
 }
 
 pub fn config_path() -> PathBuf {
@@ -49,6 +50,12 @@ pub fn save_library_root(root: &Path) -> Result<()> {
 pub fn save_overview_columns(columns: Vec<ColumnPref>) -> Result<()> {
     let mut config = load();
     config.overview_columns = columns;
+    save(&config)
+}
+
+pub fn save_agent(agent: &crate::agent::config::AgentConfig) -> Result<()> {
+    let mut config = load();
+    config.agent = agent.clone();
     save(&config)
 }
 

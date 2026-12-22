@@ -7,6 +7,7 @@ license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
 dirs = "6"
 env_logger = "0.11"
 hayro = "0.10"

@@ -16,6 +16,7 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_platform::application;
 
 use crate::{
+    agent::{AgentEvent, AgentPanel},
     assets, config,
     data::{
         self, library_db, meta,
@@ -144,8 +145,9 @@ pub fn run() {
                     window.resize(size(px(width), px(height)));
                 }
                 apply_windows_titlebar_theme(window);
-                let view =
-                    cx.new(|cx| OpenLiterature::new(loaded_data, view_startup, default_root, cx));
+                let view = cx.new(|cx| {
+                    OpenLiterature::new(loaded_data, view_startup, default_root, window, cx)
+                });
                 let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
                 view
@@ -611,6 +613,8 @@ struct OpenLiterature {
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
     tag_filter: HashSet<String>,
+    agent: Entity<AgentPanel>,
+    pending_open_settings: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,10 +737,10 @@ const COMMANDS: &[Command] = &[
         action: CommandAction::ToggleSidebar,
     },
     Command {
-        name_zh: "显示或隐藏 AI 对话",
-        name_en: "Toggle AI Chat",
-        detail_zh: "显示或隐藏右侧 AI 对话面板",
-        detail_en: "Show or hide the AI chat panel",
+        name_zh: "显示或隐藏 Agent 侧边栏",
+        name_en: "Toggle Agent Sidebar",
+        detail_zh: "显示或隐藏右侧文献整理 agent",
+        detail_en: "Show or hide the literature agent sidebar",
         shortcut: "Ctrl Alt B",
         action: CommandAction::ToggleDetails,
     },
@@ -827,6 +831,7 @@ impl OpenLiterature {
         loaded: Option<data::LoadedLibrary>,
         startup: StartupOptions,
         default_root: PathBuf,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let onboarding = loaded.is_none();
@@ -865,6 +870,42 @@ impl OpenLiterature {
                 cx,
             )
         });
+        let selected_meta = selected.and_then(|id| {
+            loaded
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| (item.id, item.title.clone()))
+        });
+        let agent = cx.new(|cx| {
+            AgentPanel::new(
+                library_root.clone(),
+                selected_meta,
+                loaded.library.items.len(),
+                loaded
+                    .library
+                    .tags
+                    .iter()
+                    .map(|tag| tag.name.clone())
+                    .collect(),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
+            AgentEvent::LibraryChanged => this.reload_silent(cx),
+            AgentEvent::OpenItem(id) => this.open_item_tab(*id, cx),
+            AgentEvent::OpenSettings => {
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::CloseSidebar => {
+                this.show_details = false;
+                cx.notify();
+            }
+        })
+        .detach();
         let tabs = vec![Tab {
             id: 1,
             kind: PageKind::Library,
@@ -957,6 +998,8 @@ impl OpenLiterature {
             columns_menu: None,
             tag_menu: None,
             tag_filter: HashSet::new(),
+            agent,
+            pending_open_settings: false,
         }
     }
 
@@ -2106,6 +2149,24 @@ impl OpenLiterature {
             },
             cx,
         );
+    }
+
+    /// Refresh the in-memory library after an agent mutation without replacing
+    /// the status line the agent is using for progress.
+    fn reload_silent(&mut self, cx: &mut Context<Self>) {
+        let loaded = if self.startup.demo {
+            data::load(None, true)
+        } else {
+            data::load(Some(&self.library_root), false)
+        };
+        self.library = loaded.library;
+        self.notice = loaded.notice;
+        if let ViewFilter::Collection(id) = self.filter {
+            if self.library.collection(id).is_none() {
+                self.filter = ViewFilter::All;
+            }
+        }
+        self.refilter(cx);
     }
 
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -3719,8 +3780,29 @@ impl Render for OpenLiterature {
         if self.onboarding {
             return self.render_onboarding(window, cx).into_any_element();
         }
+        if self.pending_open_settings {
+            self.pending_open_settings = false;
+            self.open_settings(window, cx);
+        }
         if let Some(path) = self.pending_graph_note.take() {
             self.open_graph_note(path, window, cx);
+        }
+        let selected_meta = self
+            .selected_item()
+            .map(|item| (item.id, item.title.clone()));
+        let tags = self
+            .library
+            .tags
+            .iter()
+            .map(|tag| tag.name.clone())
+            .collect();
+        let library_items = self.library.items.len();
+        let library_root = self.library_root.clone();
+        let context_changed = self.agent.update(cx, |agent, cx| {
+            agent.set_context(&library_root, selected_meta, library_items, tags, cx)
+        });
+        if context_changed {
+            cx.notify();
         }
         let mut body = div()
             .flex()
@@ -3733,7 +3815,7 @@ impl Render for OpenLiterature {
         }
         body = body.child(self.render_workspace(window, cx));
         if self.show_details {
-            body = body.child(self.render_ai_panel(cx));
+            body = body.child(self.agent.clone());
         }
 
         let mut root = div()
@@ -7376,158 +7458,6 @@ impl OpenLiterature {
         page.into_any_element()
     }
 
-    fn render_ai_panel(&self, cx: &mut Context<Self>) -> Div {
-        let context_title = self.active_tab.and_then(|active| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == active)
-                .and_then(|tab| match tab.kind {
-                    PageKind::Item(item_id) => self
-                        .library
-                        .items
-                        .iter()
-                        .find(|item| item.id == item_id)
-                        .map(|item| item.title.clone()),
-                    _ => None,
-                })
-        });
-
-        let mut panel = div()
-            .w(px(380.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::colors().panel))
-            .border_l_1()
-            .border_color(rgb(theme::colors().border))
-            .child(
-                div()
-                    .h(theme::TAB_BAR_H)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(rgb(theme::colors().border))
-                    .child(ui::icon("sparkles", 13., theme::colors().accent))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("AI 对话", "AI CHAT")),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("close-ai-panel")
-                            .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!("关闭右侧边栏", "Close right sidebar")))
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_details = false;
-                                cx.notify();
-                            }))
-                            .child(ui::icon("x", 11., theme::colors().muted)),
-                    ),
-            );
-
-        if let Some(title) = context_title {
-            panel = panel.child(
-                div()
-                    .mx(px(12.))
-                    .mt(px(10.))
-                    .px(px(9.))
-                    .py(px(6.))
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(ui::icon("book-open", 11., theme::colors().faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(title),
-                    ),
-            );
-        }
-
-        panel
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .px(px(26.))
-                    .child(
-                        div()
-                            .size(px(46.))
-                            .rounded(px(12.))
-                            .bg(rgb(theme::colors().panel_alt))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(ui::icon("sparkles", 22., theme::colors().accent)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("AI 助手即将上线", "AI assistant coming soon")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
-                            .text_color(rgb(theme::colors().muted))
-                            .text_center()
-                            .child(tr!(
-                                "之后可以围绕当前条目提问、总结全文、提取公式与生成笔记。",
-                                "Soon you can ask about the current item, summarize papers, extract equations and generate notes."
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .m(px(12.))
-                    .h(px(38.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .child(ui::icon("sparkles", 12., theme::colors().faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::colors().faint))
-                            .child(tr!("向 AI 提问…", "Ask AI…")),
-                    )
-                    .child(ui::icon("arrow-up", 12., theme::colors().faint)),
-            )
-    }
-
     fn render_search_menu(&self, cx: &mut Context<Self>) -> Div {
         let mut panel = div()
             .relative()
@@ -8644,6 +8574,7 @@ impl OpenLiterature {
             .id("settings-panel")
             .w_full()
             .max_w(px(760.))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().elevated))
@@ -8870,6 +8801,11 @@ impl OpenLiterature {
                                 "每篇文献都保存在独立文件夹中：paper.pdf、notes.md、images/ 与 metadata.json。",
                                 "Every paper lives in its own folder: paper.pdf, notes.md, images/ and metadata.json."
                             )),
+                    )
+                    .child(ui::divider())
+                    .child(
+                        self.agent
+                            .update(cx, |agent, cx| agent.render_settings_section(cx)),
                     )
                     .child(ui::divider())
                     .child(

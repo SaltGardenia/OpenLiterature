@@ -1,0 +1,458 @@
+//! Provider and model configuration for the literature agent.
+//!
+//! Providers are stored in the application config next to the library path.
+//! On first launch we also import OpenAI-compatible providers that ZCode keeps
+//! in `~/.zcode/v2/provider_config.json`, which is how the `mavis` model route
+//! becomes available without copying secrets into the source tree.
+
+use std::{fs, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub models: Vec<String>,
+    pub enabled: bool,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl ProviderConfig {
+    pub fn endpoint(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub providers: Vec<ProviderConfig>,
+    pub active_provider: Option<String>,
+    pub active_model: Option<String>,
+    /// Set after the one-time ZCode import so deleting every provider does not
+    /// silently bring them back on the next launch.
+    pub zcode_import_done: bool,
+    /// Safety cap on tool-calling rounds in one user turn.
+    pub max_steps: u32,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            active_provider: None,
+            active_model: None,
+            zcode_import_done: false,
+            max_steps: 40,
+        }
+    }
+}
+
+impl AgentConfig {
+    pub fn max_steps(&self) -> u32 {
+        if self.max_steps == 0 {
+            40
+        } else {
+            self.max_steps.clamp(1, 80)
+        }
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
+        self.providers.iter().find(|provider| provider.id == id)
+    }
+
+    /// The provider and model a request should use. A stale or missing active
+    /// model falls back to the provider's first model.
+    pub fn active_route(&self) -> Option<(&ProviderConfig, String)> {
+        let provider = self
+            .active_provider
+            .as_deref()
+            .and_then(|id| self.provider(id))
+            .or_else(|| self.providers.iter().find(|provider| provider.enabled))?;
+        let model = self
+            .active_model
+            .clone()
+            .filter(|model| provider.models.iter().any(|candidate| candidate == model))
+            .or_else(|| provider.models.first().cloned())?;
+        Some((provider, model))
+    }
+
+    pub fn ensure_active(&mut self) {
+        if let Some((provider, model)) = self.active_route() {
+            self.active_provider = Some(provider.id.clone());
+            self.active_model = Some(model);
+            return;
+        }
+        if let Some(provider) = self.providers.iter().find(|provider| provider.enabled) {
+            self.active_provider = Some(provider.id.clone());
+            self.active_model = provider.models.first().cloned();
+        } else {
+            self.active_provider = None;
+            self.active_model = None;
+        }
+    }
+
+    pub fn set_active(&mut self, provider_id: &str, model: &str) {
+        if self
+            .provider(provider_id)
+            .is_some_and(|provider| provider.models.iter().any(|candidate| candidate == model))
+        {
+            self.active_provider = Some(provider_id.to_string());
+            self.active_model = Some(model.to_string());
+        }
+    }
+
+    pub fn remove_provider(&mut self, id: &str) {
+        self.providers.retain(|provider| provider.id != id);
+        if self.active_provider.as_deref() == Some(id) {
+            self.active_provider = None;
+            self.active_model = None;
+        }
+        self.ensure_active();
+    }
+
+    pub fn upsert_imported(&mut self, mut incoming: ProviderConfig) -> bool {
+        let normalized = normalize_url(&incoming.base_url);
+        if let Some(existing) = self.providers.iter_mut().find(|provider| {
+            normalize_url(&provider.base_url) == normalized && provider.name == incoming.name
+        }) {
+            if !incoming.api_key.trim().is_empty() {
+                existing.api_key = incoming.api_key;
+            }
+            for model in incoming.models.drain(..) {
+                if !existing.models.iter().any(|current| current == &model) {
+                    existing.models.push(model);
+                }
+            }
+            existing.enabled = true;
+            return false;
+        }
+        incoming.id = self.unique_provider_id(&incoming.id, &incoming.name);
+        self.providers.push(incoming);
+        true
+    }
+
+    pub fn new_provider_id(&self, name: &str) -> String {
+        self.unique_provider_id("", name)
+    }
+
+    fn unique_provider_id(&self, preferred: &str, name: &str) -> String {
+        let base = {
+            let candidate = preferred.trim();
+            if candidate.is_empty() {
+                slug(name)
+            } else {
+                slug(candidate)
+            }
+        };
+        let base = if base.is_empty() {
+            "provider".to_string()
+        } else {
+            base
+        };
+        if !self.providers.iter().any(|provider| provider.id == base) {
+            return base;
+        }
+        let mut counter = 2;
+        loop {
+            let candidate = format!("{base}-{counter}");
+            if !self
+                .providers
+                .iter()
+                .any(|provider| provider.id == candidate)
+            {
+                return candidate;
+            }
+            counter += 1;
+        }
+    }
+}
+
+pub fn slug(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut last_dash = true;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            output.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            output.push('-');
+            last_dash = true;
+        }
+    }
+    output.trim_matches('-').to_string()
+}
+
+fn normalize_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+pub fn zcode_config_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".zcode").join("v2").join("provider_config.json"))
+}
+
+/// Read OpenAI-compatible providers from ZCode's provider configuration.
+/// Returns an empty list when ZCode is not installed.
+pub fn read_zcode_providers() -> Result<Vec<ProviderConfig>, String> {
+    let Some(path) = zcode_config_path() else {
+        return Ok(Vec::new());
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取 {} 失败：{error}", path.display())),
+    };
+    let value: Value =
+        serde_json::from_str(&text).map_err(|error| format!("解析 ZCode 配置失败：{error}"))?;
+    Ok(parse_zcode_providers(&value))
+}
+
+fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
+    let mut output = Vec::new();
+    let Some(rules) = value
+        .pointer("/config/providerConfigRules/providerRules")
+        .and_then(Value::as_array)
+    else {
+        return output;
+    };
+    let model_rules = value
+        .pointer("/config/modelConfigRules/providerModelRules")
+        .and_then(Value::as_array);
+
+    for rule in rules {
+        let provider_id = rule
+            .get("providerId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let name = rule
+            .get("providerName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let enabled = rule.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        if !enabled || name.is_empty() || provider_id.is_empty() {
+            continue;
+        }
+        let config = rule.get("config").unwrap_or(&Value::Null);
+        let api_type = config
+            .pointer("/api/type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if api_type != "openai-chat-completions" {
+            continue;
+        }
+        let access_type = config
+            .pointer("/access/type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let api_key = config
+            .pointer("/access/apiKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if access_type != "api-key" && api_key.is_empty() {
+            continue;
+        }
+        let base_url = config
+            .pointer("/api/baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if base_url.is_empty() {
+            continue;
+        }
+
+        let mut models = Vec::new();
+        if let Some(model_rules) = model_rules {
+            for model in model_rules {
+                if model.get("providerId").and_then(Value::as_str) != Some(provider_id) {
+                    continue;
+                }
+                let model_id = model
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if model_id.is_empty()
+                    || model.pointer("/config/enabled").and_then(Value::as_bool) == Some(false)
+                {
+                    continue;
+                }
+                if !models.iter().any(|current| current == model_id) {
+                    models.push(model_id.to_string());
+                }
+            }
+        }
+
+        output.push(ProviderConfig {
+            id: provider_id.to_string(),
+            name: name.to_string(),
+            base_url,
+            api_key,
+            models,
+            enabled: true,
+        });
+    }
+    output
+}
+
+/// Merge ZCode's providers into the agent config. Existing providers keep
+/// their identity; their keys and model lists are refreshed.
+pub fn import_zcode_into(config: &mut AgentConfig) -> Result<usize, String> {
+    let providers = read_zcode_providers()?;
+    let mut imported = 0;
+    for provider in providers {
+        let name = provider.name.clone();
+        config.upsert_imported(provider);
+        if name.to_ascii_lowercase().contains("marvis") && config.active_provider.is_none() {
+            if let Some(provider) = config
+                .providers
+                .iter()
+                .find(|provider| provider.name.to_ascii_lowercase().contains("marvis"))
+            {
+                if let Some(model) = provider.models.last() {
+                    config.active_provider = Some(provider.id.clone());
+                    config.active_model = Some(model.clone());
+                }
+            }
+        }
+        imported += 1;
+    }
+    config.zcode_import_done = true;
+    config.ensure_active();
+    Ok(imported)
+}
+
+pub fn load_agent() -> AgentConfig {
+    let mut agent = crate::config::load().agent;
+    if !agent.zcode_import_done {
+        let _ = import_zcode_into(&mut agent);
+        let _ = crate::config::save_agent(&agent);
+    }
+    agent.ensure_active();
+    agent
+}
+
+pub fn save_agent(agent: &AgentConfig) -> anyhow::Result<()> {
+    crate::config::save_agent(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_zcode_openai_providers_and_models() {
+        let value = json!({
+            "config": {
+                "providerConfigRules": {
+                    "providerRules": [
+                        {
+                            "providerId": "new-provider-3",
+                            "providerName": "marvis",
+                            "enabled": true,
+                            "config": {
+                                "access": {"type": "api-key", "apiKey": "secret"},
+                                "api": {
+                                    "type": "openai-chat-completions",
+                                    "baseUrl": "http://127.0.0.1:4605/v1"
+                                }
+                            }
+                        },
+                        {
+                            "providerId": "claude",
+                            "providerName": "Anthropic",
+                            "enabled": true,
+                            "config": {
+                                "access": {"type": "api-key", "apiKey": "secret"},
+                                "api": {"type": "anthropic", "baseUrl": "https://example.com"}
+                            }
+                        }
+                    ]
+                },
+                "modelConfigRules": {
+                    "providerModelRules": [
+                        {
+                            "providerId": "new-provider-3",
+                            "modelId": "deepseek-v4-1-flash-261017",
+                            "config": {"enabled": true}
+                        }
+                    ]
+                }
+            }
+        });
+        let providers = parse_zcode_providers(&value);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].name, "marvis");
+        assert_eq!(providers[0].base_url, "http://127.0.0.1:4605/v1");
+        assert_eq!(providers[0].models, ["deepseek-v4-1-flash-261017"]);
+        assert_eq!(
+            providers[0].endpoint(),
+            "http://127.0.0.1:4605/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn active_route_falls_back_to_first_model() {
+        let mut config = AgentConfig {
+            providers: vec![ProviderConfig {
+                id: "p".into(),
+                name: "P".into(),
+                base_url: "https://example.com/v1".into(),
+                api_key: String::new(),
+                models: vec!["a".into(), "b".into()],
+                enabled: true,
+            }],
+            active_provider: Some("p".into()),
+            active_model: Some("missing".into()),
+            ..AgentConfig::default()
+        };
+        config.ensure_active();
+        let (provider, model) = config.active_route().unwrap();
+        assert_eq!(provider.id, "p");
+        assert_eq!(model, "a");
+    }
+
+    #[test]
+    fn importing_twice_updates_instead_of_duplicating() {
+        let incoming = ProviderConfig {
+            id: "zcode-new-provider-3".into(),
+            name: "marvis".into(),
+            base_url: "http://127.0.0.1:4605/v1/".into(),
+            api_key: "secret".into(),
+            models: vec!["deepseek-v4-1-flash-261017".into()],
+            enabled: true,
+        };
+        let mut config = AgentConfig::default();
+        assert!(config.upsert_imported(incoming.clone()));
+        let mut refreshed = incoming;
+        refreshed.models.push("second".into());
+        assert!(!config.upsert_imported(refreshed));
+        assert_eq!(config.providers.len(), 1);
+        assert_eq!(config.providers[0].models.len(), 2);
+    }
+}

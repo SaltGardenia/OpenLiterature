@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod agent;
 mod app;
 mod assets;
 mod config;

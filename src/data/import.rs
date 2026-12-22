@@ -23,6 +23,8 @@ pub struct ImportSummary {
     pub folder: PathBuf,
     pub pdf_path: Option<PathBuf>,
     pub page_count: usize,
+    /// Set when metadata was imported but the PDF could not be downloaded.
+    pub pdf_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,12 +53,28 @@ struct Paper {
 
 /// Import one paper and return where it was stored.
 pub fn import(root: &Path, raw_identifier: &str) -> Result<ImportSummary> {
+    import_with_pdf(root, raw_identifier, None)
+}
+
+/// Import one paper, optionally overriding the PDF URL returned by the
+/// metadata source (for example with an open-access link).
+pub fn import_with_pdf(
+    root: &Path,
+    raw_identifier: &str,
+    pdf_url_override: Option<&str>,
+) -> Result<ImportSummary> {
     let (identifier, value) = parse_identifier(raw_identifier)?;
     let agent = http_agent();
-    let paper = match identifier {
+    let mut paper = match identifier {
         Identifier::Arxiv => fetch_arxiv(&agent, &value)?,
         Identifier::Doi => fetch_crossref(&agent, &value)?,
     };
+    if let Some(url) = pdf_url_override
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        paper.pdf_url = url.to_string();
+    }
 
     let existing = library_db::load(&config_db_path(root))?;
     if existing.items.iter().any(|item| {
@@ -66,10 +84,17 @@ pub fn import(root: &Path, raw_identifier: &str) -> Result<ImportSummary> {
         bail!("这篇文献已在书库中：{}", paper.title);
     }
 
+    let mut pdf_error = None;
     let pdf_bytes = if paper.pdf_url.is_empty() || paper.pdf_url.contains("doi.org/") {
         None
     } else {
-        Some(download(&agent, &paper.pdf_url)?)
+        match download(&agent, &paper.pdf_url) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                pdf_error = Some(format!("{error:#}"));
+                None
+            }
+        }
     };
     if let Some(bytes) = &pdf_bytes {
         if !bytes.starts_with(b"%PDF") {
@@ -159,6 +184,7 @@ pub fn import(root: &Path, raw_identifier: &str) -> Result<ImportSummary> {
         folder,
         pdf_path,
         page_count: pdf_page_count,
+        pdf_error,
     })
 }
 
@@ -222,6 +248,20 @@ pub fn import_local_pdf(root: &Path, source: &Path) -> Result<ImportSummary> {
     } else {
         stem.replace(['_', '-'], " ")
     };
+    import_pdf_data(root, &data, &title)
+}
+
+/// Create a new library item from PDF bytes with an explicit title. Used by
+/// the agent when it downloads an open-access PDF from a direct URL.
+pub fn import_pdf_data(root: &Path, data: &[u8], title: &str) -> Result<ImportSummary> {
+    if !data.starts_with(b"%PDF") {
+        bail!("下载到的文件不是 PDF");
+    }
+    let title = if title.trim().is_empty() {
+        "未命名文献".to_string()
+    } else {
+        title.trim().to_string()
+    };
 
     library_db::ensure_library(root)?;
     let base = {
@@ -243,7 +283,7 @@ pub fn import_local_pdf(root: &Path, source: &Path) -> Result<ImportSummary> {
     let images = folder.join("images");
     fs::create_dir_all(&images).with_context(|| format!("creating {}", folder.display()))?;
     let pdf_path = folder.join("paper.pdf");
-    fs::write(&pdf_path, &data).with_context(|| format!("writing {}", pdf_path.display()))?;
+    fs::write(&pdf_path, data).with_context(|| format!("writing {}", pdf_path.display()))?;
 
     let mut cover = None;
     let mut pdf_page_count = 0;
@@ -327,6 +367,7 @@ pub fn import_local_pdf(root: &Path, source: &Path) -> Result<ImportSummary> {
         folder,
         pdf_path: Some(pdf_path),
         page_count: pdf_page_count,
+        pdf_error: None,
     })
 }
 

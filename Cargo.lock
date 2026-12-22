@@ -4170,6 +4170,7 @@ name = "openliterature"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "dirs",
  "env_logger",
  "gpui",

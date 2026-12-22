@@ -1,0 +1,2614 @@
+//! dsh-style agent sidebar: transcript, tool cards, composer, model menu and
+//! provider management embedded in the Settings page.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    AnyElement, Context, Div, ElementId, EventEmitter, Focusable, IntoElement, KeyDownEvent,
+    Render, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px, rems, rgb, rgba,
+};
+use gpui_component::{
+    highlighter::HighlightTheme,
+    input::{InputEvent, Textarea, TextareaState},
+    text::{TextView, TextViewStyle},
+};
+
+use crate::{
+    agent::{ChatMessage, TodoItem, TodoStatus, Usage, config, llm, tools},
+    i18n::tr,
+    theme,
+    ui::{self, text_input::TextInput},
+};
+
+#[derive(Clone, Debug)]
+pub enum AgentEvent {
+    LibraryChanged,
+    OpenItem(i64),
+    OpenSettings,
+    CloseSidebar,
+}
+
+impl EventEmitter<AgentEvent> for AgentPanel {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolStatus {
+    Running,
+    Ok,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+enum Entry {
+    User {
+        id: u64,
+        text: String,
+    },
+    Assistant {
+        id: u64,
+        reasoning: String,
+        text: String,
+        streaming: bool,
+    },
+    Tool {
+        id: u64,
+        name: String,
+        arguments: String,
+        status: ToolStatus,
+        result: String,
+        summary: String,
+        duration_ms: u128,
+    },
+    Todos {
+        id: u64,
+        items: Vec<TodoItem>,
+    },
+    Notice {
+        id: u64,
+        text: String,
+        is_error: bool,
+    },
+}
+
+impl Entry {
+    fn id(&self) -> u64 {
+        match self {
+            Self::User { id, .. }
+            | Self::Assistant { id, .. }
+            | Self::Tool { id, .. }
+            | Self::Todos { id, .. }
+            | Self::Notice { id, .. } => *id,
+        }
+    }
+}
+
+struct ProviderForm {
+    editing: Option<usize>,
+    name: gpui::Entity<TextInput>,
+    base_url: gpui::Entity<TextInput>,
+    api_key: gpui::Entity<TextInput>,
+    models: gpui::Entity<TextInput>,
+    error: Option<String>,
+}
+
+struct RequestSpec {
+    provider_name: String,
+    endpoint: String,
+    api_key: String,
+    model: String,
+    messages: Vec<serde_json::Value>,
+    tools: Vec<serde_json::Value>,
+    max_steps: u32,
+}
+
+pub struct AgentPanel {
+    root: PathBuf,
+    selected: Option<i64>,
+    selected_title: Option<String>,
+    library_items: usize,
+    tags: Vec<String>,
+    config: config::AgentConfig,
+    messages: Vec<ChatMessage>,
+    input: gpui::Entity<TextareaState>,
+    scroll: ScrollHandle,
+    entries: Vec<Entry>,
+    running: bool,
+    stop: Arc<AtomicBool>,
+    generation: u64,
+    status: String,
+    error: Option<String>,
+    todos: Vec<TodoItem>,
+    todo_entry: Option<usize>,
+    usage: Usage,
+    steps: u32,
+    model_menu: bool,
+    expanded_reasoning: HashSet<u64>,
+    expanded_tools: HashSet<u64>,
+    provider_form: Option<ProviderForm>,
+    settings_error: Option<String>,
+    settings_notice: Option<String>,
+    next_entry_id: u64,
+    last_scroll: Instant,
+    pending_submit: bool,
+}
+
+impl AgentPanel {
+    pub fn new(
+        root: PathBuf,
+        selected: Option<(i64, String)>,
+        library_items: usize,
+        tags: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let config = config::load_agent();
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder(tr!(
+                    "让 agent 检索、下载、补齐元数据或写笔记…",
+                    "Ask the agent to search, download, enrich metadata or write notes…"
+                ))
+        });
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false
+                }
+            ) {
+                this.pending_submit = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        let (selected, selected_title) = match selected {
+            Some((id, title)) => (Some(id), Some(title)),
+            None => (None, None),
+        };
+        let status = if config.active_route().is_some() {
+            tr!("就绪", "Ready").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+        Self {
+            root,
+            selected,
+            selected_title,
+            library_items,
+            tags,
+            config,
+            messages: Vec::new(),
+            input,
+            scroll: ScrollHandle::new(),
+            entries: Vec::new(),
+            running: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            generation: 0,
+            status,
+            error: None,
+            todos: Vec::new(),
+            todo_entry: None,
+            usage: Usage::default(),
+            steps: 0,
+            model_menu: false,
+            expanded_reasoning: HashSet::new(),
+            expanded_tools: HashSet::new(),
+            provider_form: None,
+            settings_error: None,
+            settings_notice: None,
+            next_entry_id: 1,
+            last_scroll: Instant::now(),
+            pending_submit: false,
+        }
+    }
+
+    /// Update the ambient library context. Returns true when something that the
+    /// sidebar displays changed and a repaint is useful.
+    pub fn set_context(
+        &mut self,
+        root: &Path,
+        selected: Option<(i64, String)>,
+        library_items: usize,
+        tags: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = false;
+        if self.root != root {
+            self.root = root.to_path_buf();
+            self.reset_conversation(cx);
+            changed = true;
+        }
+        let (selected_id, selected_title) = match selected {
+            Some((id, title)) => (Some(id), Some(title)),
+            None => (None, None),
+        };
+        if self.selected != selected_id {
+            self.selected = selected_id;
+            changed = true;
+        }
+        if self.selected_title != selected_title {
+            self.selected_title = selected_title;
+            changed = true;
+        }
+        if self.library_items != library_items {
+            self.library_items = library_items;
+            changed = true;
+        }
+        if self.tags != tags {
+            self.tags = tags;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_entry_id;
+        self.next_entry_id += 1;
+        id
+    }
+
+    fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
+        let id = self.next_id();
+        self.entries.push(Entry::Notice {
+            id,
+            text: text.into(),
+            is_error,
+        });
+        self.scroll_to_bottom();
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.last_scroll = Instant::now();
+        self.scroll.scroll_to_bottom();
+    }
+
+    fn reset_conversation(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.stop.store(true, Ordering::Relaxed);
+        self.running = false;
+        self.messages.clear();
+        self.entries.clear();
+        self.todos.clear();
+        self.todo_entry = None;
+        self.usage = Usage::default();
+        self.steps = 0;
+        self.error = None;
+        self.status = if self.config.active_route().is_some() {
+            tr!("就绪", "Ready").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+        self.expanded_reasoning.clear();
+        self.expanded_tools.clear();
+        cx.notify();
+    }
+
+    fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_conversation(cx);
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_composer(window, cx);
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let text = self.input.read(cx).value().to_string();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.config.active_route().is_none() {
+            self.error = Some(
+                tr!(
+                    "尚未配置供应商和模型。请先在设置页添加，或从 ZCode 导入。",
+                    "No provider/model configured. Add one in Settings or import from ZCode."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let id = self.next_id();
+        self.entries.push(Entry::User {
+            id,
+            text: text.clone(),
+        });
+        self.messages.push(ChatMessage::user(text));
+        self.error = None;
+        self.todos.clear();
+        self.todo_entry = None;
+        self.running = true;
+        self.steps = 0;
+        self.stop.store(false, Ordering::Relaxed);
+        self.status = tr!("正在连接模型…", "Connecting to model…").to_string();
+        self.scroll_to_bottom();
+        self.start_loop(cx);
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if !self.running {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        self.status = tr!("正在停止…", "Stopping…").to_string();
+        cx.notify();
+    }
+
+    fn prepare_request(&self) -> Option<RequestSpec> {
+        let (provider, model) = self.config.active_route()?;
+        let selected_line = match (self.selected, self.selected_title.as_ref()) {
+            (Some(id), Some(title)) => format!("当前打开的条目：{title}（item_id={id}）。"),
+            _ => "当前没有打开条目。".to_string(),
+        };
+        let system =
+            tools::system_prompt(&self.root, &selected_line, self.library_items, &self.tags);
+        let messages = llm::messages_json(&system, &self.messages);
+        Some(RequestSpec {
+            provider_name: provider.name.clone(),
+            endpoint: provider.endpoint(),
+            api_key: provider.api_key.clone(),
+            model,
+            messages,
+            tools: tools::specs(),
+            max_steps: self.config.max_steps(),
+        })
+    }
+
+    fn start_loop(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let mut step = 0u32;
+            loop {
+                let Some(spec) = this
+                    .update(cx, |this, _| this.prepare_request())
+                    .ok()
+                    .flatten()
+                else {
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_error(
+                            tr!("未配置可用的供应商或模型", "No usable provider or model")
+                                .to_string(),
+                            cx,
+                        );
+                    });
+                    break;
+                };
+                if step >= spec.max_steps {
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_error(
+                            tr!(
+                                "已达到单轮工具调用上限；任务可能尚未完成。",
+                                "Tool-step limit reached; the task may be incomplete."
+                            )
+                            .to_string(),
+                            cx,
+                        );
+                    });
+                    break;
+                }
+                step += 1;
+                let assistant_index = this
+                    .update(cx, |this, cx| {
+                        if generation != this.generation {
+                            return None;
+                        }
+                        this.steps = step;
+                        this.status = tr!("正在思考…", "Thinking…").to_string();
+                        this.push_assistant_step(cx);
+                        cx.notify();
+                        this.entries.len().checked_sub(1)
+                    })
+                    .ok()
+                    .flatten();
+                if assistant_index.is_none() {
+                    break;
+                }
+
+                let mut attempt = 0u32;
+                let result = loop {
+                    let (tx, rx) = async_channel::unbounded::<llm::StreamEvent>();
+                    let cancel = this
+                        .update(cx, |this, _| this.stop.clone())
+                        .unwrap_or_else(|_| Arc::new(AtomicBool::new(true)));
+                    let provider_name = spec.provider_name.clone();
+                    let endpoint = spec.endpoint.clone();
+                    let api_key = spec.api_key.clone();
+                    let model = spec.model.clone();
+                    let messages = spec.messages.clone();
+                    let tool_specs = spec.tools.clone();
+                    let worker_cancel = cancel.clone();
+                    let drain_entity = this.clone();
+                    let drain = cx.spawn(async move |cx| {
+                        while let Ok(event) = rx.recv().await {
+                            let _ = drain_entity.update(cx, |this, cx| {
+                                if let Some(index) = assistant_index {
+                                    this.apply_stream_event(generation, index, event, cx);
+                                }
+                            });
+                        }
+                    });
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            llm::stream_chat(
+                                &provider_name,
+                                &endpoint,
+                                &api_key,
+                                &model,
+                                &messages,
+                                &tool_specs,
+                                &worker_cancel,
+                                move |event| {
+                                    let _ = tx.send_blocking(event);
+                                },
+                            )
+                        })
+                        .await;
+                    let _ = drain.await;
+                    match outcome {
+                        Ok(result) => break Ok(result),
+                        Err(error) => {
+                            if cancel.load(Ordering::Relaxed)
+                                || format!("{error:#}") == llm::CANCELLED
+                            {
+                                break Err(error);
+                            }
+                            if attempt < 1 {
+                                attempt += 1;
+                                let _ = this.update(cx, |this, cx| {
+                                    if generation != this.generation {
+                                        return;
+                                    }
+                                    if let Some(index) = assistant_index {
+                                        this.reset_assistant_entry(index);
+                                    }
+                                    this.status = format!(
+                                        "{}（重试 {attempt}/1）",
+                                        tr!("连接失败，正在重试", "Request failed, retrying")
+                                    );
+                                    cx.notify();
+                                });
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1400))
+                                    .await;
+                                continue;
+                            }
+                            break Err(error);
+                        }
+                    }
+                };
+
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        let cancelled = this
+                            .update(cx, |this, _| this.stop.load(Ordering::Relaxed))
+                            .unwrap_or(true);
+                        let _ = this.update(cx, |this, cx| {
+                            if generation != this.generation {
+                                return;
+                            }
+                            if let Some(index) = assistant_index {
+                                this.finish_assistant_entry(index);
+                            }
+                            if cancelled || message == llm::CANCELLED {
+                                this.push_notice(
+                                    tr!("已停止本轮任务。", "This turn was stopped."),
+                                    false,
+                                );
+                                this.running = false;
+                                this.status = tr!("已停止", "Stopped").to_string();
+                            } else {
+                                this.finish_error(message, cx);
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                };
+
+                let tool_calls = result.tool_calls.clone();
+                let _ = this.update(cx, |this, cx| {
+                    if generation != this.generation {
+                        return;
+                    }
+                    this.usage.add(result.usage);
+                    if let Some(index) = assistant_index {
+                        this.apply_assistant_result(index, &result);
+                    }
+                    this.messages.push(ChatMessage::assistant(
+                        result.content.clone(),
+                        tool_calls.clone(),
+                    ));
+                    if !tool_calls.is_empty() {
+                        this.status = tr!("准备调用工具…", "Preparing tools…").to_string();
+                    }
+                    cx.notify();
+                });
+                if generation
+                    != this
+                        .update(cx, |this, _| this.generation)
+                        .unwrap_or(generation)
+                {
+                    break;
+                }
+                if tool_calls.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        if generation != this.generation {
+                            return;
+                        }
+                        this.running = false;
+                        this.status = tr!("完成", "Done").to_string();
+                        this.scroll_to_bottom();
+                        cx.emit(AgentEvent::LibraryChanged);
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                let root = this
+                    .update(cx, |this, _| this.root.clone())
+                    .unwrap_or_else(|_| PathBuf::new());
+                let selected = this.update(cx, |this, _| this.selected).unwrap_or(None);
+                let mut any_changed = false;
+                let mut stopped = false;
+                for call in tool_calls {
+                    let cancelled = this
+                        .update(cx, |this, _| this.stop.load(Ordering::Relaxed))
+                        .unwrap_or(true);
+                    if cancelled {
+                        stopped = true;
+                        break;
+                    }
+                    let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let label = tools::tool_label(&call.name).to_string();
+                    let tool_index = this
+                        .update(cx, |this, cx| {
+                            if generation != this.generation {
+                                return 0;
+                            }
+                            this.status = format!("{} {}…", tr!("正在执行", "Running"), label);
+                            let id = this.next_id();
+                            this.entries.push(Entry::Tool {
+                                id,
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                                status: ToolStatus::Running,
+                                result: String::new(),
+                                summary: tools::argument_preview(&call.name, &call.arguments),
+                                duration_ms: 0,
+                            });
+                            this.scroll_to_bottom();
+                            cx.notify();
+                            this.entries.len() - 1
+                        })
+                        .unwrap_or(0);
+                    let started = Instant::now();
+                    let worker_root = root.clone();
+                    let worker_cancel = this
+                        .update(cx, |this, _| this.stop.clone())
+                        .unwrap_or_else(|_| Arc::new(AtomicBool::new(true)));
+                    let worker_name = call.name.clone();
+                    let worker_args = arguments.clone();
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            tools::execute(
+                                &worker_root,
+                                selected,
+                                &worker_name,
+                                &worker_args,
+                                &worker_cancel,
+                            )
+                        })
+                        .await;
+                    let duration_ms = started.elapsed().as_millis();
+                    let call_id = call.id.clone();
+                    let content = if outcome.content.chars().count() > 24000 {
+                        let mut text: String = outcome.content.chars().take(24000).collect();
+                        text.push_str("\n…[truncated]");
+                        text
+                    } else {
+                        outcome.content.clone()
+                    };
+                    if outcome.library_changed {
+                        any_changed = true;
+                    }
+                    let todos = outcome.todos.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        if generation != this.generation {
+                            return;
+                        }
+                        if let Some(entry) = this.entries.get_mut(tool_index) {
+                            if let Entry::Tool {
+                                status,
+                                result,
+                                summary,
+                                duration_ms: duration,
+                                ..
+                            } = entry
+                            {
+                                *status = if outcome.is_error {
+                                    ToolStatus::Error
+                                } else {
+                                    ToolStatus::Ok
+                                };
+                                *result = content.clone();
+                                *summary = outcome.summary.clone();
+                                *duration = duration_ms;
+                            }
+                        }
+                        this.messages.push(ChatMessage::tool(call_id, content));
+                        if let Some(todos) = todos {
+                            this.todos = todos;
+                            this.upsert_todo_entry();
+                        }
+                        this.status = if outcome.is_error {
+                            format!("{}：{}", tr!("工具失败", "Tool failed"), outcome.summary)
+                        } else {
+                            format!("{}：{}", label, outcome.summary)
+                        };
+                        this.scroll_to_bottom();
+                        cx.notify();
+                    });
+                }
+                if any_changed {
+                    let _ = this.update(cx, |this, cx| {
+                        if generation == this.generation {
+                            cx.emit(AgentEvent::LibraryChanged);
+                        }
+                    });
+                }
+                if stopped {
+                    let _ = this.update(cx, |this, cx| {
+                        if generation != this.generation {
+                            return;
+                        }
+                        this.push_notice(tr!("已停止本轮任务。", "This turn was stopped."), false);
+                        this.running = false;
+                        this.status = tr!("已停止", "Stopped").to_string();
+                        cx.notify();
+                    });
+                    break;
+                }
+                if generation
+                    != this
+                        .update(cx, |this, _| this.generation)
+                        .unwrap_or(generation)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn push_assistant_step(&mut self, _cx: &mut Context<Self>) {
+        let id = self.next_id();
+        self.entries.push(Entry::Assistant {
+            id,
+            reasoning: String::new(),
+            text: String::new(),
+            streaming: true,
+        });
+    }
+
+    fn reset_assistant_entry(&mut self, index: usize) {
+        if let Some(Entry::Assistant {
+            reasoning,
+            text,
+            streaming,
+            ..
+        }) = self.entries.get_mut(index)
+        {
+            reasoning.clear();
+            text.clear();
+            *streaming = true;
+        }
+    }
+
+    fn finish_assistant_entry(&mut self, index: usize) {
+        if let Some(Entry::Assistant { streaming, .. }) = self.entries.get_mut(index) {
+            *streaming = false;
+        }
+    }
+
+    fn apply_stream_event(
+        &mut self,
+        generation: u64,
+        index: usize,
+        event: llm::StreamEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        match event {
+            llm::StreamEvent::Reasoning(piece) => {
+                if let Some(Entry::Assistant { reasoning, .. }) = self.entries.get_mut(index) {
+                    reasoning.push_str(&piece);
+                }
+            }
+            llm::StreamEvent::Content(piece) => {
+                if let Some(Entry::Assistant { text, .. }) = self.entries.get_mut(index) {
+                    text.push_str(&piece);
+                }
+            }
+        }
+        if self.last_scroll.elapsed() > Duration::from_millis(90) {
+            self.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn apply_assistant_result(&mut self, index: usize, result: &llm::ChatResult) {
+        if let Some(Entry::Assistant {
+            reasoning,
+            text,
+            streaming,
+            ..
+        }) = self.entries.get_mut(index)
+        {
+            if !result.reasoning.is_empty() {
+                *reasoning = result.reasoning.clone();
+            }
+            if !result.content.is_empty() {
+                *text = result.content.clone();
+            }
+            *streaming = false;
+        }
+    }
+
+    fn finish_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = message.into();
+        self.push_notice(message.clone(), true);
+        self.running = false;
+        self.status = tr!("出错", "Error").to_string();
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    fn upsert_todo_entry(&mut self) {
+        let id = self.todos.len() as u64;
+        if let Some(index) = self.todo_entry {
+            if let Some(Entry::Todos { items, .. }) = self.entries.get_mut(index) {
+                *items = self.todos.clone();
+                return;
+            }
+        }
+        let id = self.next_id().max(id);
+        self.entries.push(Entry::Todos {
+            id,
+            items: self.todos.clone(),
+        });
+        self.todo_entry = Some(self.entries.len() - 1);
+        self.scroll_to_bottom();
+    }
+
+    // -----------------------------------------------------------------------
+    // Provider management
+
+    fn open_provider_form(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.model_menu = false;
+        self.settings_error = None;
+        let provider = index.and_then(|index| self.config.providers.get(index));
+        let (name, base_url, models) = provider
+            .map(|provider| {
+                (
+                    provider.name.clone(),
+                    provider.base_url.clone(),
+                    provider.models.join(", "),
+                )
+            })
+            .unwrap_or_default();
+        let name_input = cx.new(|cx| {
+            TextInput::with_content(tr!("供应商名称，如 mavis", "Provider name"), name, cx)
+        });
+        let base_input =
+            cx.new(|cx| TextInput::with_content("https://api.example.com/v1", base_url, cx));
+        let key_input = cx.new(|cx| {
+            TextInput::with_content(
+                if index.is_some() {
+                    tr!(
+                        "留空则保持现有密钥，输入新值则替换",
+                        "Leave blank to keep the saved key"
+                    )
+                } else {
+                    tr!("API Key（本地服务可留空）", "API key")
+                },
+                "",
+                cx,
+            )
+        });
+        let models_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("模型 ID，逗号分隔", "Model ids, comma separated"),
+                models,
+                cx,
+            )
+        });
+        self.provider_form = Some(ProviderForm {
+            editing: index,
+            name: name_input,
+            base_url: base_input,
+            api_key: key_input,
+            models: models_input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn save_provider_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.provider_form else {
+            return;
+        };
+        let editing = form.editing;
+        let name = form.name.read(cx).content().trim().to_string();
+        let base_url = form.base_url.read(cx).content().trim().to_string();
+        let api_key = form.api_key.read(cx).content().trim().to_string();
+        let models: Vec<String> = form
+            .models
+            .read(cx)
+            .content()
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let mut models = models;
+        models.dedup();
+        if name.is_empty() {
+            self.set_form_error(tr!("请填写供应商名称", "Provider name is required"), cx);
+            return;
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            self.set_form_error(
+                tr!(
+                    "Base URL 必须以 http:// 或 https:// 开头",
+                    "Base URL must start with http:// or https://"
+                ),
+                cx,
+            );
+            return;
+        }
+        if models.is_empty() {
+            self.set_form_error(
+                tr!("请至少填写一个模型 ID", "Add at least one model id"),
+                cx,
+            );
+            return;
+        }
+        if let Some(index) = editing {
+            if let Some(provider) = self.config.providers.get_mut(index) {
+                provider.name = name;
+                provider.base_url = base_url.trim_end_matches('/').to_string();
+                if !api_key.is_empty() {
+                    provider.api_key = api_key;
+                }
+                provider.models = models;
+                provider.enabled = true;
+            }
+        } else {
+            let id = self.config.new_provider_id(&name);
+            self.config.providers.push(config::ProviderConfig {
+                id,
+                name,
+                base_url: base_url.trim_end_matches('/').to_string(),
+                api_key,
+                models,
+                enabled: true,
+            });
+        }
+        self.config.ensure_active();
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.provider_form = None;
+                self.settings_error = None;
+                self.settings_notice = Some(tr!("供应商已保存", "Provider saved").to_string());
+                self.status = tr!("就绪", "Ready").to_string();
+            }
+            Err(error) => {
+                self.set_form_error(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_form_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            form.error = Some(message.into());
+        }
+        cx.notify();
+    }
+
+    fn delete_provider(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(provider) = self.config.providers.get(index) else {
+            return;
+        };
+        let id = provider.id.clone();
+        self.config.remove_provider(&id);
+        if let Err(error) = config::save_agent(&self.config) {
+            self.settings_error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+        } else {
+            self.settings_notice = Some(tr!("供应商已删除", "Provider removed").to_string());
+        }
+        cx.notify();
+    }
+
+    fn import_zcode(&mut self, cx: &mut Context<Self>) {
+        match config::import_zcode_into(&mut self.config) {
+            Ok(count) => match config::save_agent(&self.config) {
+                Ok(()) => {
+                    self.settings_notice = Some(if count == 0 {
+                        tr!(
+                            "没有找到可导入的 OpenAI 兼容供应商",
+                            "No OpenAI-compatible providers found"
+                        )
+                        .to_string()
+                    } else {
+                        format!(
+                            "{} {count} {}",
+                            tr!("已从 ZCode 导入", "Imported"),
+                            tr!("个供应商", "providers from ZCode")
+                        )
+                    });
+                    self.settings_error = None;
+                    self.status = tr!("就绪", "Ready").to_string();
+                }
+                Err(error) => {
+                    self.settings_error =
+                        Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+                }
+            },
+            Err(error) => self.settings_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn select_model(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
+        self.config.set_active(provider_id, model);
+        if let Err(error) = config::save_agent(&self.config) {
+            self.error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+        }
+        self.model_menu = false;
+        self.status = tr!("就绪", "Ready").to_string();
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Sidebar rendering
+
+    fn provider_label(&self) -> String {
+        if let Some((provider, model)) = self.config.active_route() {
+            format!("{} · {}", provider.name, model)
+        } else {
+            tr!("未配置模型", "No model").to_string()
+        }
+    }
+
+    fn header(&mut self, cx: &mut Context<Self>) -> Div {
+        let configured = self.config.active_route().is_some();
+        let dot = if configured {
+            theme::colors().green
+        } else {
+            theme::colors().yellow
+        };
+        div()
+            .h(theme::TAB_BAR_H)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border))
+            .child(ui::icon("sparkles", 13., theme::colors().accent))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("文献 Agent", "Library AGENT")),
+                            )
+                            .child(div().size(px(5.)).rounded(px(2.5)).bg(rgb(dot))),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(self.provider_label()),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("agent-settings")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("Agent 设置", "Agent settings")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model_menu = false;
+                        cx.emit(AgentEvent::OpenSettings);
+                    }))
+                    .child(ui::icon("settings", 12., theme::colors().muted)),
+            )
+            .child(
+                div()
+                    .id("agent-new-chat")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("新对话", "New chat")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_chat(window, cx);
+                    }))
+                    .child(ui::icon("plus", 12., theme::colors().muted)),
+            )
+            .child(
+                div()
+                    .id("close-agent-panel")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("关闭右侧边栏", "Close right sidebar")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(AgentEvent::CloseSidebar);
+                    }))
+                    .child(ui::icon("x", 11., theme::colors().muted)),
+            )
+    }
+
+    fn empty_state(&mut self, cx: &mut Context<Self>) -> Div {
+        let suggestions = [
+            (
+                tr!(
+                    "找 30 篇 LLM 经典论文并补齐元数据",
+                    "Find 30 classic LLM papers and enrich their metadata"
+                ),
+                "请在我指定的书库文件夹中找 30 篇 LLM 领域的经典论文（按引用量排序），导入并补齐标题、作者、年份、venue、DOI 和摘要，统一打上 LLM 与 classics 标签。每批完成后汇报进度，最后核对数量。",
+            ),
+            (
+                tr!(
+                    "总结当前论文并写一篇笔记",
+                    "Summarize the open paper into a note"
+                ),
+                "请读取当前打开的论文，写一篇中文总结笔记（一句话结论、研究问题、方法、关键结果、局限、关联工作），追加到 notes.md，并补充缺失的元数据。",
+            ),
+            (
+                tr!("检查书库缺失的 DOI 与年份", "Audit missing DOIs and years"),
+                "请检查书库中缺少 DOI、年份或作者条目的文献，先用 web 检索核实，再逐条补齐。不要编造信息，无法确认的列出来让我决定。",
+            ),
+        ];
+        let mut block = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .py(px(26.))
+            .px(px(8.))
+            .child(
+                div()
+                    .size(px(44.))
+                    .rounded(px(12.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui::icon("sparkles", 21., theme::colors().accent)),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(tr!("整理你的文献库", "Curate your library")),
+            )
+            .child(
+                div()
+                    .max_w(px(300.))
+                    .text_size(px(10.))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::colors().muted))
+                    .text_center()
+                    .child(tr!(
+                        "检索、下载、导入、补元数据、写笔记。每一步都会显示工具调用和结果。",
+                        "Search, download, import, enrich metadata and write notes. Every tool call is shown."
+                    )),
+            );
+        if self.config.active_route().is_none() {
+            block = block.child(
+                div()
+                    .id("agent-open-settings")
+                    .mt(px(4.))
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(AgentEvent::OpenSettings);
+                    }))
+                    .child(ui::icon("settings", 12., theme::colors().bg))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("配置供应商", "Configure a provider")),
+                    ),
+            );
+        }
+        for (title, prompt) in suggestions {
+            let prompt = prompt.to_string();
+            block = block.child(
+                div()
+                    .id(ElementId::Name(format!("agent-suggestion-{title}").into()))
+                    .w_full()
+                    .max_w(px(320.))
+                    .p(px(9.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .border_color(rgb(theme::colors().accent))
+                            .bg(rgb(theme::colors().hover))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.input
+                            .update(cx, |input, cx| input.set_value(prompt.clone(), window, cx));
+                        this.focus_composer(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(title),
+                    ),
+            );
+        }
+        block
+    }
+
+    fn render_entry(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let entry = &self.entries[index];
+        let id = entry.id();
+        match entry {
+            Entry::User { text, .. } => div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(px(310.))
+                        .px(px(11.))
+                        .py(px(8.))
+                        .rounded(px(11.))
+                        .bg(rgb(theme::colors().selection))
+                        .border_1()
+                        .border_color(rgb(theme::colors().selection_hover))
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(text.clone()),
+                )
+                .into_any_element(),
+            Entry::Assistant {
+                reasoning,
+                text,
+                streaming,
+                ..
+            } => {
+                if reasoning.is_empty() && text.is_empty() && !*streaming {
+                    return div().into_any_element();
+                }
+                let expanded = self.expanded_reasoning.contains(&id);
+                let mut block = div()
+                    .id(ElementId::Name(format!("agent-assistant-{id}").into()))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                if !reasoning.is_empty() {
+                    let preview: String = reasoning
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(110)
+                        .collect();
+                    block = block.child(
+                        div()
+                            .id(ElementId::Name(format!("agent-reason-{id}").into()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(2.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_reasoning.insert(id) {
+                                    this.expanded_reasoning.remove(&id);
+                                }
+                                cx.notify();
+                            }))
+                            .child(ui::icon(
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                9.,
+                                theme::colors().faint,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(if *streaming {
+                                        tr!("思考中…", "Thinking…").to_string()
+                                    } else {
+                                        tr!("思考过程", "Reasoning").to_string()
+                                    }),
+                            )
+                            .when(!expanded, |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(9.))
+                                        .text_color(rgb(theme::colors().faint))
+                                        .child(preview),
+                                )
+                            }),
+                    );
+                    if expanded {
+                        block = block.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::colors().panel_alt))
+                                .border_1()
+                                .border_color(rgb(theme::colors().border_soft))
+                                .text_size(px(9.5))
+                                .line_height(px(15.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(reasoning.clone()),
+                        );
+                    }
+                }
+                if !text.is_empty() {
+                    let dark = !theme::is_light_mode();
+                    let style = TextViewStyle {
+                        paragraph_gap: rems(0.45),
+                        heading_base_font_size: px(14.),
+                        highlight_theme: if dark {
+                            HighlightTheme::default_dark()
+                        } else {
+                            HighlightTheme::default_light()
+                        },
+                        is_dark: dark,
+                        ..Default::default()
+                    };
+                    block = block.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.5))
+                            .line_height(px(18.))
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(format!("agent-md-{id}").into()),
+                                    SharedString::from(sidebar_markdown(text)),
+                                )
+                                .selectable(true)
+                                .style(style),
+                            ),
+                    );
+                } else if *streaming {
+                    block = block.child(
+                        div()
+                            .text_size(px(10.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child("…"),
+                    );
+                }
+                block.into_any_element()
+            }
+            Entry::Tool {
+                name,
+                arguments,
+                status,
+                result,
+                summary,
+                duration_ms,
+                ..
+            } => {
+                let expanded = self.expanded_tools.contains(&id);
+                let running = *status == ToolStatus::Running;
+                let is_error = *status == ToolStatus::Error;
+                let color = tools::status_color(is_error, running);
+                let status_label = match status {
+                    ToolStatus::Running => tr!("运行中", "Running"),
+                    ToolStatus::Ok => tr!("完成", "Done"),
+                    ToolStatus::Error => tr!("失败", "Failed"),
+                };
+                let mut card = div()
+                    .id(ElementId::Name(format!("agent-tool-{id}").into()))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(if running {
+                        theme::colors().accent
+                    } else if is_error {
+                        theme::colors().red
+                    } else {
+                        theme::colors().border_soft
+                    }))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("agent-tool-head-{id}").into()))
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_tools.insert(id) {
+                                    this.expanded_tools.remove(&id);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().size(px(6.)).rounded(px(3.)).bg(rgb(color)))
+                            .child(ui::icon("settings", 10., color))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tools::tool_label(name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(color))
+                                    .child(if *duration_ms > 0 {
+                                        format!(
+                                            "{} · {:.1}s",
+                                            status_label,
+                                            *duration_ms as f64 / 1000.0
+                                        )
+                                    } else {
+                                        status_label.to_string()
+                                    }),
+                            )
+                            .child(ui::icon(
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                9.,
+                                theme::colors().faint,
+                            )),
+                    );
+                if expanded {
+                    let pretty_args = serde_json::from_str::<serde_json::Value>(arguments)
+                        .ok()
+                        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                        .unwrap_or_else(|| arguments.clone());
+                    let pretty_result = serde_json::from_str::<serde_json::Value>(result)
+                        .ok()
+                        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                        .unwrap_or_else(|| result.clone());
+                    card = card
+                        .child(ui::divider())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p(px(8.))
+                                .child(ui::section_label("ARGS"))
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .line_height(px(13.))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(theme::colors().muted))
+                                        .child(wrap_long_lines(&truncate(&pretty_args, 1600), 92)),
+                                ),
+                        )
+                        .when(!result.is_empty(), |card| {
+                            card.child(ui::divider()).child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .p(px(8.))
+                                    .child(ui::section_label("RESULT"))
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .line_height(px(13.))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(if is_error {
+                                                theme::colors().red
+                                            } else {
+                                                theme::colors().muted
+                                            }))
+                                            .child(wrap_long_lines(
+                                                &truncate(&pretty_result, 2600),
+                                                92,
+                                            )),
+                                    ),
+                            )
+                        });
+                }
+                card.into_any_element()
+            }
+            Entry::Todos { items, .. } => {
+                let completed = items
+                    .iter()
+                    .filter(|todo| todo.status == TodoStatus::Completed)
+                    .count();
+                let mut card = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("check", 10., theme::colors().green))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("任务清单", "Task list")),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(format!("{completed}/{}", items.len())),
+                            ),
+                    );
+                for todo in items {
+                    let marker: AnyElement = match todo.status {
+                        TodoStatus::Completed => {
+                            ui::icon("check", 9., theme::colors().green).into_any_element()
+                        }
+                        TodoStatus::InProgress => {
+                            ui::icon("clock", 9., theme::colors().accent).into_any_element()
+                        }
+                        TodoStatus::Pending => div()
+                            .mt(px(2.))
+                            .size(px(7.))
+                            .rounded(px(3.5))
+                            .border_1()
+                            .border_color(rgb(theme::colors().faint))
+                            .into_any_element(),
+                    };
+                    card = card.child(
+                        div().flex().items_start().gap_2().child(marker).child(
+                            div()
+                                .flex_1()
+                                .text_size(px(9.5))
+                                .line_height(px(14.))
+                                .text_color(rgb(if todo.status == TodoStatus::Completed {
+                                    theme::colors().faint
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(todo.content.clone()),
+                        ),
+                    );
+                }
+                card.into_any_element()
+            }
+            Entry::Notice { text, is_error, .. } => div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_2()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .bg(rgb(if *is_error {
+                    theme::colors().warning_bg
+                } else {
+                    theme::colors().panel_alt
+                }))
+                .border_1()
+                .border_color(rgb(if *is_error {
+                    theme::colors().warning_border
+                } else {
+                    theme::colors().border_soft
+                }))
+                .child(ui::icon(
+                    if *is_error { "info" } else { "check" },
+                    10.,
+                    if *is_error {
+                        theme::colors().red
+                    } else {
+                        theme::colors().green
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(9.5))
+                        .line_height(px(14.))
+                        .text_color(rgb(if *is_error {
+                            theme::colors().red
+                        } else {
+                            theme::colors().muted
+                        }))
+                        .child(text.clone()),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn transcript(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = div()
+            .id("agent-transcript")
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(9.));
+        if self.entries.is_empty() && !self.running {
+            list = list.child(self.empty_state(cx));
+        }
+        for index in 0..self.entries.len() {
+            list = list.child(self.render_entry(index, cx));
+        }
+        if self.running {
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(3.))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded(px(3.))
+                            .bg(rgb(theme::colors().accent)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().muted))
+                            .child(self.status.clone()),
+                    )
+                    .when(self.steps > 1, |row| {
+                        row.child(div().flex_1()).child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(format!("step {}", self.steps)),
+                        )
+                    }),
+            );
+        }
+        if let Some(error) = &self.error {
+            list = list.child(
+                div()
+                    .w_full()
+                    .text_size(px(9.5))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+        list
+    }
+
+    fn composer(&mut self, cx: &mut Context<Self>) -> Div {
+        let running = self.running;
+        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let configured = self.config.active_route().is_some();
+        let mut card = div()
+            .mx(px(10.))
+            .mb(px(10.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(if self.running {
+                theme::colors().accent
+            } else {
+                theme::colors().border
+            }))
+            .shadow_sm()
+            .overflow_hidden();
+        if let (Some(id), Some(title)) = (self.selected, self.selected_title.clone()) {
+            card = card.child(
+                div()
+                    .id("agent-context-chip")
+                    .mx(px(8.))
+                    .mt(px(8.))
+                    .h(px(23.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("打开当前条目", "Open current item")))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(AgentEvent::OpenItem(id));
+                    }))
+                    .child(ui::icon("book-open", 10., theme::colors().faint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(title),
+                    )
+                    .child(ui::icon("x", 8., theme::colors().faint)),
+            );
+        }
+        card = card
+            .child(
+                div()
+                    .min_h(px(44.))
+                    .max_h(px(136.))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" && this.running {
+                            this.stop(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Textarea::new(&self.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h_full()
+                            .w_full()
+                            .p(px(0.))
+                            .text_size(px(11.5))
+                            .line_height(px(18.)),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px(px(8.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .id("agent-model-pill")
+                            .h(px(22.))
+                            .max_w(px(230.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_menu = !this.model_menu;
+                                cx.notify();
+                            }))
+                            .child(ui::icon(
+                                "sparkles",
+                                9.,
+                                if configured {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().yellow
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(if configured {
+                                        theme::colors().muted
+                                    } else {
+                                        theme::colors().yellow
+                                    }))
+                                    .child(self.provider_label()),
+                            )
+                            .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(8.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(if self.usage.total_tokens > 0 {
+                                format!("{} tok", format_tokens(self.usage.total_tokens))
+                            } else {
+                                String::new()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("agent-send")
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .bg(rgb(if running {
+                                theme::colors().red
+                            } else if has_text && configured {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().active
+                            }))
+                            .when((has_text && configured) || running, |button| {
+                                button.cursor_pointer()
+                            })
+                            .hover(|style| style.opacity(0.9))
+                            .tooltip(ui::tooltip(if running {
+                                tr!("停止", "Stop")
+                            } else {
+                                tr!("发送 · Enter", "Send · Enter")
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.running {
+                                    this.stop(cx);
+                                } else if !this.input.read(cx).value().trim().is_empty()
+                                    && this.config.active_route().is_some()
+                                {
+                                    this.submit(window, cx);
+                                }
+                            }))
+                            .child(if running {
+                                div()
+                                    .size(px(8.))
+                                    .rounded(px(1.5))
+                                    .bg(rgb(theme::colors().bg))
+                                    .into_any_element()
+                            } else {
+                                ui::icon(
+                                    "arrow-up",
+                                    12.,
+                                    if has_text && configured {
+                                        theme::colors().bg
+                                    } else {
+                                        theme::colors().faint
+                                    },
+                                )
+                                .into_any_element()
+                            }),
+                    ),
+            );
+        card
+    }
+
+    fn model_menu(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut menu = div()
+            .id("agent-model-menu")
+            .w(px(300.))
+            .max_h(px(330.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::section_label(tr!("选择模型", "CHOOSE MODEL")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("agent-model-menu-close")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_menu = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            );
+        if self.config.providers.is_empty() {
+            menu = menu.child(
+                div()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "还没有供应商。请到设置页添加，或从 ZCode 导入 mavis。",
+                                "No providers yet. Add one in Settings or import from ZCode."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("agent-menu-settings")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_menu = false;
+                                cx.emit(AgentEvent::OpenSettings);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("打开设置", "Open Settings")),
+                            ),
+                    ),
+            );
+        }
+        let active_provider = self.config.active_provider.clone();
+        let active_model = self.config.active_model.clone();
+        for provider in &self.config.providers {
+            let provider_id = provider.id.clone();
+            let provider_active = active_provider.as_deref() == Some(provider.id.as_str());
+            let mut section = div().flex().flex_col().gap_1().p(px(7.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(3.))
+                    .child(ui::icon(
+                        "sparkles",
+                        10.,
+                        if provider_active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().faint
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text))
+                            .child(provider.name.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .truncate()
+                            .max_w(px(140.))
+                            .text_size(px(7.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(provider.base_url.clone()),
+                    ),
+            );
+            for model in &provider.models {
+                let selected = provider_active && active_model.as_deref() == Some(model.as_str());
+                let provider_id = provider_id.clone();
+                let model_name = model.clone();
+                section = section.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("agent-model-{}-{model}", provider.id).into(),
+                        ))
+                        .h(px(24.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .bg(rgb(if selected {
+                            theme::colors().selection
+                        } else {
+                            theme::colors().panel
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_model(&provider_id, &model_name, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(if selected {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(model.clone()),
+                        )
+                        .child(div().flex_1())
+                        .when(selected, |row| {
+                            row.child(ui::icon("check", 10., theme::colors().accent))
+                        }),
+                );
+            }
+            menu = menu.child(section);
+        }
+        menu = menu.child(ui::divider()).child(
+            div()
+                .id("agent-menu-manage")
+                .h(px(28.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.model_menu = false;
+                    cx.emit(AgentEvent::OpenSettings);
+                }))
+                .child(ui::icon("settings", 10., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("管理供应商…", "Manage providers…")),
+                ),
+        );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("agent-model-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000022))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model_menu = false;
+                        cx.notify();
+                    })),
+            )
+            .child(div().absolute().top(px(38.)).right(px(8.)).child(menu))
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings section
+
+    pub fn render_settings_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(ui::section_label(tr!("AGENT 供应商", "AGENT PROVIDERS")))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "右侧栏的文献 agent 通过 OpenAI 兼容接口工作。供应商与模型保存在本机配置中；可从 ZCode 导入现有供应商。",
+                        "The sidebar agent uses OpenAI-compatible chat completions. Providers and models are stored in the local config; existing ZCode providers can be imported."
+                    )),
+            );
+        if let Some(form) = &self.provider_form {
+            let editing = form.editing.is_some();
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p(px(10.))
+                .rounded(px(7.))
+                .bg(rgb(theme::colors().panel_alt))
+                .border_1()
+                .border_color(rgb(theme::colors().accent))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => {
+                            this.save_provider_form(cx);
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            this.provider_form = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(if editing {
+                            tr!("编辑供应商", "Edit provider")
+                        } else {
+                            tr!("添加供应商", "Add provider")
+                        }),
+                )
+                .child(self.provider_field(tr!("名称", "NAME"), form.name.clone()))
+                .child(self.provider_field(tr!("Base URL", "BASE URL"), form.base_url.clone()))
+                .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
+                .child(self.provider_field(
+                    tr!("模型（逗号分隔）", "MODELS (COMMA SEPARATED)"),
+                    form.models.clone(),
+                ));
+            if let Some(error) = &form.error {
+                panel = panel.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(theme::colors().red))
+                        .child(error.clone()),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("agent-provider-save")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_provider_form(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("保存", "Save")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-provider-cancel")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.provider_form = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("取消", "Cancel")),
+                            ),
+                    ),
+            );
+            section = section.child(panel);
+        } else {
+            for (index, provider) in self.config.providers.iter().enumerate() {
+                let provider_active = self.config.active_provider.as_deref() == Some(&provider.id);
+                let active_model = self.config.active_model.clone();
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(10.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(if provider_active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon(
+                                "sparkles",
+                                13.,
+                                if provider_active {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(provider.name.clone()),
+                            )
+                            .when(provider_active, |row| {
+                                row.child(ui::chip(tr!("默认", "DEFAULT"), theme::colors().accent))
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("agent-provider-edit-{index}").into(),
+                                    ))
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("编辑供应商", "Edit provider")))
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_provider_form(Some(index), cx);
+                                    }))
+                                    .child(ui::icon("pencil", 10., theme::colors().muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("agent-provider-delete-{index}").into(),
+                                    ))
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("删除供应商", "Delete provider")))
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_provider(index, cx);
+                                    }))
+                                    .child(ui::icon("trash", 10., theme::colors().muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(provider.base_url.clone()),
+                    );
+                if provider.models.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("未配置模型", "No models")),
+                    );
+                } else {
+                    let mut models = div().flex().flex_wrap().gap_1();
+                    for model in &provider.models {
+                        let selected =
+                            provider_active && active_model.as_deref() == Some(model.as_str());
+                        let provider_id = provider.id.clone();
+                        let model_name = model.clone();
+                        models = models.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-settings-model-{}-{model}", provider.id).into(),
+                                ))
+                                .h(px(22.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(4.))
+                                .bg(rgb(if selected {
+                                    theme::colors().selection
+                                } else {
+                                    theme::colors().elevated
+                                }))
+                                .border_1()
+                                .border_color(rgb(if selected {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().border
+                                }))
+                                .cursor_pointer()
+                                .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_model(&provider_id, &model_name, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(if selected {
+                                            theme::colors().accent
+                                        } else {
+                                            theme::colors().text
+                                        }))
+                                        .child(model.clone()),
+                                )
+                                .when(selected, |row| {
+                                    row.child(ui::icon("check", 9., theme::colors().accent))
+                                }),
+                        );
+                    }
+                    card = card.child(models);
+                }
+                section = section.child(card);
+            }
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("agent-provider-add")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_provider_form(None, cx);
+                            }))
+                            .child(ui::icon("plus", 10., theme::colors().muted))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("添加供应商", "Add provider")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-provider-import")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_zcode(cx);
+                            }))
+                            .child(ui::icon("download", 10., theme::colors().muted))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("从 ZCode 导入", "Import from ZCode")),
+                            ),
+                    ),
+            );
+        }
+        if let Some(notice) = &self.settings_notice {
+            section = section.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().green))
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(error) = &self.settings_error {
+            section = section.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+        section.into_any_element()
+    }
+
+    fn provider_field(&self, label: &str, input: gpui::Entity<TextInput>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(ui::section_label(label))
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(input),
+            )
+    }
+}
+
+impl Render for AgentPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_submit {
+            self.pending_submit = false;
+            self.submit(window, cx);
+        }
+        let menu_open = self.model_menu;
+        let mut panel = div()
+            .relative()
+            .w(px(400.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().panel))
+            .border_l_1()
+            .border_color(rgb(theme::colors().border))
+            .child(self.header(cx))
+            .child(self.transcript(cx))
+            .child(self.composer(cx));
+        if menu_open {
+            panel = panel.child(self.model_menu(cx));
+        }
+        panel
+    }
+}
+
+/// Sidebar-width markdown normally renders tables as multi-line columns that
+/// are unreadable in a 400px panel. Convert pipe tables to compact bullet
+/// rows so tool results remain scannable.
+fn sidebar_markdown(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut output = String::with_capacity(markdown.len());
+    let mut index = 0;
+    while index < lines.len() {
+        if is_pipe_table_row(lines[index]) {
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while index < lines.len() && is_pipe_table_row(lines[index]) {
+                rows.push(parse_pipe_row(lines[index]));
+                index += 1;
+            }
+            if rows.len() >= 2 && rows[1].iter().all(|cell| is_table_separator(cell)) {
+                output.push_str("**");
+                output.push_str(&rows[0].join(" · "));
+                output.push_str("**");
+                output.push('\n');
+                output.push('\n');
+                for row in rows.iter().skip(2) {
+                    if row.iter().all(|cell| is_table_separator(cell)) {
+                        continue;
+                    }
+                    output.push_str("- ");
+                    output.push_str(&row.join(" · "));
+                    output.push('\n');
+                }
+            } else {
+                for row in &rows {
+                    output.push_str(&row.join(" · "));
+                    output.push('\n');
+                }
+            }
+            output.push('\n');
+        } else {
+            output.push_str(lines[index]);
+            output.push('\n');
+            index += 1;
+        }
+    }
+    output
+}
+
+fn is_pipe_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
+}
+
+fn parse_pipe_row(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn is_table_separator(cell: &str) -> bool {
+    !cell.is_empty() && cell.chars().all(|ch| matches!(ch, '-' | ':' | ' ')) && cell.contains('-')
+}
+
+/// JSON and URLs can exceed the sidebar width without a natural break. Insert
+/// soft line breaks for the expandable tool card preview.
+fn wrap_long_lines(text: &str, width: usize) -> String {
+    let mut output = String::with_capacity(text.len() + text.len() / width.max(1));
+    let mut line_len = 0;
+    for ch in text.chars() {
+        if line_len >= width && !ch.is_whitespace() {
+            output.push('\n');
+            line_len = 0;
+        }
+        output.push(ch);
+        if ch == '\n' {
+            line_len = 0;
+        } else {
+            line_len += 1;
+        }
+    }
+    output
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max).collect();
+    output.push('…');
+    output
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_markdown_tables_into_compact_rows() {
+        let markdown = "前文\n\n| 标题 | 年份 | DOI |\n| --- | --- | --- |\n| BERT | 2019 | 10.1/x |\n| GPT | 2020 | 10.1/y |\n\n后文";
+        let output = sidebar_markdown(markdown);
+        assert!(output.contains("**标题 · 年份 · DOI**"));
+        assert!(output.contains("- BERT · 2019 · 10.1/x"));
+        assert!(output.contains("- GPT · 2020 · 10.1/y"));
+        assert!(!output.contains("| ---"));
+        assert!(output.contains("后文"));
+    }
+}
