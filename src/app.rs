@@ -306,6 +306,45 @@ enum PageKind {
     Pdf { item_id: i64, path: PathBuf },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Appearance,
+    Library,
+    Agent,
+    About,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Library,
+        Self::Agent,
+        Self::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => tr!("通用", "General"),
+            Self::Appearance => tr!("外观", "Appearance"),
+            Self::Library => tr!("书库", "Library"),
+            Self::Agent => "Agent",
+            Self::About => tr!("关于", "About"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings",
+            Self::Appearance => "sun",
+            Self::Library => "library",
+            Self::Agent => "sparkles",
+            Self::About => "info",
+        }
+    }
+}
+
 enum TabContent {
     Note {
         entity: Entity<NoteWorkspace>,
@@ -575,7 +614,6 @@ struct OpenLiterature {
     palette_input: Entity<TextInput>,
     palette: Option<Palette>,
     scroll_handle: UniformListScrollHandle,
-    tab_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     focus_handle: gpui::FocusHandle,
     startup: StartupOptions,
@@ -608,6 +646,7 @@ struct OpenLiterature {
     quick_add_busy: bool,
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
+    settings_section: SettingsSection,
     pending_graph_note: Option<PathBuf>,
     columns: Vec<ColumnState>,
     table_scroll: ScrollHandle,
@@ -961,7 +1000,6 @@ impl OpenLiterature {
             palette_input,
             palette: None,
             scroll_handle: UniformListScrollHandle::new(),
-            tab_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             startup,
@@ -994,6 +1032,7 @@ impl OpenLiterature {
             quick_add_busy: false,
             settings_path_input,
             settings_path_error: None,
+            settings_section: SettingsSection::General,
             pending_graph_note: None,
             columns: load_columns(),
             table_scroll: ScrollHandle::new(),
@@ -1035,7 +1074,6 @@ impl OpenLiterature {
             self.selected_dir = item.folder.clone();
         }
         self.search_menu_open = false;
-        self.tab_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1054,7 +1092,6 @@ impl OpenLiterature {
             content: None,
         });
         self.active_tab = Some(id);
-        self.tab_scroll.scroll_to_bottom();
         cx.notify();
         id
     }
@@ -1073,7 +1110,6 @@ impl OpenLiterature {
             self.active_tab = Some(id);
         }
         self.search_menu_open = false;
-        self.tab_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1124,7 +1160,6 @@ impl OpenLiterature {
         });
         self.active_tab = Some(id);
         self.search_menu_open = false;
-        self.tab_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1240,7 +1275,6 @@ impl OpenLiterature {
         });
         self.active_tab = Some(id);
         self.search_menu_open = false;
-        self.tab_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1293,7 +1327,6 @@ impl OpenLiterature {
         });
         self.active_tab = Some(id);
         self.search_menu_open = false;
-        self.tab_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -3153,7 +3186,6 @@ impl OpenLiterature {
             self.active_tab = Some(id);
         }
         self.search_menu_open = false;
-        self.tab_scroll.scroll_to_bottom();
         let focus = self.focus_handle.clone();
         window.focus(&focus, cx);
         cx.notify();
@@ -5340,6 +5372,8 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().panel_alt))
             .border_b_1()
             .border_color(rgb(theme::colors().border));
+        // Browser-style tabs: every tab keeps a share of the strip and
+        // shrinks as more pages open, so no tab can be pushed out of view.
         let mut strip = div()
             .id("workspace-tab-strip")
             .flex()
@@ -5347,8 +5381,8 @@ impl OpenLiterature {
             .h_full()
             .flex_1()
             .min_w(px(0.))
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll);
+            .overflow_hidden();
+        let compact_tabs = self.tabs.len() > 7;
         for tab in &self.tabs {
             let active = self.active_tab == Some(tab.id);
             let tab_id = tab.id;
@@ -5358,12 +5392,14 @@ impl OpenLiterature {
                     .id(ElementId::named_usize("workspace-tab", tab.id as usize))
                     .h_full()
                     .w(px(200.))
-                    .flex_shrink_0()
+                    .min_w(px(0.))
+                    .flex_shrink_1()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .pl(px(12.))
-                    .pr(px(6.))
+                    .gap_1()
+                    .pl(px(8.))
+                    .pr(px(4.))
                     .bg(rgb(if active {
                         theme::colors().bg
                     } else {
@@ -5381,7 +5417,7 @@ impl OpenLiterature {
                     .border_color(if active {
                         rgb(theme::colors().accent)
                     } else {
-                        rgba(0x00000000)
+                        rgba(0x00000000).into()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(kind) = this
@@ -5399,15 +5435,17 @@ impl OpenLiterature {
                             cx.notify();
                         }
                     }))
-                    .child(ui::icon(
-                        self.tab_icon(tab),
-                        12.,
-                        if active {
-                            theme::colors().accent
-                        } else {
-                            theme::colors().muted
-                        },
-                    ))
+                    .when(!compact_tabs || active, |element| {
+                        element.child(div().flex_shrink_0().child(ui::icon(
+                            self.tab_icon(tab),
+                            10.,
+                            if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().muted
+                            },
+                        )))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -5421,25 +5459,28 @@ impl OpenLiterature {
                             }))
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .id(ElementId::named_usize(
-                                "workspace-tab-close",
-                                tab.id as usize,
-                            ))
-                            .size(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!("关闭标签页", "Close tab")))
-                            .hover(|style| style.bg(rgb(theme::colors().active)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_tab(tab_id, window, cx);
-                            }))
-                            .child(ui::icon("x", 9., theme::colors().faint)),
-                    ),
+                    .when(!compact_tabs || active, |element| {
+                        element.child(
+                            div()
+                                .id(ElementId::named_usize(
+                                    "workspace-tab-close",
+                                    tab_id as usize,
+                                ))
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("关闭标签页", "Close tab")))
+                                .hover(|style| style.bg(rgb(theme::colors().active)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_tab(tab_id, window, cx);
+                                }))
+                                .child(ui::icon("x", 9., theme::colors().faint)),
+                        )
+                    }),
             );
         }
         bar = bar.child(strip).child(
@@ -8574,6 +8615,90 @@ impl OpenLiterature {
             .child(right)
     }
 
+    fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut nav = div().flex().flex_col().gap(px(1.)).px(px(8.));
+        for section in SettingsSection::ALL {
+            let active = self.settings_section == section;
+            nav = nav.child(
+                div()
+                    .id(ElementId::Name(format!("settings-nav-{section:?}").into()))
+                    .h(px(31.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .bg(if active {
+                        rgb(theme::colors().selection)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_section = section;
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        section.icon(),
+                        11.,
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(section.label()),
+                    ),
+            );
+        }
+
+        div()
+            .w(px(196.))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().panel_alt))
+            .border_r_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .h(px(52.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("settings", 13., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("设置", "Settings")),
+                    ),
+            )
+            .child(nav)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px(px(14.))
+                    .pb(px(12.))
+                    .text_size(px(8.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("Ctrl+, 打开 · Esc 关闭", "Ctrl+, open · Esc close")),
+            )
+    }
+
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let light = theme::is_light_mode();
         let chinese = i18n::is_zh();
@@ -8639,61 +8764,130 @@ impl OpenLiterature {
                     element.child(ui::icon("check", 13., theme::colors().accent))
                 })
         };
+        let heading = |title: &'static str, detail: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb(px(2.))
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(detail),
+                )
+        };
+        let hint = |text: String| {
+            div()
+                .text_size(px(9.5))
+                .line_height(px(15.))
+                .text_color(rgb(theme::colors().faint))
+                .child(text)
+        };
+        let shortcut = |keys: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .py(px(5.))
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_size(px(9.))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().text))
+                        .child(keys),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(label),
+                )
+        };
 
-        let mut panel = div()
-            .id("settings-panel")
+        let mut content = div()
             .w_full()
             .max_w(px(760.))
-            .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgb(theme::colors().elevated))
-            .border_1()
-            .border_color(rgb(theme::colors().border))
-            .rounded_lg()
-            .overflow_hidden()
-            .child(
-                div()
-                    .h(px(50.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(theme::colors().border))
-                    .child(ui::icon("settings", 15., theme::colors().accent))
+            .gap_3()
+            .pb(px(24.));
+
+        match self.settings_section {
+            SettingsSection::General => {
+                content = content
+                    .child(heading(
+                        tr!("通用", "General"),
+                        tr!(
+                            "界面语言与常用快捷键。",
+                            "Interface language and common shortcuts."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("设置", "Settings")),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("settings-close")
-                            .size(px(26.))
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!("关闭设置页", "Close settings")))
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_settings(window, cx);
-                            }))
-                            .child(ui::icon("x", 13., theme::colors().muted)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p(px(18.))
-                    .child(ui::section_label(tr!("外观", "APPEARANCE")))
+                            .gap_2()
+                            .child(
+                                option(
+                                    "language-zh",
+                                    "book-open",
+                                    "中文",
+                                    tr!("中文界面与提示", "Chinese interface and messages"),
+                                    chinese,
+                                    chinese,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_language(i18n::Lang::Zh, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                option(
+                                    "language-en",
+                                    "book-open",
+                                    "English",
+                                    tr!("英文界面与提示", "English interface and messages"),
+                                    !chinese,
+                                    !chinese,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_language(i18n::Lang::En, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("快捷键", "KEYBOARD SHORTCUTS")))
+                    .child(shortcut("Ctrl+F", tr!("聚焦搜索", "Focus search")))
+                    .child(shortcut("Ctrl+P", tr!("快速打开文献", "Quick open")))
+                    .child(shortcut("Ctrl+Shift+P", tr!("命令面板", "Command palette")))
+                    .child(shortcut("Ctrl+B", tr!("显示/隐藏侧边栏", "Toggle sidebar")))
+                    .child(shortcut("Ctrl+W", tr!("关闭当前标签", "Close current tab")))
+                    .child(shortcut("Ctrl+,", tr!("打开设置", "Open settings")));
+            }
+            SettingsSection::Appearance => {
+                content = content
+                    .child(heading(
+                        tr!("外观", "Appearance"),
+                        tr!(
+                            "选择适合阅读与写作的界面明暗。",
+                            "Pick the interface tone that suits reading and writing."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("主题", "THEME")))
                     .child(
                         div()
                             .flex()
@@ -8725,40 +8919,23 @@ impl OpenLiterature {
                                 })),
                             ),
                     )
-                    .child(ui::divider())
-                    .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                option(
-                                    "language-zh",
-                                    "book-open",
-                                    "中文",
-                                    tr!("中文界面与提示", "Chinese interface and messages"),
-                                    chinese,
-                                    chinese,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_language(i18n::Lang::Zh, cx);
-                                })),
-                            )
-                            .child(
-                                option(
-                                    "language-en",
-                                    "book-open",
-                                    "English",
-                                    tr!("英文界面与提示", "English interface and messages"),
-                                    !chinese,
-                                    !chinese,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_language(i18n::Lang::En, cx);
-                                })),
-                            ),
-                    )
-                    .child(ui::divider())
+                        hint(tr!(
+                            "主题会立即应用到书库、笔记、PDF 与右侧 Agent。",
+                            "The theme applies immediately to the library, notes, PDFs and the agent sidebar."
+                        )
+                        .to_string()),
+                    );
+            }
+            SettingsSection::Library => {
+                content = content
+                    .child(heading(
+                        tr!("书库", "Library"),
+                        tr!(
+                            "选择书库根目录；每篇文献保存在独立文件夹中。",
+                            "Choose the library root; each paper lives in its own folder."
+                        ),
+                    ))
                     .child(ui::section_label(tr!("书库文件夹", "LIBRARY FOLDER")))
                     .child(
                         div()
@@ -8863,49 +9040,82 @@ impl OpenLiterature {
                             }),
                     )
                     .child(
-                        div()
-                            .text_size(px(9.5))
-                            .line_height(px(15.))
-                            .text_color(rgb(theme::colors().faint))
-                            .child(tr!(
-                                "每篇文献都保存在独立文件夹中：paper.pdf、notes.md、images/ 与 metadata.json。",
-                                "Every paper lives in its own folder: paper.pdf, notes.md, images/ and metadata.json."
-                            )),
-                    )
-                    .child(ui::divider())
+                        hint(tr!(
+                            "每篇文献都保存在独立文件夹中：paper.pdf、notes.md、images/ 与 metadata.json。",
+                            "Every paper lives in its own folder: paper.pdf, notes.md, images/ and metadata.json."
+                        )
+                        .to_string()),
+                    );
+            }
+            SettingsSection::Agent => {
+                content = content
+                    .child(heading(
+                        tr!("Agent", "Agent"),
+                        tr!(
+                            "右侧栏文献 agent 的供应商、模型与上下文管理。",
+                            "Providers, models and context management for the sidebar agent."
+                        ),
+                    ))
                     .child(
                         self.agent
                             .update(cx, |agent, cx| agent.render_settings_section(cx)),
-                    )
-                    .child(ui::divider())
+                    );
+            }
+            SettingsSection::About => {
+                content = content
+                    .child(heading(
+                        tr!("关于", "About"),
+                        tr!(
+                            "本机文献库与写作工作区。",
+                            "A local-first library and writing workspace."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("版本", "VERSION")))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(ui::icon("library", 15., theme::colors().accent))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(format!("OpenLiterature v{}", env!("CARGO_PKG_VERSION"))),
+                                    .text_size(px(11.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child("OpenLiterature"),
                             )
-                            .child(div().flex_1())
                             .child(
                                 div()
                                     .text_size(px(9.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
-                                    .child(tr!("Ctrl+, 打开设置 · Esc 关闭", "Ctrl+, opens settings · Esc closes")),
+                                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                             ),
-                    ),
-            );
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("本地数据", "LOCAL DATA")))
+                    .child(hint(format!(
+                        "{} {}",
+                        tr!("当前书库：", "Current library:"),
+                        self.library_root.display()
+                    )))
+                    .child(
+                        hint(tr!(
+                            "所有文献、笔记与 PDF 都保存在本机；设置与 Agent 供应商配置保存在应用配置目录。",
+                            "Papers, notes and PDFs stay on this machine; settings and agent providers live in the app config directory."
+                        )
+                        .to_string()),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("提示", "TIPS")))
+                    .child(shortcut("Ctrl+,", tr!("打开设置", "Open settings")))
+                    .child(shortcut("Esc", tr!("关闭设置", "Close settings")));
+            }
+        }
 
         if let Some(notice) = &self.notice {
-            panel = panel.child(
+            content = content.child(
                 div()
-                    .mx(px(18.))
-                    .mb(px(16.))
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(5.))
@@ -8919,19 +9129,26 @@ impl OpenLiterature {
             );
         }
 
+        let sidebar = self.render_settings_sidebar(cx);
         div()
             .id("settings-page")
             .flex()
-            .flex_col()
+            .flex_row()
             .flex_1()
             .min_h(px(0.))
             .h_full()
-            .items_center()
-            .overflow_y_scroll()
-            .px(px(24.))
-            .py(px(30.))
+            .bg(rgb(theme::colors().bg))
             .key_context("Settings")
-            .child(panel)
+            .child(sidebar)
+            .child(
+                div()
+                    .id("settings-content-scroll")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(div().w_full().px(px(28.)).py(px(26.)).child(content)),
+            )
             .into_any_element()
     }
 
