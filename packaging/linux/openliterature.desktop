@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=OpenLiterature
+Comment=Local-first literature manager and writing workspace
+Exec=openliterature
+Icon=openliterature
+Terminal=false
+Type=Application
+Categories=Office;Education;
+Keywords=literature;research;papers;notes;pdf;
