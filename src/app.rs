@@ -4105,6 +4105,7 @@ impl Render for OpenLiterature {
             cx.notify();
         }
         let mut body = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
@@ -4112,12 +4113,16 @@ impl Render for OpenLiterature {
             .overflow_hidden();
         if self.show_sidebar {
             body = body.child(self.render_sidebar(cx));
-            body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
         }
         body = body.child(self.render_workspace(window, cx));
         if self.show_details {
-            body = body.child(self.render_panel_resize_handle(ResizePanel::Agent, cx));
             body = body.child(self.agent.clone());
+        }
+        if self.show_sidebar {
+            body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
+        }
+        if self.show_details {
+            body = body.child(self.render_panel_resize_handle(ResizePanel::Agent, cx));
         }
 
         let mut root = div()
@@ -5026,14 +5031,15 @@ impl OpenLiterature {
             ResizePanel::Sidebar => "sidebar-resize-handle",
             ResizePanel::Agent => "agent-resize-handle",
         };
-        div()
+        let mut handle = div()
             .id(id)
+            .absolute()
+            .top_0()
             .w(px(8.))
             .h_full()
-            .flex_shrink_0()
             .occlude()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -5045,8 +5051,12 @@ impl OpenLiterature {
                     cx.stop_propagation();
                     cx.notify();
                 }),
-            )
-            .into_any_element()
+            );
+        handle = match panel {
+            ResizePanel::Sidebar => handle.left(px(self.sidebar_width - 4.)),
+            ResizePanel::Agent => handle.right(px(self.agent_width - 4.)),
+        };
+        handle.into_any_element()
     }
 
     fn render_panel_resize_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
