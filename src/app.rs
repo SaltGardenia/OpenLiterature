@@ -3952,6 +3952,7 @@ impl OpenLiterature {
             "table" => tr!("总览页", "Overview"),
             "network" => tr!("关系图", "Graph"),
             "file-text" => tr!("模板", "Templates"),
+            "sparkles" => tr!("提示词", "Prompts"),
             "refresh" => tr!("刷新", "Refresh"),
             "plus" => tr!("新建文献", "New item"),
             "folder-plus" => tr!("新建文件夹", "New folder"),
@@ -4311,6 +4312,17 @@ impl OpenLiterature {
                         }),
                         cx,
                         |this, _, _, cx| this.open_templates_tab(cx),
+                    ))
+                    .child(self.icon_button(
+                        "open-prompts",
+                        "sparkles",
+                        self.active_tab.is_some_and(|id| {
+                            self.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
+                        }),
+                        cx,
+                        |this, _, _, cx| this.open_prompts_tab(cx),
                     )),
             )
             .child(
@@ -4386,17 +4398,6 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .pr(px(8.))
-                    .child(self.icon_button(
-                        "open-prompts",
-                        "sparkles",
-                        self.active_tab.is_some_and(|id| {
-                            self.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
-                        }),
-                        cx,
-                        |this, _, _, cx| this.open_prompts_tab(cx),
-                    ))
                     .child(self.icon_button(
                         "open-settings",
                         "settings",
