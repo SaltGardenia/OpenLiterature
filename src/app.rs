@@ -465,6 +465,11 @@ struct InlineEdit {
     input: Entity<TextInput>,
 }
 
+struct TemplateRename {
+    path: PathBuf,
+    input: Entity<TextInput>,
+}
+
 struct TreeMenu {
     position: gpui::Point<gpui::Pixels>,
     path: PathBuf,
@@ -727,6 +732,7 @@ struct OpenLiterature {
     metadata_fetch: Option<MetadataFetch>,
     pending_delete: Option<PendingDelete>,
     inline_edit: Option<InlineEdit>,
+    template_rename: Option<TemplateRename>,
     tree_menu: Option<TreeMenu>,
     quick_add_busy: bool,
     settings_path_input: Entity<TextInput>,
@@ -1128,6 +1134,7 @@ impl OpenLiterature {
             metadata_fetch: None,
             pending_delete: None,
             inline_edit: None,
+            template_rename: None,
             tree_menu: None,
             quick_add_busy: false,
             settings_path_input,
@@ -1805,6 +1812,7 @@ impl OpenLiterature {
                 self.notice = None;
                 self.library = library;
                 self.library_root = root;
+                self.template_rename = None;
                 self.tree_dirty = true;
                 self.onboarding = false;
                 self.onboarding_error = None;
@@ -2958,6 +2966,7 @@ impl OpenLiterature {
                 PageKind::Note { path: open, .. } | PageKind::Pdf { path: open, .. } => {
                     open == path || open.starts_with(path)
                 }
+                PageKind::Template(open) => open == path || open.starts_with(path),
                 _ => false,
             })
             .map(|tab| tab.id)
@@ -2973,6 +2982,7 @@ impl OpenLiterature {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.template_rename = None;
         let parent = match kind {
             InlineKind::NewItem => {
                 let items = self.library_root.join("items");
@@ -3021,6 +3031,7 @@ impl OpenLiterature {
     }
 
     fn start_inline_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.template_rename = None;
         let Some(parent) = path.parent().map(Path::to_path_buf) else {
             return;
         };
@@ -3058,6 +3069,116 @@ impl OpenLiterature {
     fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
         self.inline_edit = None;
         self.tree_dirty = true;
+        cx.notify();
+    }
+
+    fn start_template_rename(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        let weak = cx.weak_entity();
+        let submit = weak.clone();
+        let cancel = weak.clone();
+        let input = cx.new(|cx| {
+            TextInput::with_content(tr!("模板文件名", "Template file name"), &name, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.commit_template_rename(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = cancel.update(app, |this, cx| this.cancel_template_rename(cx));
+                })
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        self.inline_edit = None;
+        self.tree_dirty = true;
+        self.template_rename = Some(TemplateRename { path, input });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn cancel_template_rename(&mut self, cx: &mut Context<Self>) {
+        self.template_rename = None;
+        cx.notify();
+    }
+
+    fn commit_template_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.template_rename.as_ref() else {
+            return;
+        };
+        let old_path = rename.path.clone();
+        let raw = rename.input.read(cx).content().trim().to_string();
+        if raw.is_empty() {
+            self.set_status(tr!("请输入名称。", "Enter a name."), cx);
+            return;
+        }
+        if raw
+            .chars()
+            .any(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            self.set_status(
+                tr!(
+                    "名称不能包含路径分隔符或特殊字符。",
+                    "The name cannot contain a path separator or special characters."
+                ),
+                cx,
+            );
+            return;
+        }
+        let file_name = if raw.to_ascii_lowercase().ends_with(".md") {
+            raw
+        } else if Path::new(&raw).extension().is_some() {
+            self.set_status(
+                tr!(
+                    "模板文件名需要以 .md 结尾。",
+                    "Template names must end in .md."
+                ),
+                cx,
+            );
+            return;
+        } else {
+            format!("{raw}.md")
+        };
+        if file_name.starts_with('.') {
+            self.set_status(
+                tr!("请输入可见的文件名。", "Enter a visible file name."),
+                cx,
+            );
+            return;
+        }
+        let parent = old_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.library_root.join("templates"));
+        let new_path = parent.join(&file_name);
+        if new_path == old_path {
+            self.template_rename = None;
+            cx.notify();
+            return;
+        }
+        if new_path.exists() {
+            self.set_status(
+                tr!(
+                    "同名文件或文件夹已存在。",
+                    "A file or folder with this name already exists."
+                ),
+                cx,
+            );
+            return;
+        }
+        self.close_tabs_for_path(&old_path, cx);
+        if let Err(error) = fs::rename(&old_path, &new_path) {
+            self.set_status(format!("{error}"), cx);
+            return;
+        }
+        self.template_rename = None;
+        self.set_status(tr!("已重命名模板", "Template renamed"), cx);
         cx.notify();
     }
 
@@ -3441,6 +3562,7 @@ impl OpenLiterature {
         self.library_root = path.clone();
         self.library = loaded.library;
         self.notice = loaded.notice;
+        self.template_rename = None;
         self.tree_dirty = true;
         self.startup.demo = false;
         self.startup.library = None;
@@ -3862,6 +3984,14 @@ impl OpenLiterature {
     }
 
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_edit.is_some() {
+            self.commit_inline_edit(cx);
+            return;
+        }
+        if self.template_rename.is_some() {
+            self.commit_template_rename(cx);
+            return;
+        }
         self.open_selected(cx);
     }
 
@@ -3907,6 +4037,11 @@ impl OpenLiterature {
         }
         if self.inline_edit.is_some() {
             self.inline_edit = None;
+            cx.notify();
+            return;
+        }
+        if self.template_rename.is_some() {
+            self.template_rename = None;
             cx.notify();
             return;
         }
@@ -5161,7 +5296,7 @@ impl OpenLiterature {
             .px(px(10.))
             .border_b_1()
             .border_color(rgb(theme::colors().border_soft))
-            .child(ui::section_label(tr!("书库", "LIBRARY")));
+            .child(ui::section_label(tr!("文献库", "LIBRARY")));
         let mut actions = div().flex().items_center().gap_1();
         actions = actions
             .child(self.icon_button(
@@ -5310,6 +5445,7 @@ impl OpenLiterature {
             .h_full()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .bg(rgb(theme::colors().panel))
             .border_r_1()
             .border_color(rgb(theme::colors().border))
@@ -5335,15 +5471,19 @@ impl OpenLiterature {
                 }
             }
         };
+        // Buttons live inside a fixed-width box so a long name can never push
+        // them outside the sidebar or underneath the input text.
+        let box_width = 160.;
         div()
             .id("tree-inline-row")
             .h(px(25.))
-            .w_full()
+            .w(px((self.sidebar_width - 12.).max(140.)))
             .flex()
             .items_center()
             .gap_1()
             .pl(px(6. + depth as f32 * 12.))
             .pr(px(6.))
+            .overflow_hidden()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
                     "enter" => {
@@ -5360,43 +5500,68 @@ impl OpenLiterature {
             .child(ui::icon(icon, 12., theme::colors().accent))
             .child(
                 div()
+                    .relative()
                     .h(px(22.))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .px(px(6.))
+                    .w(px(box_width))
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .rounded_sm()
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
-                    .child(input),
-            )
-            .child(
-                div()
-                    .id("tree-inline-confirm")
-                    .size(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edit(cx)))
-                    .child(ui::icon("check", 10., theme::colors().accent)),
-            )
-            .child(
-                div()
-                    .id("tree-inline-cancel")
-                    .size(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_inline_edit(cx)))
-                    .child(ui::icon("x", 9., theme::colors().faint)),
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(6.))
+                            .right(px(46.))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(input),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.))
+                            .top(px(1.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("tree-inline-confirm")
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_inline_edit(cx);
+                                    }))
+                                    .child(ui::icon("check", 10., theme::colors().accent)),
+                            )
+                            .child(
+                                div()
+                                    .id("tree-inline-cancel")
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_inline_edit(cx);
+                                    }))
+                                    .child(ui::icon("x", 9., theme::colors().faint)),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -6431,7 +6596,11 @@ impl OpenLiterature {
         row
     }
 
-    fn render_templates_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_templates_page(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let templates_dir = self.library_root.join("templates");
         let _ = fs::create_dir_all(&templates_dir);
         let mut files: Vec<PathBuf> = fs::read_dir(&templates_dir)
@@ -6451,37 +6620,114 @@ impl OpenLiterature {
             .unwrap_or_default();
         files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
         let template_count = files.len();
-        let mut cards = div().flex().flex_wrap().gap_2();
+        let renaming_path = self
+            .template_rename
+            .as_ref()
+            .map(|rename| rename.path.clone());
+        let mut cards = div().flex().flex_col().gap_1().max_w(px(720.));
         for path in files {
-            let name = path
-                .file_stem()
+            let file_name = path
+                .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or("template")
+                .unwrap_or("template.md")
                 .to_string();
-            let preview = fs::read_to_string(&path)
-                .ok()
-                .map(|text| {
-                    text.lines()
-                        .find(|line| !line.trim().is_empty())
-                        .unwrap_or("")
-                        .trim_start_matches('#')
-                        .trim()
-                        .chars()
-                        .take(60)
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
+            let row_id = format!("template-{}", path.display());
+            if renaming_path.as_ref().is_some_and(|open| open == &path) {
+                let input = self
+                    .template_rename
+                    .as_ref()
+                    .map(|rename| rename.input.clone());
+                if let Some(input) = input {
+                    cards = cards.child(
+                        div()
+                            .id(ElementId::Name(format!("{row_id}-rename").into()))
+                            .h(px(36.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "enter" => {
+                                        this.commit_template_rename(cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "escape" => {
+                                        this.cancel_template_rename(cx);
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(ui::icon("file-text", 12., theme::colors().accent))
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .px(px(6.))
+                                    .overflow_hidden()
+                                    .rounded_sm()
+                                    .bg(rgb(theme::colors().bg))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().accent))
+                                    .child(input),
+                            )
+                            .child(
+                                div()
+                                    .id("template-rename-confirm")
+                                    .size(px(22.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_template_rename(cx);
+                                    }))
+                                    .child(ui::icon("check", 10., theme::colors().accent)),
+                            )
+                            .child(
+                                div()
+                                    .id("template-rename-cancel")
+                                    .size(px(22.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_template_rename(cx);
+                                    }))
+                                    .child(ui::icon("x", 9., theme::colors().faint)),
+                            ),
+                    );
+                }
+                continue;
+            }
             let open_path = path.clone();
+            let rename_path = path.clone();
             cards = cards.child(
                 div()
-                    .id(ElementId::Name(format!("template-{name}").into()))
-                    .w(px(226.))
-                    .h(px(92.))
+                    .id(ElementId::Name(row_id.clone().into()))
+                    .h(px(36.))
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p(px(10.))
-                    .rounded(px(7.))
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .rounded(px(6.))
                     .bg(rgb(theme::colors().panel_alt))
                     .border_1()
                     .border_color(rgb(theme::colors().border))
@@ -6490,39 +6736,34 @@ impl OpenLiterature {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_template(open_path.clone(), window, cx);
                     }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ui::icon("file-text", 12., theme::colors().accent))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child(name),
-                            ),
-                    )
+                    .child(ui::icon("file-text", 12., theme::colors().accent))
                     .child(
                         div()
                             .flex_1()
-                            .min_h(px(0.))
-                            .overflow_hidden()
-                            .text_size(px(9.))
-                            .line_height(px(13.))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(preview),
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(file_name),
                     )
                     .child(
                         div()
-                            .text_size(px(8.))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(path.display().to_string()),
+                            .id(ElementId::Name(format!("{row_id}-rename-button").into()))
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("重命名模板", "Rename template")))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.start_template_rename(rename_path.clone(), window, cx);
+                            }))
+                            .child(ui::icon("pencil", 11., theme::colors().muted)),
                     ),
             );
         }
