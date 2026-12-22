@@ -10,6 +10,7 @@ mod config;
 mod data;
 mod i18n;
 mod pdf;
+mod pdf_ocr;
 mod theme;
 mod ui;
 mod update;

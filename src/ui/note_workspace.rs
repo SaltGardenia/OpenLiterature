@@ -69,6 +69,44 @@ impl NoteWorkspace {
         Self::new_at_path(item, note_path, window, cx)
     }
 
+    /// Open a standalone Markdown file, used by templates. There is no library
+    /// item behind it, so autosave writes straight back to the same path.
+    pub fn new_file(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let markdown = fs::read_to_string(&path).unwrap_or_default();
+        if !path.exists() {
+            let _ = fs::write(&path, &markdown);
+        }
+        let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(markdown));
+        let editor_subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.dirty = true;
+                this.save_error = None;
+                this.schedule_autosave(cx);
+                cx.notify();
+            }
+        });
+        let title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("template")
+            .to_string();
+        Self {
+            item_id: -1,
+            item_title: title,
+            folder: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            note_path: path,
+            editor,
+            mode: NoteMode::Read,
+            dirty: false,
+            save_error: None,
+            save_generation: 0,
+            _editor_subscription: editor_subscription,
+        }
+    }
+
     pub fn new_at_path(
         item: &Item,
         note_path: PathBuf,
@@ -336,9 +374,9 @@ impl NoteWorkspace {
                     .h_full()
                     .w_full()
                     .p(px(26.))
-                    .font_family(theme::MONO)
-                    .text_size(px(13.))
-                    .line_height(px(22.)),
+                    .font(theme::sans_font())
+                    .text_size(theme::reading_font_size())
+                    .line_height(theme::reading_line_height()),
             )
     }
 
@@ -348,7 +386,7 @@ impl NoteWorkspace {
         let dark = !theme::is_light_mode();
         let style = TextViewStyle {
             paragraph_gap: rems(0.8),
-            heading_base_font_size: px(18.),
+            heading_base_font_size: theme::reading_font_size() + px(3.),
             highlight_theme: if dark {
                 HighlightTheme::default_dark()
             } else {
@@ -362,6 +400,8 @@ impl NoteWorkspace {
             SharedString::from(markdown),
         )
         .selectable(true)
+        .text_size(theme::reading_font_size())
+        .line_height(theme::reading_line_height())
         .style(style)
         .image_source(move |uri| {
             let raw = uri.to_string();

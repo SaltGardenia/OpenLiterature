@@ -4185,6 +4185,7 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "ureq",
+ "windows 0.61.3",
  "winresource",
 ]
 

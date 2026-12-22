@@ -18,12 +18,34 @@ pub struct ColumnPref {
     pub width: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Interface and reading font family. `IBM Plex Sans` is bundled.
+    pub font_family: String,
+    /// Reading text size in points/pixels.
+    pub font_size: f32,
+    /// Reading line-height multiplier.
+    pub line_height: f32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            font_family: crate::theme::SANS.to_string(),
+            font_size: 15.0,
+            line_height: 1.7,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub library_root: Option<PathBuf>,
     pub overview_columns: Vec<ColumnPref>,
     pub agent: crate::agent::config::AgentConfig,
+    pub ui: UiConfig,
 }
 
 pub fn config_path() -> PathBuf {
@@ -56,6 +78,12 @@ pub fn save_overview_columns(columns: Vec<ColumnPref>) -> Result<()> {
 pub fn save_agent(agent: &crate::agent::config::AgentConfig) -> Result<()> {
     let mut config = load();
     config.agent = agent.clone();
+    save(&config)
+}
+
+pub fn save_ui(ui: &UiConfig) -> Result<()> {
+    let mut config = load();
+    config.ui = ui.clone();
     save(&config)
 }
 

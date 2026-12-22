@@ -9,10 +9,11 @@ use std::{
 };
 
 use gpui::{
-    Bounds, Context, EventEmitter, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Render, ScrollEvent, Window, canvas, div, point, prelude::*, px, relative,
-    rgb,
+    AnyElement, Bounds, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Render, ScrollEvent, Subscription, Window, canvas, div,
+    point, prelude::*, px, relative, rgb, rgba,
 };
+use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use crate::{
     i18n::tr,
@@ -36,6 +37,44 @@ struct DragState {
     moved: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Appearance {
+    arrows: bool,
+    text_opacity: f32,
+    node_scale: f32,
+    link_width: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            arrows: false,
+            text_opacity: 1.0,
+            node_scale: 1.0,
+            link_width: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Forces {
+    center: f32,
+    repel: f32,
+    attract: f32,
+    distance: f32,
+}
+
+impl Default for Forces {
+    fn default() -> Self {
+        Self {
+            center: 0.52,
+            repel: 10.0,
+            attract: 1.0,
+            distance: 250.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum GraphEvent {
     OpenNote(PathBuf),
@@ -46,29 +85,164 @@ pub struct GraphView {
     links: Vec<(usize, usize)>,
     positions: Vec<(f32, f32)>,
     zoom: f32,
+    pan: (f32, f32),
     drag: Option<DragState>,
+    pan_drag: Option<((f32, f32), (f32, f32))>,
     viewport: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    appearance: Appearance,
+    forces: Forces,
+    settings_open: bool,
+    opacity_slider: Entity<SliderState>,
+    node_slider: Entity<SliderState>,
+    link_slider: Entity<SliderState>,
+    center_slider: Entity<SliderState>,
+    repel_slider: Entity<SliderState>,
+    attract_slider: Entity<SliderState>,
+    distance_slider: Entity<SliderState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn make_slider(
+    cx: &mut Context<GraphView>,
+    min: f32,
+    max: f32,
+    step: f32,
+    value: f32,
+) -> Entity<SliderState> {
+    cx.new(|_| {
+        SliderState::new()
+            .min(min)
+            .max(max)
+            .step(step)
+            .default_value(value)
+    })
+}
+
+fn slider_value(value: SliderValue) -> f32 {
+    match value {
+        SliderValue::Single(value) => value,
+        SliderValue::Range(start, _) => start,
+    }
+}
+
+/// Returns the slider's value and whether the interaction just ended, which is
+/// the signal to recompute the force layout once instead of on every tick.
+fn event_value(event: &SliderEvent) -> (f32, bool) {
+    match event {
+        SliderEvent::Change(value) => (slider_value(*value), false),
+        SliderEvent::Release(value) => (slider_value(*value), true),
+    }
 }
 
 impl EventEmitter<GraphEvent> for GraphView {}
 
 impl GraphView {
-    pub fn new(root: &Path, note_titles: &[(PathBuf, String)]) -> Self {
+    pub fn new(root: &Path, note_titles: &[(PathBuf, String)], cx: &mut Context<Self>) -> Self {
         let (nodes, links) = scan_graph(root, note_titles);
-        let positions = layout(nodes.len(), &links);
+        let forces = Forces::default();
+        let positions = layout(nodes.len(), &links, &forces);
+        let opacity_slider = make_slider(cx, 0.0, 1.0, 0.05, 1.0);
+        let node_slider = make_slider(cx, 0.5, 2.5, 0.1, 1.0);
+        let link_slider = make_slider(cx, 0.5, 4.0, 0.1, 1.0);
+        let center_slider = make_slider(cx, 0.0, 1.0, 0.01, 0.52);
+        let repel_slider = make_slider(cx, 1.0, 30.0, 0.5, 10.0);
+        let attract_slider = make_slider(cx, 0.0, 3.0, 0.05, 1.0);
+        let distance_slider = make_slider(cx, 60.0, 480.0, 10.0, 250.0);
+        let mut subscriptions = Vec::new();
+        subscriptions.push(
+            cx.subscribe(&opacity_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, _) = event_value(event);
+                this.appearance.text_opacity = value;
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&node_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, _) = event_value(event);
+                this.appearance.node_scale = value;
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&link_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, _) = event_value(event);
+                this.appearance.link_width = value;
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&center_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, released) = event_value(event);
+                this.forces.center = value;
+                if released {
+                    this.relayout();
+                }
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&repel_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, released) = event_value(event);
+                this.forces.repel = value;
+                if released {
+                    this.relayout();
+                }
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&attract_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, released) = event_value(event);
+                this.forces.attract = value;
+                if released {
+                    this.relayout();
+                }
+                cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&distance_slider, |this, _, event: &SliderEvent, cx| {
+                let (value, released) = event_value(event);
+                this.forces.distance = value;
+                if released {
+                    this.relayout();
+                }
+                cx.notify();
+            }),
+        );
         Self {
             nodes,
             links,
             positions,
             zoom: 1.0,
+            pan: (0.0, 0.0),
             drag: None,
+            pan_drag: None,
             viewport: Rc::new(Cell::new(None)),
+            appearance: Appearance::default(),
+            forces,
+            settings_open: true,
+            opacity_slider,
+            node_slider,
+            link_slider,
+            center_slider,
+            repel_slider,
+            attract_slider,
+            distance_slider,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn relayout(&mut self) {
+        self.positions = layout(self.nodes.len(), &self.links, &self.forces);
     }
 
     fn display_pos(&self, index: usize) -> (f32, f32) {
         let (x, y) = self.positions[index];
-        (0.5 + (x - 0.5) * self.zoom, 0.5 + (y - 0.5) * self.zoom)
+        (
+            0.5 + (x - 0.5) * self.zoom + self.pan.0,
+            0.5 + (y - 0.5) * self.zoom + self.pan.1,
+        )
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -89,7 +263,35 @@ impl GraphView {
         cx.stop_propagation();
     }
 
+    fn start_pan(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some((origin_x, origin_y, width, height)) = self.viewport.get() else {
+            return;
+        };
+        let start = (
+            (f32::from(event.position.x) - origin_x) / width.max(1.0),
+            (f32::from(event.position.y) - origin_y) / height.max(1.0),
+        );
+        self.pan_drag = Some((start, self.pan));
+        cx.notify();
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some((start, pan_start)) = self.pan_drag {
+            if !event.dragging() {
+                return;
+            }
+            let Some((origin_x, origin_y, width, height)) = self.viewport.get() else {
+                return;
+            };
+            let x = (f32::from(event.position.x) - origin_x) / width.max(1.0);
+            let y = (f32::from(event.position.y) - origin_y) / height.max(1.0);
+            self.pan = (pan_start.0 + x - start.0, pan_start.1 + y - start.1);
+            cx.notify();
+            return;
+        }
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
@@ -115,7 +317,9 @@ impl GraphView {
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.pan_drag = None;
         let Some(drag) = self.drag.take() else {
+            cx.notify();
             return;
         };
         if !drag.moved {
@@ -138,6 +342,195 @@ impl GraphView {
         self.set_zoom(zoom, cx);
         cx.stop_propagation();
     }
+    fn settings_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let opacity = slider_value(self.opacity_slider.read(cx).value());
+        let node = slider_value(self.node_slider.read(cx).value());
+        let link = slider_value(self.link_slider.read(cx).value());
+        let center = slider_value(self.center_slider.read(cx).value());
+        let repel = slider_value(self.repel_slider.read(cx).value());
+        let attract = slider_value(self.attract_slider.read(cx).value());
+        let distance = slider_value(self.distance_slider.read(cx).value());
+        let row = |label: &'static str, value: String, state: &Entity<SliderState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(9.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(value),
+                        ),
+                )
+                .child(div().h(px(16.)).child(Slider::new(state).horizontal()))
+        };
+        div()
+            .id("graph-settings")
+            .absolute()
+            .top(px(12.))
+            .right(px(12.))
+            .w(px(238.))
+            .max_h(px(560.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().panel))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("外观", "APPEARANCE")),
+                    )
+                    .child(
+                        div()
+                            .id("graph-settings-close")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("箭头", "Arrows")),
+                    )
+                    .child(
+                        div()
+                            .id("graph-toggle-arrows")
+                            .w(px(28.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .px(px(2.))
+                            .rounded_full()
+                            .bg(rgb(if self.appearance.arrows {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().active
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.appearance.arrows = !this.appearance.arrows;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(12.))
+                                    .rounded_full()
+                                    .bg(rgb(theme::colors().elevated))
+                                    .when(self.appearance.arrows, |dot| dot.ml(px(12.))),
+                            ),
+                    ),
+            )
+            .child(row(
+                tr!("文本透明度", "Text opacity"),
+                format!("{opacity:.2}"),
+                &self.opacity_slider,
+            ))
+            .child(row(
+                tr!("节点大小", "Node size"),
+                format!("{node:.2}x"),
+                &self.node_slider,
+            ))
+            .child(row(
+                tr!("连线粗细", "Link width"),
+                format!("{link:.2}x"),
+                &self.link_slider,
+            ))
+            .child(
+                div()
+                    .id("graph-animate")
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.relayout();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("播放动画", "Replay layout")),
+                    ),
+            )
+            .child(ui::divider())
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(tr!("力度", "FORCES")),
+            )
+            .child(row(
+                tr!("图谱向心力", "Center force"),
+                format!("{center:.2}"),
+                &self.center_slider,
+            ))
+            .child(row(
+                tr!("节点间排斥力", "Repel force"),
+                format!("{repel:.2}"),
+                &self.repel_slider,
+            ))
+            .child(row(
+                tr!("相连节点吸引力", "Link force"),
+                format!("{attract:.2}"),
+                &self.attract_slider,
+            ))
+            .child(row(
+                tr!("连线长度", "Link distance"),
+                format!("{distance:.0}"),
+                &self.distance_slider,
+            ))
+            .into_any_element()
+    }
 }
 
 impl Render for GraphView {
@@ -152,6 +545,10 @@ impl Render for GraphView {
         }
         let edge_links = self.links.clone();
         let edge_color = theme::colors().border;
+        let node_scale = self.appearance.node_scale;
+        let link_width = self.appearance.link_width;
+        let text_opacity = self.appearance.text_opacity;
+        let arrows = self.appearance.arrows;
 
         let nodes = self
             .nodes
@@ -159,8 +556,13 @@ impl Render for GraphView {
             .enumerate()
             .map(|(index, node)| {
                 let (x, y) = self.display_pos(index);
-                let diameter = (10.0 + (node.degree as f32).sqrt() * 3.0).min(22.0);
+                let diameter = ((10.0 + (node.degree as f32).sqrt() * 3.0).min(22.0)) * node_scale;
                 let is_ghost = node.path.is_none();
+                let label_color = if is_ghost {
+                    theme::colors().faint
+                } else {
+                    theme::colors().text
+                };
                 let label = node.label.clone();
                 let full_label = node.label.clone();
                 let node_id = index;
@@ -207,17 +609,18 @@ impl Render for GraphView {
                             .bg(rgb(theme::colors().bg))
                             .text_size(px(9.))
                             .line_height(px(12.))
-                            .text_color(rgb(if is_ghost {
-                                theme::colors().faint
-                            } else {
-                                theme::colors().text
-                            }))
+                            .text_color(rgba(with_alpha(label_color, text_opacity)))
                             .child(label),
                     )
             })
             .collect::<Vec<_>>();
 
         let viewport = self.viewport.clone();
+        let settings = if self.settings_open {
+            Some(self.settings_panel(cx))
+        } else {
+            None
+        };
         div()
             .on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, _, _| {
                 if let Some(bounds) = bounds.first() {
@@ -234,6 +637,12 @@ impl Render for GraphView {
             .size_full()
             .overflow_hidden()
             .bg(rgb(theme::colors().bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.start_pan(event, cx);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.on_mouse_move(event, cx);
             }))
@@ -243,7 +652,7 @@ impl Render for GraphView {
                     this.on_mouse_up(event, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 this.on_scroll(event, cx);
             }))
             .child(
@@ -259,15 +668,31 @@ impl Render for GraphView {
                             };
                             let width = f32::from(bounds.size.width);
                             let height = f32::from(bounds.size.height);
-                            let mut path = PathBuilder::stroke(px(1.0));
-                            path.move_to(point(
+                            let mut path = PathBuilder::stroke(px(link_width));
+                            let start = point(
                                 bounds.origin.x + px(ax * width),
                                 bounds.origin.y + px(ay * height),
-                            ));
-                            path.line_to(point(
+                            );
+                            let end = point(
                                 bounds.origin.x + px(bx * width),
                                 bounds.origin.y + px(by * height),
-                            ));
+                            );
+                            path.move_to(start);
+                            path.line_to(end);
+                            if arrows {
+                                let dx = f32::from(end.x - start.x);
+                                let dy = f32::from(end.y - start.y);
+                                let angle = dy.atan2(dx);
+                                let size = 7.0 * link_width;
+                                for offset in [2.5_f32, -2.5] {
+                                    let wx = angle + std::f32::consts::PI + offset;
+                                    path.move_to(end);
+                                    path.line_to(point(
+                                        end.x + px(size * wx.cos()),
+                                        end.y + px(size * wx.sin()),
+                                    ));
+                                }
+                            }
                             if let Ok(path) = path.build() {
                                 window.paint_path(path, rgb(edge_color));
                             }
@@ -325,15 +750,16 @@ impl Render for GraphView {
                             .text_size(px(9.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
-                                "滚轮缩放 · 拖动节点 · 点击打开笔记",
-                                "Scroll to zoom · drag nodes · click to open"
+                                "滚轮缩放 · 拖动节点 · 按住空白移动画布",
+                                "Scroll to zoom · drag nodes · drag canvas to pan"
                             )),
                     ),
             )
+            .when_some(settings, |element, panel| element.child(panel))
             .child(
                 div()
                     .absolute()
-                    .top_3()
+                    .bottom_3()
                     .right_3()
                     .flex()
                     .items_center()
@@ -409,9 +835,40 @@ impl Render for GraphView {
                             .tooltip(tooltip(tr!("重置缩放", "Reset zoom")))
                             .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1.0, cx)))
                             .child(ui::icon("refresh", 11., theme::colors().muted)),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .bg(rgb(theme::colors().border_soft)),
+                    )
+                    .child(
+                        div()
+                            .id("graph-settings-toggle")
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(self.settings_open, |button| {
+                                button.bg(rgb(theme::colors().active))
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .tooltip(tooltip(tr!("外观与力度", "Appearance & forces")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = !this.settings_open;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("settings", 11., theme::colors().muted)),
                     ),
             )
     }
+}
+
+fn with_alpha(color: u32, opacity: f32) -> u32 {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (color << 8) | alpha
 }
 
 fn scan_graph(
@@ -596,7 +1053,7 @@ fn wikilinks(content: &str) -> Vec<String> {
     links
 }
 
-fn layout(count: usize, links: &[(usize, usize)]) -> Vec<(f32, f32)> {
+fn layout(count: usize, links: &[(usize, usize)], forces: &Forces) -> Vec<(f32, f32)> {
     if count == 0 {
         return Vec::new();
     }
@@ -616,7 +1073,12 @@ fn layout(count: usize, links: &[(usize, usize)]) -> Vec<(f32, f32)> {
         positions.push((0.5 + radius * angle.cos(), 0.5 + radius * angle.sin()));
     }
 
-    let ideal = 0.55 / (count as f32).sqrt();
+    // The slider values mirror Obsidian's defaults (0.52 / 10 / 1 / 250) and
+    // are scaled onto the constants the simulation was tuned with.
+    let ideal = (0.55 / (count as f32).sqrt()) * (forces.distance / 250.0).clamp(0.25, 2.0);
+    let repel = forces.repel.max(0.0) * 0.00022;
+    let attract = forces.attract.max(0.0) * 0.0042;
+    let center = forces.center.max(0.0) * 0.01346;
     for _ in 0..360 {
         let mut displacement = vec![(0.0_f32, 0.0_f32); count];
         for i in 0..count {
@@ -624,7 +1086,7 @@ fn layout(count: usize, links: &[(usize, usize)]) -> Vec<(f32, f32)> {
                 let dx = positions[i].0 - positions[j].0;
                 let dy = positions[i].1 - positions[j].1;
                 let distance = (dx * dx + dy * dy).sqrt().max(0.001);
-                let force = (ideal * ideal / distance) * 0.0022;
+                let force = (ideal * ideal / distance) * repel;
                 let ux = dx / distance;
                 let uy = dy / distance;
                 displacement[i].0 += ux * force;
@@ -637,7 +1099,7 @@ fn layout(count: usize, links: &[(usize, usize)]) -> Vec<(f32, f32)> {
             let dx = positions[a].0 - positions[b].0;
             let dy = positions[a].1 - positions[b].1;
             let distance = (dx * dx + dy * dy).sqrt().max(0.001);
-            let force = (distance * distance / ideal) * 0.0042;
+            let force = (distance * distance / ideal) * attract;
             let ux = dx / distance;
             let uy = dy / distance;
             displacement[a].0 -= ux * force;
@@ -646,8 +1108,8 @@ fn layout(count: usize, links: &[(usize, usize)]) -> Vec<(f32, f32)> {
             displacement[b].1 += uy * force;
         }
         for index in 0..count {
-            displacement[index].0 += (0.5 - positions[index].0) * 0.007;
-            displacement[index].1 += (0.5 - positions[index].1) * 0.007;
+            displacement[index].0 += (0.5 - positions[index].0) * center;
+            displacement[index].1 += (0.5 - positions[index].1) * center;
             positions[index].0 = (positions[index].0 + displacement[index].0).clamp(0.09, 0.91);
             positions[index].1 = (positions[index].1 + displacement[index].1).clamp(0.09, 0.91);
         }
