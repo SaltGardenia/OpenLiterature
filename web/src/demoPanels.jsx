@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import AppIcon from './demoIcons'
 import { agentPrompts, agentSuggestions } from './demoData'
+import {
+  localizeAgentSuggestion,
+  localizePrompt,
+  localizeTemplate,
+} from './demoTranslations'
+import { useI18n } from './i18n.jsx'
 
 function buildGraph(items, forces) {
   const ordered = [...items].sort((a, b) => a.key.localeCompare(b.key))
@@ -99,6 +105,7 @@ function buildGraph(items, forces) {
 
 // Mirrors src/ui/graph_view.rs (layout ported from its `layout()` function).
 export function Graph({ items, selectedId, onOpenItem, onToast }) {
+  const { t } = useI18n()
   const [zoom, setZoom] = useState(1)
   const [settingsOpen, setSettingsOpen] = useState(true)
   const [arrows, setArrows] = useState(false)
@@ -172,11 +179,14 @@ export function Graph({ items, selectedId, onOpenItem, onToast }) {
       </div>
 
       <div className="app-graph-info">
-        <strong>关系图谱</strong>
+        <strong>{t('关系图谱', 'Relationship graph')}</strong>
         <span>
-          {graph.nodes.length} 个节点 · {graph.edges.length} 条双链 · 0 个未解析
+          {t(
+            `${graph.nodes.length} 个节点 · ${graph.edges.length} 条双链 · 0 个未解析`,
+            `${graph.nodes.length} nodes · ${graph.edges.length} links · 0 unresolved`,
+          )}
         </span>
-        <span>滚轮缩放 · 拖动节点 · 按住空白移动画布</span>
+        <span>{t('滚轮缩放 · 拖动节点 · 按住空白移动画布', 'Scroll to zoom · drag nodes · drag empty space to pan')}</span>
       </div>
 
       <div className="app-graph-controls">
@@ -187,13 +197,13 @@ export function Graph({ items, selectedId, onOpenItem, onToast }) {
         <button type="button" onClick={() => setZoom((value) => Math.min(2.6, Math.round((value + 0.2) * 10) / 10))}>
           +
         </button>
-        <button type="button" title="重置缩放" onClick={() => setZoom(1)}>
+        <button type="button" title={t('重置缩放', 'Reset zoom')} onClick={() => setZoom(1)}>
           <AppIcon name="refresh" size={11} />
         </button>
         <i />
         <button
           type="button"
-          title="外观与力度"
+          title={t('外观与力度', 'Appearance and forces')}
           className={settingsOpen ? 'active' : ''}
           onClick={() => setSettingsOpen((value) => !value)}
         >
@@ -204,14 +214,14 @@ export function Graph({ items, selectedId, onOpenItem, onToast }) {
       {settingsOpen && (
         <div className="app-graph-settings">
           <div className="app-graph-settings-head">
-            <span>外观</span>
+            <span>{t('外观', 'Appearance')}</span>
             <button type="button" onClick={() => setSettingsOpen(false)}>
               <AppIcon name="x" size={9} />
             </button>
           </div>
 
           <div className="app-graph-toggle-row">
-            <span>箭头</span>
+            <span>{t('箭头', 'Arrows')}</span>
             <button
               type="button"
               className={`app-graph-toggle ${arrows ? 'on' : ''}`}
@@ -221,20 +231,20 @@ export function Graph({ items, selectedId, onOpenItem, onToast }) {
             </button>
           </div>
 
-          <GraphSlider label="文本透明度" value={textOpacity.toFixed(2)} min={0} max={1} step={0.05} onChange={setTextOpacity} />
-          <GraphSlider label="节点大小" value={`${nodeScale.toFixed(2)}x`} min={0.5} max={2.5} step={0.1} onChange={setNodeScale} />
-          <GraphSlider label="连线粗细" value={`${linkWidth.toFixed(2)}x`} min={0.5} max={4} step={0.1} onChange={setLinkWidth} />
+          <GraphSlider label={t('文本透明度', 'Text opacity')} value={textOpacity.toFixed(2)} min={0} max={1} step={0.05} onChange={setTextOpacity} />
+          <GraphSlider label={t('节点大小', 'Node size')} value={`${nodeScale.toFixed(2)}x`} min={0.5} max={2.5} step={0.1} onChange={setNodeScale} />
+          <GraphSlider label={t('连线粗细', 'Link width')} value={`${linkWidth.toFixed(2)}x`} min={0.5} max={4} step={0.1} onChange={setLinkWidth} />
 
-          <button type="button" className="app-graph-replay" onClick={() => onToast('已重新播放布局')}>
-            播放动画
+          <button type="button" className="app-graph-replay" onClick={() => onToast(t('已重新播放布局', 'Layout animation replayed'))}>
+            {t('播放动画', 'Replay animation')}
           </button>
 
           <hr className="app-divider" />
-          <strong className="app-graph-settings-title">力度</strong>
-          <GraphSlider label="图谱向心力" value={centerForce.toFixed(2)} min={0} max={1} step={0.01} onChange={setCenterForce} />
-          <GraphSlider label="节点间排斥力" value={repelForce.toFixed(2)} min={1} max={30} step={0.5} onChange={setRepelForce} />
-          <GraphSlider label="相连节点吸引力" value={attractForce.toFixed(2)} min={0} max={3} step={0.05} onChange={setAttractForce} />
-          <GraphSlider label="连线长度" value={String(distance)} min={60} max={480} step={10} onChange={setDistance} />
+          <strong className="app-graph-settings-title">{t('力度', 'Forces')}</strong>
+          <GraphSlider label={t('图谱向心力', 'Center force')} value={centerForce.toFixed(2)} min={0} max={1} step={0.01} onChange={setCenterForce} />
+          <GraphSlider label={t('节点间排斥力', 'Node repulsion')} value={repelForce.toFixed(2)} min={1} max={30} step={0.5} onChange={setRepelForce} />
+          <GraphSlider label={t('相连节点吸引力', 'Link attraction')} value={attractForce.toFixed(2)} min={0} max={3} step={0.05} onChange={setAttractForce} />
+          <GraphSlider label={t('连线长度', 'Link distance')} value={String(distance)} min={60} max={480} step={10} onChange={setDistance} />
         </div>
       )}
     </div>
@@ -262,50 +272,55 @@ function GraphSlider({ label, value, min, max, step, onChange }) {
 
 // Mirrors OpenLiterature::render_templates_page (src/app.rs).
 export function Templates({ templates, onNew, onToast }) {
+  const { lang, t } = useI18n()
+
   return (
     <div className="app-page-pad">
       <div className="app-page-head">
         <div className="app-page-heading">
-          <h2>模板</h2>
-          <p>模板保存在书库根目录的 templates 文件夹，可直接编辑。</p>
+          <h2>{t('模板', 'Templates')}</h2>
+          <p>{t('模板保存在书库根目录的 templates 文件夹，可直接编辑。', 'Templates live in the templates folder at the library root and can be edited directly.')}</p>
         </div>
         <div className="app-page-spacer" />
         <button type="button" className="app-primary-button" onClick={onNew}>
           <AppIcon name="plus" size={11} />
-          新建模板
+          {t('新建模板', 'New template')}
         </button>
       </div>
       <div className="app-page-gap" />
       <div className="app-template-list">
-        {templates.map((template) => (
-          <div
-            className="app-template-row"
-            key={template.name}
-            role="button"
-            tabIndex={0}
-            onClick={() => onToast(`演示：打开 ${template.name}`)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault()
-                onToast(`演示：打开 ${template.name}`)
-              }
-            }}
-          >
-            <AppIcon name="file-text" size={12} className="app-accent-icon" />
-            <span>{template.name}</span>
-            <button
-              type="button"
-              className="app-icon-button"
-              title="重命名模板"
-              onClick={(event) => {
-                event.stopPropagation()
-                onToast(`演示：重命名 ${template.name}`)
+        {templates.map((template) => {
+          const localized = localizeTemplate(template, lang)
+          return (
+            <div
+              className="app-template-row"
+              key={template.name}
+              role="button"
+              tabIndex={0}
+              onClick={() => onToast(t(`演示：打开 ${template.name}`, `Demo: open ${localized.name}`))}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  onToast(t(`演示：打开 ${template.name}`, `Demo: open ${localized.name}`))
+                }
               }}
             >
-              <AppIcon name="pencil" size={11} />
-            </button>
-          </div>
-        ))}
+              <AppIcon name="file-text" size={12} className="app-accent-icon" />
+              <span>{localized.name}</span>
+              <button
+                type="button"
+                className="app-icon-button"
+                title={t('重命名模板', 'Rename template')}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onToast(t(`演示：重命名 ${template.name}`, `Demo: rename ${localized.name}`))
+                }}
+              >
+                <AppIcon name="pencil" size={11} />
+              </button>
+            </div>
+          )
+        })}
       </div>
     </div>
   )
@@ -313,44 +328,49 @@ export function Templates({ templates, onNew, onToast }) {
 
 // Mirrors OpenLiterature::render_prompts_page (src/app.rs).
 export function Prompts({ prompts, onInsert, onNew, onToast }) {
+  const { lang, t } = useI18n()
+
   return (
     <div className="app-page-pad">
       <div className="app-page-head">
         <div className="app-page-heading">
-          <h2>提示词</h2>
-          <p>把常用指令保存成卡片，一键插入右侧 Agent。</p>
+          <h2>{t('提示词', 'Prompts')}</h2>
+          <p>{t('把常用指令保存成卡片，一键插入右侧 Agent。', 'Save reusable instructions as cards and insert them into the Agent with one click.')}</p>
         </div>
         <div className="app-page-spacer" />
         <button type="button" className="app-primary-button" onClick={onNew}>
           <AppIcon name="plus" size={11} />
-          新建提示词
+          {t('新建提示词', 'New prompt')}
         </button>
       </div>
       <div className="app-page-gap" />
       <div className="app-prompt-grid">
-        {prompts.map((prompt) => (
-          <article className="app-prompt-card" key={prompt.title}>
-            <div className="app-prompt-head">
-              <AppIcon name="sparkles" size={12} className="app-accent-icon" />
-              <h3>{prompt.title}</h3>
-              <button
-                type="button"
-                className="app-icon-button"
-                title="编辑提示词"
-                onClick={() => onToast(`演示：编辑 ${prompt.title}`)}
-              >
-                <AppIcon name="pencil" size={11} />
-              </button>
-            </div>
-            <p>{prompt.text}</p>
-            <div className="app-prompt-footer">
-              <button type="button" className="app-primary-button small" onClick={() => onInsert(prompt.text)}>
-                <AppIcon name="arrow-up" size={10} />
-                插入 Agent
-              </button>
-            </div>
-          </article>
-        ))}
+        {prompts.map((prompt) => {
+          const localized = localizePrompt(prompt, lang)
+          return (
+            <article className="app-prompt-card" key={prompt.title}>
+              <div className="app-prompt-head">
+                <AppIcon name="sparkles" size={12} className="app-accent-icon" />
+                <h3>{localized.title}</h3>
+                <button
+                  type="button"
+                  className="app-icon-button"
+                  title={t('编辑提示词', 'Edit prompt')}
+                  onClick={() => onToast(t(`演示：编辑 ${prompt.title}`, `Demo: edit ${localized.title}`))}
+                >
+                  <AppIcon name="pencil" size={11} />
+                </button>
+              </div>
+              <p>{localized.text}</p>
+              <div className="app-prompt-footer">
+                <button type="button" className="app-primary-button small" onClick={() => onInsert(localized.text)}>
+                  <AppIcon name="arrow-up" size={10} />
+                  {t('插入 Agent', 'Insert into Agent')}
+                </button>
+              </div>
+            </article>
+          )
+        })}
       </div>
     </div>
   )
@@ -366,6 +386,7 @@ export function AgentPanel({
   onClose,
   onToast,
 }) {
+  const { lang, t } = useI18n()
   const scrollRef = useRef(null)
 
   useEffect(() => {
@@ -375,26 +396,25 @@ export function AgentPanel({
     }
   }, [messages])
 
-  const suggestions = agentSuggestions.map((title, index) => ({
-    title,
-    prompt: agentPrompts[index] || title,
-  }))
+  const suggestions = agentSuggestions.map((title, index) =>
+    localizeAgentSuggestion(title, agentPrompts[index], index, lang),
+  )
 
   return (
     <aside className="app-agent">
       <div className="app-agent-header">
         <span className="app-agent-title">Agent</span>
         <div className="app-agent-spacer" />
-        <button type="button" className="app-icon-button" title="历史对话" onClick={() => onToast('演示：历史对话')}>
+        <button type="button" className="app-icon-button" title={t('历史对话', 'Chat history')} onClick={() => onToast(t('演示：历史对话', 'Demo: chat history'))}>
           <AppIcon name="clock" size={12} />
         </button>
-        <button type="button" className="app-icon-button" title="Agent 设置" onClick={() => onToast('演示：Agent 设置')}>
+        <button type="button" className="app-icon-button" title={t('Agent 设置', 'Agent settings')} onClick={() => onToast(t('演示：Agent 设置', 'Demo: Agent settings'))}>
           <AppIcon name="settings" size={12} />
         </button>
-        <button type="button" className="app-icon-button" title="新对话" onClick={() => onToast('演示：新对话')}>
+        <button type="button" className="app-icon-button" title={t('新对话', 'New chat')} onClick={() => onToast(t('演示：新对话', 'Demo: new chat'))}>
           <AppIcon name="plus" size={12} />
         </button>
-        <button type="button" className="app-icon-button" title="关闭右侧边栏" onClick={onClose}>
+        <button type="button" className="app-icon-button" title={t('关闭右侧边栏', 'Close right sidebar')} onClick={onClose}>
           <AppIcon name="x" size={11} />
         </button>
       </div>
@@ -405,8 +425,8 @@ export function AgentPanel({
             <span className="app-agent-empty-icon">
               <AppIcon name="sparkles" size={21} />
             </span>
-            <strong>整理你的文献库</strong>
-            <p>检索、下载、导入、补元数据、写笔记。每一步都会显示工具调用和结果。</p>
+            <strong>{t('整理你的文献库', 'Organize your library')}</strong>
+            <p>{t('检索、下载、导入、补元数据、写笔记。每一步都会显示工具调用和结果。', 'Search, download, import, enrich metadata, and write notes. Every step shows its tool calls and results.')}</p>
             <div className="app-agent-suggestions">
               {suggestions.map((suggestion) => (
                 <button
@@ -428,7 +448,7 @@ export function AgentPanel({
                 <div className="app-tool" key={`${message.id}-${tool.name}`}>
                   <i className={message.pending ? 'pending' : ''} />
                   <span>{tool.name}</span>
-                  <em>{message.pending ? '运行中…' : tool.result}</em>
+                  <em>{message.pending ? t('运行中…', 'Running…') : tool.result}</em>
                 </div>
               ))}
             </div>
@@ -441,8 +461,8 @@ export function AgentPanel({
           <textarea
             rows="1"
             value={input}
-            placeholder="让 agent 检索、下载、补齐元数据或写笔记…"
-            aria-label="给 Agent 发送消息"
+            placeholder={t('让 agent 检索、下载、补齐元数据或写笔记…', 'Ask the agent to search, download, enrich metadata, or write notes…')}
+            aria-label={t('给 Agent 发送消息', 'Send a message to the Agent')}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey) {
@@ -452,7 +472,7 @@ export function AgentPanel({
             }}
           />
           <div className="app-composer-footer">
-            <button type="button" className="app-model-pill" onClick={() => onToast('演示：切换模型')}>
+            <button type="button" className="app-model-pill" onClick={() => onToast(t('演示：切换模型', 'Demo: switch model'))}>
               <AppIcon name="sparkles" size={9} />
               <span>marvis · deepseek-v4-1-flash-261017</span>
               <AppIcon name="chevron-down" size={8} />
@@ -461,7 +481,7 @@ export function AgentPanel({
             <button
               type="button"
               className="app-send"
-              title="发送 · Enter"
+              title={t('发送 · Enter', 'Send · Enter')}
               disabled={!input.trim()}
               onClick={onSend}
             >
