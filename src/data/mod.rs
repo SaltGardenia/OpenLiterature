@@ -53,13 +53,6 @@ pub fn load(root: Option<&Path>, force_demo: bool) -> LoadedLibrary {
 
     if let Some(root) = root {
         return match library_db::ensure_library(root) {
-            Ok(library) if library.items.is_empty() => LoadedLibrary {
-                library,
-                notice: Some(Notice::new(
-                    "书库还是空的。点击右上角“添加文献”，用 arXiv ID 或 DOI 导入第一篇论文。",
-                    "This library is empty. Use “Add paper” in the toolbar to import a paper by arXiv ID or DOI.",
-                )),
-            },
             Ok(library) => LoadedLibrary {
                 library,
                 notice: None,

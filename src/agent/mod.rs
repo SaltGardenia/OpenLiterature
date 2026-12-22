@@ -7,7 +7,7 @@ pub mod tools;
 
 use serde::{Deserialize, Serialize};
 
-pub use panel::{AgentEvent, AgentPanel};
+pub use panel::{AgentEvent, AgentPanel, ReferenceTarget};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -17,7 +17,7 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// `user`, `assistant` or `tool`.
     pub role: String,

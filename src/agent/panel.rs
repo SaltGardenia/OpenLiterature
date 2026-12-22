@@ -2,24 +2,29 @@
 //! provider management embedded in the Settings page.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
+    fs,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, EventEmitter, Focusable, IntoElement, KeyDownEvent,
-    Render, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px, rems, rgb, rgba,
+    Anchor, AnyElement, Bounds, Context, Div, ElementId, EventEmitter, Focusable, IntoElement,
+    KeyDownEvent, Pixels, Render, ScrollHandle, SharedString, Stateful, Window, anchored, div,
+    point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_component::{
     highlighter::HighlightTheme,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InlineToken, InputEvent, Textarea, TextareaState},
     text::{TextView, TextViewStyle},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{ChatMessage, TodoItem, TodoStatus, Usage, config, llm, tools},
@@ -28,7 +33,7 @@ use crate::{
     ui::{self, text_input::TextInput},
 };
 
-const DEFAULT_CONTEXT_LIMIT: u64 = 96_000;
+const DEFAULT_CONTEXT_LIMIT: u64 = 500_000;
 const COMPACT_KEEP_TAIL: usize = 8;
 const COMPACT_KEEP_USERS: usize = 2;
 const COMPACT_MIN_MESSAGES: usize = 10;
@@ -36,7 +41,6 @@ const COMPACT_MIN_MESSAGES: usize = 10;
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     LibraryChanged,
-    OpenItem(i64),
     OpenSettings,
     CloseSidebar,
 }
@@ -94,12 +98,30 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ReferenceTarget {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+impl ReferenceTarget {
+    fn token(&self) -> InlineToken {
+        let url = format!(
+            "ol://{}",
+            self.path.display().to_string().replace('\\', "/")
+        );
+        InlineToken::new("reference", url).with_label(self.name.clone())
+    }
+}
+
 struct ProviderForm {
     editing: Option<usize>,
     name: gpui::Entity<TextInput>,
     base_url: gpui::Entity<TextInput>,
     api_key: gpui::Entity<TextInput>,
-    models: gpui::Entity<TextInput>,
+    models: Vec<String>,
+    model_input: gpui::Entity<TextInput>,
     error: Option<String>,
 }
 
@@ -137,14 +159,34 @@ struct RequestSpec {
     max_steps: u32,
 }
 
+const HISTORY_LIMIT: usize = 60;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredConversation {
+    id: String,
+    title: String,
+    updated_at: u64,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ConversationStore {
+    #[serde(default)]
+    conversations: Vec<StoredConversation>,
+}
+
 pub struct AgentPanel {
     root: PathBuf,
+    width: f32,
     selected: Option<i64>,
     selected_title: Option<String>,
     library_items: usize,
     tags: Vec<String>,
     config: config::AgentConfig,
     messages: Vec<ChatMessage>,
+    conversation_id: Option<String>,
+    history: Vec<StoredConversation>,
+    history_menu: bool,
     input: gpui::Entity<TextareaState>,
     scroll: ScrollHandle,
     entries: Vec<Entry>,
@@ -160,6 +202,12 @@ pub struct AgentPanel {
     compaction_cooldown: u64,
     steps: u32,
     model_menu: bool,
+    /// Window-space bounds of the composer's model pill. The menu attaches to
+    /// this instead of floating at a fixed corner of the sidebar.
+    model_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Files and folders selected in the library tree, offered as inline
+    /// references in the composer.
+    references: Vec<ReferenceTarget>,
     expanded_reasoning: HashSet<u64>,
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
@@ -215,12 +263,16 @@ impl AgentPanel {
         };
         Self {
             root,
+            width: 400.0,
             selected,
             selected_title,
             library_items,
             tags,
             config,
             messages: Vec::new(),
+            conversation_id: None,
+            history: load_conversations(),
+            history_menu: false,
             input,
             scroll: ScrollHandle::new(),
             entries: Vec::new(),
@@ -236,6 +288,8 @@ impl AgentPanel {
             compaction_cooldown: 0,
             steps: 0,
             model_menu: false,
+            model_button_bounds: Rc::new(Cell::new(None)),
+            references: Vec::new(),
             expanded_reasoning: HashSet::new(),
             expanded_tools: HashSet::new(),
             provider_form: None,
@@ -246,6 +300,44 @@ impl AgentPanel {
             last_scroll: Instant::now(),
             pending_submit: false,
         }
+    }
+
+    /// Offer the current library-tree selection as inline references above the
+    /// composer. The selected paths stay hidden behind their display names.
+    pub fn set_references(&mut self, references: Vec<ReferenceTarget>, cx: &mut Context<Self>) {
+        if self.references.len() == references.len()
+            && self
+                .references
+                .iter()
+                .zip(&references)
+                .all(|(left, right)| left.path == right.path && left.name == right.name)
+        {
+            return;
+        }
+        self.references = references;
+        cx.notify();
+    }
+
+    fn insert_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.references.is_empty() {
+            return;
+        }
+        let references = self.references.clone();
+        self.input.update(cx, |input, cx| {
+            for reference in &references {
+                let _ = input.replace_with_token(reference.token(), window, cx);
+                input.insert(" ", window, cx);
+            }
+        });
+        self.references.clear();
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.width = width;
+        cx.notify();
     }
 
     /// Update the ambient library context. Returns true when something that the
@@ -292,6 +384,25 @@ impl AgentPanel {
         window.focus(&focus, cx);
     }
 
+    /// Append a saved prompt to the composer and focus it, so the prompt card
+    /// can hand off immediately without replacing anything already typed.
+    pub fn insert_prompt(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            let end = input.value().len();
+            input.set_selected_range(end..end, cx);
+            if !input.value().trim().is_empty() {
+                input.insert("\n\n", window, cx);
+            }
+            input.insert(prompt, window, cx);
+        });
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     fn next_id(&mut self) -> u64 {
         let id = self.next_entry_id;
         self.next_entry_id += 1;
@@ -314,10 +425,13 @@ impl AgentPanel {
     }
 
     fn reset_conversation(&mut self, cx: &mut Context<Self>) {
+        self.persist_conversation();
         self.generation = self.generation.wrapping_add(1);
         self.stop.store(true, Ordering::Relaxed);
         self.running = false;
         self.messages.clear();
+        self.conversation_id = None;
+        self.history_menu = false;
         self.entries.clear();
         self.todos.clear();
         self.todo_entry = None;
@@ -341,6 +455,277 @@ impl AgentPanel {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.focus_composer(window, cx);
+    }
+
+    fn persist_conversation(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let id = match &self.conversation_id {
+            Some(id) => id.clone(),
+            None => {
+                let id = format!("{}-{}", now_secs(), self.generation);
+                self.conversation_id = Some(id.clone());
+                id
+            }
+        };
+        let record = StoredConversation {
+            id: id.clone(),
+            title: conversation_title(&self.messages),
+            updated_at: now_secs(),
+            messages: self.messages.clone(),
+        };
+        self.history.retain(|conversation| conversation.id != id);
+        self.history.insert(0, record);
+        self.history.truncate(HISTORY_LIMIT);
+        let _ = save_conversations(&self.history);
+    }
+
+    fn open_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(record) = self
+            .history
+            .iter()
+            .find(|conversation| conversation.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.stop.store(true, Ordering::Relaxed);
+        self.running = false;
+        self.conversation_id = Some(record.id);
+        self.messages = record.messages;
+        self.rebuild_transcript();
+        self.context_tokens = estimate_messages_tokens(&self.messages);
+        self.usage = Usage::default();
+        self.todos.clear();
+        self.todo_entry = None;
+        self.compaction_cooldown = 0;
+        self.steps = 0;
+        self.error = None;
+        self.history_menu = false;
+        self.model_menu = false;
+        self.status = if self.config.active_route().is_some() {
+            tr!("已载入历史对话", "History loaded").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+        self.expanded_reasoning.clear();
+        self.expanded_tools.clear();
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn rebuild_transcript(&mut self) {
+        self.entries.clear();
+        let tool_results = self
+            .messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| {
+                message
+                    .tool_call_id
+                    .clone()
+                    .map(|id| (id, message.content.clone()))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        for message in self.messages.clone() {
+            match message.role.as_str() {
+                "user" => {
+                    let id = self.next_id();
+                    self.entries.push(Entry::User {
+                        id,
+                        text: message.content,
+                    });
+                }
+                "assistant" => {
+                    if !message.content.trim().is_empty() {
+                        let id = self.next_id();
+                        self.entries.push(Entry::Assistant {
+                            id,
+                            reasoning: String::new(),
+                            text: message.content,
+                            streaming: false,
+                        });
+                    }
+                    for call in message.tool_calls {
+                        let id = self.next_id();
+                        let result = tool_results.get(&call.id).cloned().unwrap_or_default();
+                        self.entries.push(Entry::Tool {
+                            id,
+                            summary: tools::argument_preview(&call.name, &call.arguments),
+                            name: call.name,
+                            arguments: call.arguments,
+                            status: ToolStatus::Ok,
+                            result,
+                            duration_ms: 0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn delete_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.history.retain(|conversation| conversation.id != id);
+        let _ = save_conversations(&self.history);
+        if self.conversation_id.as_deref() == Some(id) {
+            // Avoid re-saving the conversation we are deleting.
+            self.messages.clear();
+            self.reset_conversation(cx);
+            self.history_menu = true;
+        }
+        cx.notify();
+    }
+
+    fn history_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap(px(1.)).p(px(5.));
+        if self.history.is_empty() {
+            rows = rows.child(
+                div()
+                    .px(px(9.))
+                    .py(px(14.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!("还没有保存的对话", "No saved chats yet")),
+            );
+        } else {
+            for conversation in self.history.clone() {
+                let id = conversation.id.clone();
+                let delete_id = conversation.id.clone();
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("agent-history-{}", conversation.id).into(),
+                        ))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_conversation(&id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(conversation.title),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .text_size(px(8.5))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(theme::colors().faint))
+                                        .child(format!(
+                                            "{} · {} {}",
+                                            relative_time(conversation.updated_at),
+                                            conversation.messages.len(),
+                                            tr!("条消息", "messages")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-history-delete-{}", conversation.id).into(),
+                                ))
+                                .size(px(22.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("删除对话", "Delete chat")))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_conversation(&delete_id, cx);
+                                }))
+                                .child(ui::icon("trash", 10., theme::colors().faint)),
+                        ),
+                );
+            }
+        }
+        let menu = div()
+            .id("agent-history-menu")
+            .absolute()
+            .top(px(38.))
+            .right(px(8.))
+            .w(px(320.))
+            .max_h(px(430.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::section_label(tr!("历史对话", "CHAT HISTORY")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("agent-history-close")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history_menu = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            )
+            .child(rows);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("agent-history-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_menu = false;
+                        cx.notify();
+                    })),
+            )
+            .child(menu)
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -371,6 +756,7 @@ impl AgentPanel {
             text: text.clone(),
         });
         self.messages.push(ChatMessage::user(text));
+        self.persist_conversation();
         self.error = None;
         self.todos.clear();
         self.todo_entry = None;
@@ -439,6 +825,7 @@ impl AgentPanel {
 
     fn apply_compaction(&mut self, spec: CompactionSpec, summary: String, cx: &mut Context<Self>) {
         self.messages = compacted_messages(&spec.plan, &summary);
+        self.persist_conversation();
         let new_tokens = estimate_messages_tokens(&self.messages);
         self.context_tokens = new_tokens;
         let cooldown = (context_limit(&self.config) / 20).clamp(1_000, 4_000);
@@ -768,6 +1155,7 @@ impl AgentPanel {
                         result.content.clone(),
                         tool_calls.clone(),
                     ));
+                    this.persist_conversation();
                     this.context_tokens = if result.usage.prompt_tokens > 0 {
                         result.usage.prompt_tokens + result.usage.completion_tokens
                     } else {
@@ -893,6 +1281,7 @@ impl AgentPanel {
                             }
                         }
                         this.messages.push(ChatMessage::tool(call_id, content));
+                        this.persist_conversation();
                         if let Some(todos) = todos {
                             this.todos = todos;
                             this.upsert_todo_entry();
@@ -1052,7 +1441,7 @@ impl AgentPanel {
                 (
                     provider.name.clone(),
                     provider.base_url.clone(),
-                    provider.models.join(", "),
+                    provider.models.clone(),
                 )
             })
             .unwrap_or_default();
@@ -1077,8 +1466,8 @@ impl AgentPanel {
         });
         let models_input = cx.new(|cx| {
             TextInput::with_content(
-                tr!("模型 ID，逗号分隔", "Model ids, comma separated"),
-                models,
+                tr!("模型 ID，如 deepseek-chat", "Model id, e.g. deepseek-chat"),
+                "",
                 cx,
             )
         });
@@ -1087,7 +1476,8 @@ impl AgentPanel {
             name: name_input,
             base_url: base_input,
             api_key: key_input,
-            models: models_input,
+            models,
+            model_input: models_input,
             error: None,
         });
         cx.notify();
@@ -1101,17 +1491,7 @@ impl AgentPanel {
         let name = form.name.read(cx).content().trim().to_string();
         let base_url = form.base_url.read(cx).content().trim().to_string();
         let api_key = form.api_key.read(cx).content().trim().to_string();
-        let models: Vec<String> = form
-            .models
-            .read(cx)
-            .content()
-            .split([',', ';', '\n'])
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        let mut models = models;
-        models.dedup();
+        let models = config::normalize_model_ids(form.models.iter().cloned());
         if name.is_empty() {
             self.set_form_error(tr!("请填写供应商名称", "Provider name is required"), cx);
             return;
@@ -1169,6 +1549,40 @@ impl AgentPanel {
             Err(error) => {
                 self.set_form_error(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
                 return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_provider_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.provider_form else {
+            return;
+        };
+        let raw = form.model_input.read(cx).content().to_string();
+        if raw.trim().is_empty() {
+            form.error = Some(tr!("请填写模型 ID", "Enter a model id").to_string());
+            cx.notify();
+            return;
+        }
+        let mut added = false;
+        for model in raw.split([',', ';', '\n']) {
+            added |= config::push_model_id(&mut form.models, model);
+        }
+        if added {
+            form.model_input
+                .update(cx, |input, cx| input.clear(window, cx));
+            form.error = None;
+        } else {
+            form.error = Some(tr!("该模型已在列表中", "That model is already listed").to_string());
+        }
+        cx.notify();
+    }
+
+    fn remove_provider_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            if index < form.models.len() {
+                form.models.remove(index);
+                form.error = None;
             }
         }
         cx.notify();
@@ -1358,12 +1772,6 @@ impl AgentPanel {
     }
 
     fn header(&mut self, cx: &mut Context<Self>) -> Div {
-        let configured = self.config.active_route().is_some();
-        let dot = if configured {
-            theme::colors().green
-        } else {
-            theme::colors().yellow
-        };
         div()
             .h(theme::TAB_BAR_H)
             .flex()
@@ -1372,36 +1780,32 @@ impl AgentPanel {
             .px(px(12.))
             .border_b_1()
             .border_color(rgb(theme::colors().border))
-            .child(ui::icon("sparkles", 13., theme::colors().accent))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child(tr!("文献 Agent", "Library AGENT")),
-                            )
-                            .child(div().size(px(5.)).rounded(px(2.5)).bg(rgb(dot))),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(self.provider_label()),
-                    ),
+                    .text_size(px(11.5))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(tr!("Agent", "Agent")),
             )
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("agent-history")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("历史对话", "Chat history")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_menu = !this.history_menu;
+                        this.model_menu = false;
+                        cx.notify();
+                    }))
+                    .child(ui::icon("clock", 12., theme::colors().muted)),
+            )
             .child(
                 div()
                     .id("agent-settings")
@@ -1415,6 +1819,7 @@ impl AgentPanel {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model_menu = false;
+                        this.history_menu = false;
                         cx.emit(AgentEvent::OpenSettings);
                     }))
                     .child(ui::icon("settings", 12., theme::colors().muted)),
@@ -2049,6 +2454,85 @@ impl AgentPanel {
         list
     }
 
+    fn reference_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.references.is_empty() {
+            return div();
+        }
+        let label = if self.references.len() == 1 {
+            self.references[0].name.clone()
+        } else {
+            format!("{} {}", self.references.len(), tr!("个条目", "items"))
+        };
+        let is_dir = self.references.len() == 1 && self.references[0].is_dir;
+        div()
+            .mx(px(10.))
+            .mb(px(6.))
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().selection))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .child(ui::icon(
+                if is_dir { "folder" } else { "file-text" },
+                11.,
+                theme::colors().accent,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().text))
+                    .child(format!(
+                        "{}「{label}」",
+                        tr!("插入到对话", "Insert into chat")
+                    )),
+            )
+            .child(
+                div()
+                    .id("agent-insert-references")
+                    .h(px(22.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_references(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("插入", "Insert")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("agent-clear-reference")
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.references.clear();
+                        cx.notify();
+                    }))
+                    .child(ui::icon("x", 8., theme::colors().faint)),
+            )
+    }
+
     fn composer(&mut self, cx: &mut Context<Self>) -> Div {
         let running = self.running;
         let has_text = !self.input.read(cx).value().trim().is_empty();
@@ -2068,39 +2552,6 @@ impl AgentPanel {
             }))
             .shadow_sm()
             .overflow_hidden();
-        if let (Some(id), Some(title)) = (self.selected, self.selected_title.clone()) {
-            card = card.child(
-                div()
-                    .id("agent-context-chip")
-                    .mx(px(8.))
-                    .mt(px(8.))
-                    .h(px(23.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(5.))
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("打开当前条目", "Open current item")))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(AgentEvent::OpenItem(id));
-                    }))
-                    .child(ui::icon("book-open", 10., theme::colors().faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(9.))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(title),
-                    )
-                    .child(ui::icon("x", 8., theme::colors().faint)),
-            );
-        }
         card = card
             .child(
                 div()
@@ -2123,7 +2574,15 @@ impl AgentPanel {
                             .w_full()
                             .p(px(0.))
                             .text_size(px(11.5))
-                            .line_height(px(18.)),
+                            .line_height(px(18.))
+                            .token(|context, _, _| {
+                                div()
+                                    .px(px(3.))
+                                    .rounded(px(3.))
+                                    .bg(rgba((theme::colors().accent << 8) | 0x24))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(context.token().label().clone())
+                            }),
                     ),
             )
             .child(
@@ -2136,44 +2595,56 @@ impl AgentPanel {
                     .pb(px(4.))
                     .child(
                         div()
-                            .id("agent-model-pill")
-                            .h(px(22.))
-                            .max_w(px(230.))
-                            .px(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.model_menu = !this.model_menu;
-                                cx.notify();
-                            }))
-                            .child(ui::icon(
-                                "sparkles",
-                                9.,
-                                if configured {
-                                    theme::colors().accent
-                                } else {
-                                    theme::colors().yellow
-                                },
-                            ))
+                            .on_children_prepainted({
+                                let bounds = self.model_button_bounds.clone();
+                                move |children, _, _| {
+                                    if let Some(child) = children.first() {
+                                        bounds.set(Some(*child));
+                                    }
+                                }
+                            })
                             .child(
                                 div()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_size(px(8.5))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(if configured {
-                                        theme::colors().muted
-                                    } else {
-                                        theme::colors().yellow
+                                    .id("agent-model-pill")
+                                    .h(px(22.))
+                                    .max_w(px(230.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model_menu = !this.model_menu;
+                                        this.history_menu = false;
+                                        cx.notify();
                                     }))
-                                    .child(self.provider_label()),
-                            )
-                            .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                                    .child(ui::icon(
+                                        "sparkles",
+                                        9.,
+                                        if configured {
+                                            theme::colors().accent
+                                        } else {
+                                            theme::colors().yellow
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(8.5))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(if configured {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().yellow
+                                            }))
+                                            .child(self.provider_label()),
+                                    )
+                                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                            ),
                     )
                     .child(div().flex_1())
                     .child({
@@ -2286,8 +2757,8 @@ impl AgentPanel {
     fn model_menu(&mut self, cx: &mut Context<Self>) -> Div {
         let mut menu = div()
             .id("agent-model-menu")
-            .w(px(300.))
-            .max_h(px(330.))
+            .w(px(360.))
+            .max_h(px(380.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -2470,25 +2941,35 @@ impl AgentPanel {
                         .child(tr!("管理供应商…", "Manage providers…")),
                 ),
         );
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(
-                div()
-                    .id("agent-model-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(rgba(0x00000022))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_menu = false;
-                        cx.notify();
-                    })),
-            )
-            .child(div().absolute().top(px(38.)).right(px(8.)).child(menu))
+        let backdrop = div().absolute().top_0().left_0().size_full().child(
+            div()
+                .id("agent-model-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(rgba(0x00000022))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.model_menu = false;
+                    cx.notify();
+                })),
+        );
+        let target = self.model_button_bounds.get();
+        match target {
+            Some(target) => backdrop.child(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .attach(target, Anchor::TopLeft)
+                    .offset(point(px(0.), px(-8.)))
+                    .child(menu),
+            ),
+            None => backdrop.child(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(point(px(16.), px(64.)))
+                    .child(menu),
+            ),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2521,10 +3002,20 @@ impl AgentPanel {
                 .bg(rgb(theme::colors().panel_alt))
                 .border_1()
                 .border_color(rgb(theme::colors().accent))
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
                         "enter" => {
-                            this.save_provider_form(cx);
+                            let in_model_input = this.provider_form.as_ref().is_some_and(|form| {
+                                form.model_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window)
+                            });
+                            if in_model_input {
+                                this.add_provider_model(window, cx);
+                            } else {
+                                this.save_provider_form(cx);
+                            }
                             cx.stop_propagation();
                         }
                         "escape" => {
@@ -2549,10 +3040,7 @@ impl AgentPanel {
                 .child(self.provider_field(tr!("名称", "NAME"), form.name.clone()))
                 .child(self.provider_field(tr!("Base URL", "BASE URL"), form.base_url.clone()))
                 .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
-                .child(self.provider_field(
-                    tr!("模型（逗号分隔）", "MODELS (COMMA SEPARATED)"),
-                    form.models.clone(),
-                ));
+                .child(self.provider_models_field(form, cx));
             if let Some(error) = &form.error {
                 panel = panel.child(
                     div()
@@ -3085,6 +3573,128 @@ impl AgentPanel {
             )
     }
 
+    fn provider_models_field(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("模型列表", "MODELS")))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(form.models.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(form.model_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("agent-provider-add-model")
+                            .h(px(30.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .tooltip(ui::tooltip(tr!(
+                                "添加模型，不会影响已有模型",
+                                "Add a model without replacing the existing ones"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_provider_model(window, cx);
+                            }))
+                            .child(ui::icon("plus", 9., theme::colors().bg))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("添加模型", "Add model")),
+                            ),
+                    ),
+            );
+        if form.models.is_empty() {
+            section = section.child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "还没有模型。一个供应商可以添加多个模型，至少添加一个后才能保存。",
+                        "No models yet. A provider can own many models; add at least one to save."
+                    )),
+            );
+        } else {
+            for (index, model) in form.models.iter().enumerate() {
+                section = section.child(
+                    div()
+                        .h(px(27.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .bg(rgb(theme::colors().bg))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(9.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().text))
+                                .child(model.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-provider-model-remove-{index}").into(),
+                                ))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(tr!("移除该模型", "Remove this model")))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_provider_model(index, cx);
+                                }))
+                                .child(ui::icon("trash", 9., theme::colors().muted)),
+                        ),
+                );
+            }
+        }
+        section
+    }
+
     fn provider_field(&self, label: &str, input: gpui::Entity<TextInput>) -> Div {
         div()
             .flex()
@@ -3115,8 +3725,9 @@ impl Render for AgentPanel {
         let menu_open = self.model_menu;
         let mut panel = div()
             .relative()
-            .w(px(400.))
+            .w(px(self.width))
             .h_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().panel))
@@ -3124,9 +3735,13 @@ impl Render for AgentPanel {
             .border_color(rgb(theme::colors().border))
             .child(self.header(cx))
             .child(self.transcript(cx))
+            .child(self.reference_bar(cx))
             .child(self.composer(cx));
         if menu_open {
             panel = panel.child(self.model_menu(cx));
+        }
+        if self.history_menu {
+            panel = panel.child(self.history_popup(cx));
         }
         panel
     }
@@ -3436,6 +4051,69 @@ fn compaction_prompt(transcript: &str) -> String {
 较早对话：
 {transcript}"#
     )
+}
+
+fn conversations_path() -> PathBuf {
+    crate::config::config_path().with_file_name("agent_conversations.json")
+}
+
+fn load_conversations() -> Vec<StoredConversation> {
+    let Ok(text) = fs::read_to_string(conversations_path()) else {
+        return Vec::new();
+    };
+    let mut conversations = serde_json::from_str::<ConversationStore>(&text)
+        .map(|store| store.conversations)
+        .unwrap_or_default();
+    conversations.retain(|conversation| !conversation.messages.is_empty());
+    conversations.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    conversations.truncate(HISTORY_LIMIT);
+    conversations
+}
+
+fn save_conversations(conversations: &[StoredConversation]) -> std::io::Result<()> {
+    let path = conversations_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let store = ConversationStore {
+        conversations: conversations.to_vec(),
+    };
+    let data = serde_json::to_vec_pretty(&store)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, data)?;
+    fs::rename(temporary, path)
+}
+
+fn conversation_title(messages: &[ChatMessage]) -> String {
+    let first = messages
+        .iter()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.trim())
+        .unwrap_or_default();
+    let line = first.lines().next().unwrap_or_default().trim();
+    if line.is_empty() {
+        tr!("新对话", "New chat").to_string()
+    } else {
+        truncate(line, 48)
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+fn relative_time(updated_at: u64) -> String {
+    let elapsed = now_secs().saturating_sub(updated_at);
+    match elapsed {
+        0..=59 => tr!("刚刚", "just now").to_string(),
+        60..=3599 => format!("{} {}", elapsed / 60, tr!("分钟前", "min ago")),
+        3600..=86399 => format!("{} {}", elapsed / 3600, tr!("小时前", "h ago")),
+        _ => format!("{} {}", elapsed / 86400, tr!("天前", "d ago")),
+    }
 }
 
 fn truncate(text: &str, max: usize) -> String {

@@ -6,7 +6,10 @@
 //! palette are compiled in; [`colors`] resolves the active one at runtime so
 //! the whole interface can be re-rendered when the user switches modes.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    RwLock,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 use gpui::{Font, FontFallbacks, FontWeight, Hsla, Pixels, px, rgb};
 
@@ -131,12 +134,63 @@ pub fn set_light_mode(light: bool) {
 pub const SANS: &str = "IBM Plex Sans";
 pub const MONO: &str = "Lilex";
 
+/// Font schemes offered in Settings. The third column is a short description.
+pub const FONT_SCHEMES: &[(&str, &str, &str)] = &[
+    (SANS, "IBM Plex Sans", "内置 · 西文"),
+    ("Segoe UI", "Segoe UI", "Windows 系统"),
+    ("Microsoft YaHei UI", "微软雅黑", "中文阅读"),
+    ("Noto Sans CJK SC", "思源黑体", "开源中文"),
+    ("Source Han Sans SC", "思源黑体 SC", "开源中文"),
+    ("LXGW WenKai", "霞鹜文楷", "书写感"),
+    ("SimSun", "宋体", "传统中文"),
+    ("Georgia", "Georgia", "衬线英文"),
+    ("Inter", "Inter", "现代无衬线"),
+    ("Lilex", "Lilex", "等宽"),
+    ("JetBrains Mono", "JetBrains Mono", "等宽"),
+];
+
+static UI_FONT: RwLock<Option<String>> = RwLock::new(None);
+static READING_FONT_MILLI: AtomicU32 = AtomicU32::new(15_000);
+static READING_LINE_MILLI: AtomicU32 = AtomicU32::new(1_700);
+
+pub fn set_ui_font(family: &str) {
+    if let Ok(mut font) = UI_FONT.write() {
+        *font = Some(family.to_string());
+    }
+}
+
+pub fn set_reading_typography(font_size: f32, line_height: f32) {
+    READING_FONT_MILLI.store((font_size * 1000.0).round() as u32, Ordering::Relaxed);
+    READING_LINE_MILLI.store((line_height * 1000.0).round() as u32, Ordering::Relaxed);
+}
+
+pub fn apply_ui_config(ui: &crate::config::UiConfig) {
+    set_ui_font(&ui.font_family);
+    set_reading_typography(ui.font_size, ui.line_height);
+}
+
+pub fn reading_font_size() -> Pixels {
+    px(READING_FONT_MILLI.load(Ordering::Relaxed) as f32 / 1000.0)
+}
+
+pub fn reading_line_height() -> Pixels {
+    let size = READING_FONT_MILLI.load(Ordering::Relaxed) as f32 / 1000.0;
+    let multiplier = READING_LINE_MILLI.load(Ordering::Relaxed) as f32 / 1000.0;
+    px(size * multiplier)
+}
+
+/// Distinct, low-chroma tag colors. Allocation walks this list in order and
+/// reuses freed slots, so two visible tags never share a color.
+pub const TAG_PALETTE: &[u32] = &[
+    0x2f6fdd, 0x35894a, 0xa85c1f, 0x7c4dbb, 0x1f7f8c, 0xc44545, 0x9a7417, 0xb0518a, 0x4c7a34,
+    0x3b6e9e, 0x8a5a2b, 0x6a5acd, 0x2f8f6f, 0xad4f4f, 0x7f7f2f, 0x8e5b9e,
+];
+
 pub const TOP_BAR_H: Pixels = px(46.0);
 pub const TAB_BAR_H: Pixels = px(35.0);
 pub const CRUMB_H: Pixels = px(28.0);
 pub const TABLE_HEADER_H: Pixels = px(28.0);
 pub const ROW_H: Pixels = px(48.0);
-pub const STATUS_H: Pixels = px(24.0);
 pub const SIDEBAR_W: Pixels = px(248.0);
 pub const DETAIL_W: Pixels = px(404.0);
 
@@ -145,16 +199,27 @@ pub fn accent() -> Hsla {
 }
 
 /// Sans font stack with CJK fallbacks so Chinese copy renders correctly while
-/// Latin text keeps the bundled Zed-like typeface.
+/// Latin text keeps the bundled Zed-like typeface. The family is configurable
+/// from Settings; fallbacks always stay in place.
 pub fn sans_font() -> Font {
+    let family = UI_FONT
+        .read()
+        .ok()
+        .and_then(|family| family.clone())
+        .unwrap_or_else(|| SANS.to_string());
+    let mut fallbacks = vec![
+        "Microsoft YaHei UI".to_string(),
+        "Microsoft YaHei".to_string(),
+        "Segoe UI".to_string(),
+        "Noto Sans CJK SC".to_string(),
+        "Noto Sans SC".to_string(),
+    ];
+    if family == MONO {
+        fallbacks.insert(0, "Consolas".to_string());
+    }
     Font {
-        family: SANS.into(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![
-            "Microsoft YaHei UI".to_string(),
-            "Microsoft YaHei".to_string(),
-            "Segoe UI".to_string(),
-            "Noto Sans CJK SC".to_string(),
-        ])),
+        family: family.into(),
+        fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
         ..Default::default()
     }
 }

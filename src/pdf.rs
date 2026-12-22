@@ -1,4 +1,5 @@
-//! CPU rendering of PDF pages for the reading pane.
+//! CPU rendering of PDF pages plus the text layer and annotation store used by
+//! the reading pane.
 
 use std::{
     fs,
@@ -6,21 +7,53 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, SoftMask, TransformExt,
+    font::{Glyph, GlyphRun},
+    hayro_cmap::BfString,
+    interpret_page,
+    kurbo::{BezPath, Point, Rect},
+};
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
     hayro_syntax::Pdf, render, vello_cpu::color::palette::css::WHITE,
 };
+use serde::{Deserialize, Serialize};
+
+/// A word discovered in the PDF text layer or by OCR. Coordinates are
+/// normalized to the page (`0..1`), with the origin at the top-left.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TextWord {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
 
 pub struct RenderedPage {
     pub png_path: PathBuf,
-    pub page_index: usize,
     pub page_count: usize,
     pub width: u32,
     pub height: u32,
+    /// Rendered pixels per PDF point. `width / scale` is the page width in
+    /// CSS pixels at 100% zoom.
+    pub scale: f32,
 }
 
 /// Render one page of a PDF to a PNG file inside `output_dir`.
 pub fn render_page(pdf_path: &Path, page_index: usize, output_dir: &Path) -> Result<RenderedPage> {
+    render_page_at(pdf_path, page_index, output_dir, 2.5)
+}
+
+/// Render one page at an explicit pixel density (pixels per PDF point).
+pub fn render_page_at(
+    pdf_path: &Path,
+    page_index: usize,
+    output_dir: &Path,
+    scale: f32,
+) -> Result<RenderedPage> {
     let data = fs::read(pdf_path).with_context(|| format!("reading {}", pdf_path.display()))?;
     let pdf = Pdf::new(data).map_err(|error| anyhow!("could not parse PDF: {error}"))?;
     let pages = pdf.pages();
@@ -33,6 +66,7 @@ pub fn render_page(pdf_path: &Path, page_index: usize, output_dir: &Path) -> Res
         bail!("page {} does not exist", page_index + 1);
     };
 
+    let scale = scale.clamp(0.75, 6.0);
     let cache = RenderCache::new();
     let interpreter = InterpreterSettings::default();
     let pixmap = render(
@@ -41,8 +75,8 @@ pub fn render_page(pdf_path: &Path, page_index: usize, output_dir: &Path) -> Res
         &interpreter,
         &RenderSettings::default(),
         &PixmapSettings {
-            x_scale: 1.6,
-            y_scale: 1.6,
+            x_scale: scale,
+            y_scale: scale,
             bg_color: WHITE,
         },
     );
@@ -52,16 +86,181 @@ pub fn render_page(pdf_path: &Path, page_index: usize, output_dir: &Path) -> Res
         .into_png()
         .map_err(|error| anyhow!("encoding PDF page: {error}"))?;
     fs::create_dir_all(output_dir).with_context(|| format!("creating {}", output_dir.display()))?;
-    let png_path = output_dir.join(format!("page-{}.png", page_index + 1));
+    let png_path = output_dir.join(format!("page-{}-s{scale:.2}.png", page_index + 1));
     fs::write(&png_path, png).with_context(|| format!("writing {}", png_path.display()))?;
 
     Ok(RenderedPage {
         png_path,
-        page_index,
         page_count,
         width,
         height,
+        scale,
     })
+}
+
+/// Remove stale renders of one page, keeping the newest scale.
+pub fn prune_page_renders(output_dir: &Path, page_index: usize, keep: &Path) {
+    let prefix = format!("page-{}-", page_index + 1);
+    let legacy = format!("page-{}.png", page_index + 1);
+    let Ok(entries) = fs::read_dir(output_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with(&prefix) || name == legacy) && entry.path() != keep {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Page dimensions in PDF points, in reading orientation.
+pub fn page_sizes(pdf_path: &Path) -> Result<Vec<(f32, f32)>> {
+    let data = fs::read(pdf_path).with_context(|| format!("reading {}", pdf_path.display()))?;
+    let pdf = Pdf::new(data).map_err(|error| anyhow!("could not parse PDF: {error}"))?;
+    Ok(pdf
+        .pages()
+        .iter()
+        .map(|page| page.render_dimensions())
+        .collect())
+}
+
+/// Return the paper title stored in the PDF (document info or, as a fallback,
+/// the largest text line on the first page).
+pub fn document_title(pdf_path: &Path) -> Option<String> {
+    // The largest line on the first page is usually the real title; many
+    // publisher PDFs put author names or filenames in the document info dict.
+    if let Ok(words) = extract_text(pdf_path, 0)
+        && let Some(title) = guess_title_from_words(&words)
+    {
+        return Some(title);
+    }
+    let data = fs::read(pdf_path).ok()?;
+    let pdf = Pdf::new(data).ok()?;
+    let raw_title = pdf.metadata().title.as_deref()?;
+    let title = clean_title(&decode_pdf_text(raw_title));
+    plausible_title(&title).then_some(title)
+}
+
+fn decode_pdf_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes)
+            .trim_matches(char::from(0))
+            .to_string()
+    }
+}
+
+fn clean_title(title: &str) -> String {
+    let mut title = title.trim().trim_matches(char::from(0)).trim().to_string();
+    for prefix in ["Microsoft Word - ", "Microsoft Word -"] {
+        if let Some(rest) = title.strip_prefix(prefix) {
+            title = rest.trim().to_string();
+        }
+    }
+    for suffix in [".docx", ".doc", ".pdf"] {
+        if title.to_ascii_lowercase().ends_with(suffix) {
+            title.truncate(title.len() - suffix.len());
+        }
+    }
+    title.trim().to_string()
+}
+
+fn plausible_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.len() < 4 || trimmed.len() > 300 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "untitled"
+        || lower == "title"
+        || lower.contains("microsoft word")
+        || lower.contains("untitled document")
+    {
+        return false;
+    }
+    trimmed.chars().any(|character| character.is_alphanumeric())
+}
+
+fn guess_title_from_words(words: &[TextWord]) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<(f32, f32, Vec<&TextWord>)> = Vec::new();
+    for word in words {
+        if word.y < 0.02 || word.y > 0.58 || word.x < 0.08 || word.x > 0.92 {
+            continue;
+        }
+        if let Some((_, _, line)) = lines
+            .iter_mut()
+            .find(|(y, _, _)| (word.y - *y).abs() <= word.h * 0.6)
+        {
+            line.push(word);
+        } else {
+            lines.push((word.y, word.h, vec![word]));
+        }
+    }
+    let mut candidates = lines
+        .into_iter()
+        .filter_map(|(y, _, mut line)| {
+            line.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            line.retain(|word| word.text.chars().any(char::is_alphabetic));
+            if line.is_empty() {
+                return None;
+            }
+            let mut sizes = line.iter().map(|word| word.h).collect::<Vec<_>>();
+            sizes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let size = sizes[sizes.len() / 2];
+            let text = linear_words(&line);
+            let lower = text.to_ascii_lowercase();
+            let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+            if !plausible_title(&text)
+                || letters < 8
+                || (line.len() < 2 && letters < 12)
+                || lower.contains("arxiv")
+                || lower.contains("preprint")
+                || lower.contains("doi:")
+                || lower.contains("copyright")
+                || lower.contains("abstract")
+                || lower.contains("openai")
+                || lower.contains("conference")
+                || lower.contains("proceedings")
+                || lower.starts_with("introduction")
+            {
+                return None;
+            }
+            Some((y, size, text))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let (_, _, text) = candidates.first()?;
+    Some(text.clone())
+}
+
+fn linear_words(words: &[&TextWord]) -> String {
+    let mut text = String::new();
+    let mut previous: Option<&TextWord> = None;
+    for word in words {
+        if let Some(last) = previous {
+            let left = last.text.chars().last().unwrap_or(' ');
+            let right = word.text.chars().next().unwrap_or(' ');
+            if space_between(left, right) {
+                text.push(' ');
+            }
+        }
+        text.push_str(&word.text);
+        previous = Some(word);
+    }
+    text.trim().to_string()
 }
 
 /// Render the first page as a stable preview image used by imported notes.
@@ -71,4 +270,291 @@ pub fn render_cover(pdf_path: &Path, output_dir: &Path) -> Result<(PathBuf, usiz
     fs::copy(&rendered.png_path, &cover).with_context(|| format!("writing {}", cover.display()))?;
     let _ = fs::remove_file(&rendered.png_path);
     Ok((cover, rendered.page_count))
+}
+
+struct GlyphBox {
+    text: String,
+    x: f32,
+    y: f32,
+    size: f32,
+    advance: f32,
+}
+
+struct TextDevice {
+    glyphs: Vec<GlyphBox>,
+}
+
+impl<'a> Device<'a> for TextDevice {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        for glyph in glyph_run.glyphs() {
+            let Some(unicode) = glyph.as_unicode() else {
+                continue;
+            };
+            let text = match unicode {
+                BfString::Char(character) => character.to_string(),
+                BfString::String(text) => text,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let transform = props.transform * glyph.transform();
+            let origin = transform * Point::new(0.0, 0.0);
+            let [_, _, c, d, _, _] = transform.as_coeffs();
+            // Glyph transforms map font units (1000 per em) to PDF points, so
+            // the linear scale has to be multiplied by UNITS_PER_EM.
+            let size = (c * c + d * d).sqrt() as f32 * 1000.0;
+            if !size.is_finite() || size < 1.0 {
+                continue;
+            }
+            let advance = match &**glyph {
+                Glyph::Outline(outline) => outline
+                    .advance_width()
+                    .map(|units| units / 1000.0 * size)
+                    .unwrap_or_else(|| estimate_advance(&text, size)),
+                Glyph::Type3(_) => estimate_advance(&text, size),
+            };
+            self.glyphs.push(GlyphBox {
+                text,
+                x: origin.x as f32,
+                y: origin.y as f32,
+                size,
+                advance,
+            });
+        }
+    }
+
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn estimate_advance(text: &str, size: f32) -> f32 {
+    if text.chars().all(char::is_whitespace) {
+        return size * 0.3;
+    }
+    let mut advance = 0.0;
+    for character in text.chars() {
+        advance += if character.is_ascii() && !character.is_ascii_whitespace() {
+            size * 0.52
+        } else {
+            size
+        };
+    }
+    advance.max(size * 0.25)
+}
+
+/// Whether a visual gap between two glyphs should become a space in extracted
+/// text. Punctuation stays attached to the word it follows/opens.
+pub fn space_between(previous: char, next: char) -> bool {
+    if previous.is_whitespace() || next.is_whitespace() {
+        return false;
+    }
+    if matches!(
+        next,
+        ',' | '.' | ';' | ':' | ')' | ']' | '}' | '?' | '!' | '%' | '’' | '\'' | '-'
+    ) {
+        return false;
+    }
+    if matches!(previous, '(' | '[' | '{' | '/' | '—' | '–' | '-') {
+        return false;
+    }
+    let cjk = |character: char| {
+        matches!(
+            character as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+        )
+    };
+    if cjk(previous) && cjk(next) {
+        return false;
+    }
+    true
+}
+
+/// Extract the PDF text layer of one page as normalized word boxes.
+pub fn extract_text(pdf_path: &Path, page_index: usize) -> Result<Vec<TextWord>> {
+    let data = fs::read(pdf_path).with_context(|| format!("reading {}", pdf_path.display()))?;
+    let pdf = Pdf::new(data).map_err(|error| anyhow!("could not parse PDF: {error}"))?;
+    let pages = pdf.pages();
+    let page_count = pages.len();
+    if page_count == 0 {
+        bail!("the PDF has no pages");
+    }
+    let page_index = page_index.min(page_count - 1);
+    let Some(page) = pages.iter().nth(page_index) else {
+        bail!("page {} does not exist", page_index + 1);
+    };
+
+    let (width, height) = page.render_dimensions();
+    let width = width.max(1.0);
+    let height = height.max(1.0);
+    let transform = page.initial_transform(true).to_kurbo();
+    let cache = InterpreterCache::new();
+    let mut context = InterpretContext::new(
+        transform,
+        Rect::new(0.0, 0.0, width as f64, height as f64),
+        &cache,
+        page.xref(),
+        InterpreterSettings::default(),
+    );
+    let mut device = TextDevice { glyphs: Vec::new() };
+    interpret_page(&page, &mut context, &mut device);
+
+    let mut glyphs = device.glyphs;
+    glyphs.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut words: Vec<TextWord> = Vec::new();
+    for glyph in glyphs {
+        let mut merged = false;
+        if let Some(word) = words.last_mut() {
+            let baseline = word.y + word.h * 0.8;
+            let size = (word.h / 1.15).max(glyph.size * 0.5);
+            let same_line = (glyph.y - baseline).abs() <= size * 0.45;
+            let gap = glyph.x - (word.x + word.w);
+            if same_line && gap >= -size * 0.35 && gap <= size * 0.55 {
+                let last = word.text.chars().last().unwrap_or(' ');
+                let next = glyph.text.chars().next().unwrap_or(' ');
+                if glyph.text.chars().all(char::is_whitespace) {
+                    if !word.text.ends_with(' ') {
+                        word.text.push(' ');
+                    }
+                } else {
+                    let needs_space =
+                        gap > size * 0.17 && !word.text.ends_with(' ') && space_between(last, next);
+                    if needs_space {
+                        word.text.push(' ');
+                    }
+                    word.text.push_str(&glyph.text);
+                }
+                word.w = (glyph.x + glyph.advance - word.x).max(0.0);
+                word.h = word.h.max(glyph.size * 1.15);
+                merged = true;
+            }
+        }
+        if !merged {
+            if glyph.text.chars().all(char::is_whitespace) {
+                continue;
+            }
+            words.push(TextWord {
+                text: glyph.text,
+                x: glyph.x,
+                y: glyph.y - glyph.size * 0.8,
+                w: glyph.advance,
+                h: glyph.size * 1.15,
+            });
+        }
+    }
+
+    Ok(words
+        .into_iter()
+        .filter(|word| !word.text.trim().is_empty())
+        .map(|word| TextWord {
+            text: word.text,
+            x: (word.x / width).clamp(0.0, 1.0),
+            y: (word.y / height).clamp(0.0, 1.0),
+            w: (word.w / width).clamp(0.0, 1.0),
+            h: (word.h / height).clamp(0.0, 1.0),
+        })
+        .filter(|word| word.w > 0.0 && word.h > 0.0)
+        .collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    Highlight,
+    Underline,
+    Wavy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationStyle {
+    Thin,
+    Medium,
+    Thick,
+}
+
+impl AnnotationStyle {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Thin => Self::Medium,
+            Self::Medium => Self::Thick,
+            Self::Thick => Self::Thin,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Thin => "细",
+            Self::Medium => "中",
+            Self::Thick => "粗",
+        }
+    }
+}
+
+/// A persisted PDF annotation. `x`, `y`, `w` and `h` are normalized to the
+/// page and `color` is `0xRRGGBB`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: u64,
+    pub page: usize,
+    pub kind: AnnotationKind,
+    pub style: AnnotationStyle,
+    pub color: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AnnotationFile {
+    version: u32,
+    #[serde(default)]
+    annotations: Vec<Annotation>,
+}
+
+const ANNOTATION_FILE: &str = ".annotations.json";
+
+/// Load the hidden annotation file that lives next to the PDF inside the item
+/// folder. A missing or malformed file yields an empty list.
+pub fn load_annotations(folder: &Path) -> Vec<Annotation> {
+    let path = folder.join(ANNOTATION_FILE);
+    let Ok(data) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<AnnotationFile>(&data)
+        .map(|file| file.annotations)
+        .unwrap_or_default()
+}
+
+pub fn save_annotations(folder: &Path, annotations: &[Annotation]) -> Result<()> {
+    let path = folder.join(ANNOTATION_FILE);
+    let file = AnnotationFile {
+        version: 1,
+        annotations: annotations.to_vec(),
+    };
+    let data = serde_json::to_string_pretty(&file)?;
+    fs::write(&path, data).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
 }

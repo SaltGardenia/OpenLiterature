@@ -9,6 +9,10 @@ on:
     branches: [dev]
     paths:
       - 'web/**'
+      - 'README.md'
+      - 'README.en.md'
+      - 'img/**'
+      - 'assets/branding/icon.svg'
       - '.github/workflows/site.yml'
   workflow_dispatch:
 
