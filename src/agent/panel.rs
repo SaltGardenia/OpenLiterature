@@ -41,7 +41,6 @@ const COMPACT_MIN_MESSAGES: usize = 10;
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     LibraryChanged,
-    OpenItem(i64),
     OpenSettings,
     CloseSidebar,
 }
@@ -2519,39 +2518,6 @@ impl AgentPanel {
             }))
             .shadow_sm()
             .overflow_hidden();
-        if let (Some(id), Some(title)) = (self.selected, self.selected_title.clone()) {
-            card = card.child(
-                div()
-                    .id("agent-context-chip")
-                    .mx(px(8.))
-                    .mt(px(8.))
-                    .h(px(23.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(5.))
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("打开当前条目", "Open current item")))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(AgentEvent::OpenItem(id));
-                    }))
-                    .child(ui::icon("book-open", 10., theme::colors().faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(9.))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(title),
-                    )
-                    .child(ui::icon("x", 8., theme::colors().faint)),
-            );
-        }
         card = card
             .child(
                 div()

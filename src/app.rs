@@ -1007,7 +1007,6 @@ impl OpenLiterature {
         });
         cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
             AgentEvent::LibraryChanged => this.reload_silent(cx),
-            AgentEvent::OpenItem(id) => this.open_item_tab(*id, cx),
             AgentEvent::OpenSettings => {
                 this.pending_open_settings = true;
                 cx.notify();
