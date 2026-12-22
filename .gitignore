@@ -1,0 +1,7 @@
+/target
+/.rust-anything
+*.pdb
+*.exe
+/web/node_modules
+/web/dist
+/dist
