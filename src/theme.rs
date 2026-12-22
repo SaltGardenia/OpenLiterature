@@ -191,7 +191,6 @@ pub const TAB_BAR_H: Pixels = px(35.0);
 pub const CRUMB_H: Pixels = px(28.0);
 pub const TABLE_HEADER_H: Pixels = px(28.0);
 pub const ROW_H: Pixels = px(48.0);
-pub const STATUS_H: Pixels = px(24.0);
 pub const SIDEBAR_W: Pixels = px(248.0);
 pub const DETAIL_W: Pixels = px(404.0);
 
