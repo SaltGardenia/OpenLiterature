@@ -10078,6 +10078,7 @@ fn native_window_handle(window: &Window) -> Option<isize> {
     Some(win32.hwnd.get())
 }
 
+#[cfg(target_os = "windows")]
 fn apply_windows_titlebar_theme(window: &Window) {
     let Some(hwnd) = native_window_handle(window) else {
         return;
