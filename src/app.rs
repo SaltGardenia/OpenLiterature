@@ -566,17 +566,21 @@ enum SettingsSection {
     Library,
     Sync,
     Models,
+    Skills,
+    Mcp,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::Shortcuts,
         Self::Appearance,
         Self::Library,
         Self::Sync,
         Self::Models,
+        Self::Skills,
+        Self::Mcp,
         Self::About,
     ];
 
@@ -588,6 +592,8 @@ impl SettingsSection {
             Self::Library => tr!("书库", "Library"),
             Self::Sync => tr!("同步", "Sync"),
             Self::Models => tr!("模型", "Models"),
+            Self::Skills => tr!("技能", "Skills"),
+            Self::Mcp => tr!("MCP", "MCP"),
             Self::About => tr!("关于", "About"),
         }
     }
@@ -600,6 +606,8 @@ impl SettingsSection {
             Self::Library => "library",
             Self::Sync => "refresh",
             Self::Models => "sparkles",
+            Self::Skills => "book-open",
+            Self::Mcp => "network",
             Self::About => "info",
         }
     }
@@ -1755,6 +1763,16 @@ impl OpenLiterature {
             }
             AgentEvent::OpenModels => {
                 this.settings_section = SettingsSection::Models;
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::OpenSkills => {
+                this.settings_section = SettingsSection::Skills;
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::OpenMcp => {
+                this.settings_section = SettingsSection::Mcp;
                 this.pending_open_settings = true;
                 cx.notify();
             }
@@ -13343,6 +13361,34 @@ impl OpenLiterature {
                     .child(
                         self.agent
                             .update(cx, |agent, cx| agent.render_settings_section(cx)),
+                    );
+            }
+            SettingsSection::Skills => {
+                content = content
+                    .child(heading(
+                        tr!("技能", "Skills"),
+                        tr!(
+                            "从本机文件夹或 Markdown 文件导入 SKILL.md，Agent 会在对话中自动发现这些技能。",
+                            "Import SKILL.md files from local folders or Markdown files. The agent discovers them automatically."
+                        ),
+                    ))
+                    .child(
+                        self.agent
+                            .update(cx, |agent, cx| agent.render_skills_settings(cx)),
+                    );
+            }
+            SettingsSection::Mcp => {
+                content = content
+                    .child(heading(
+                        tr!("MCP", "MCP"),
+                        tr!(
+                            "导入 Claude Desktop、VS Code 或通用的 MCP JSON 配置。支持本地 stdio 与远程 streamable HTTP。",
+                            "Import Claude Desktop, VS Code or generic MCP JSON configs. Supports local stdio and remote streamable HTTP."
+                        ),
+                    ))
+                    .child(
+                        self.agent
+                            .update(cx, |agent, cx| agent.render_mcp_settings(cx)),
                     );
             }
             SettingsSection::About => {

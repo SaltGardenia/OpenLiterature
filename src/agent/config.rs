@@ -122,7 +122,14 @@ pub struct AgentConfig {
     /// Extra directories the file tools may read and write. The library root is
     /// always allowed; anything else must be listed here explicitly.
     pub allowed_roots: Vec<PathBuf>,
-    /// MCP servers exposed to the agent over stdio.
+    /// Additional files or directories that contain skills. A path may point
+    /// at a SKILL.md file, a skill directory, or a parent directory of skills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_paths: Vec<PathBuf>,
+    /// Additional MCP configuration files or directories containing them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_paths: Vec<PathBuf>,
+    /// MCP servers exposed to the agent over stdio or streamable HTTP.
     pub mcp_servers: Vec<McpServerConfig>,
     /// Recurring prompts executed while the application is open.
     pub schedules: Vec<Schedule>,
@@ -137,6 +144,18 @@ pub struct McpServerConfig {
     pub command: String,
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
+    /// Optional working directory, commonly set by project-local MCP configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Remote streamable-HTTP endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Extra HTTP headers for a remote server.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Transport hint from the source config (`stdio`, `sse`, `http`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
     pub enabled: bool,
 }
 
@@ -163,6 +182,8 @@ impl Default for AgentConfig {
             zcode_import_done: false,
             max_steps: 40,
             allowed_roots: Vec::new(),
+            skill_paths: Vec::new(),
+            mcp_paths: Vec::new(),
             mcp_servers: Vec::new(),
             schedules: Vec::new(),
         }
