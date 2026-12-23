@@ -163,6 +163,10 @@ pub fn run() {
                     let height = (visible.size.height.as_f32() - 80.0).clamp(540.0, 860.0);
                     window.resize(size(px(width), px(height)));
                 }
+                // Center the native traffic lights in the 46px titlebar
+                // instead of leaving them at AppKit's default titlebar height.
+                #[cfg(target_os = "macos")]
+                window.set_traffic_light_position(gpui::point(px(8.), px(15.)));
                 apply_windows_titlebar_theme(window);
                 let view = cx.new(|cx| {
                     OpenLiterature::new(loaded_data, view_startup, default_root, window, cx)
