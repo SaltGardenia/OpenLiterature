@@ -4,8 +4,10 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
+
+#[cfg(not(windows))]
+use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -505,7 +507,9 @@ fn pdf_ocr_tool(root: &Path, selected: Option<i64>, args: &Value) -> Result<Tool
 fn ocr_page(path: &Path, width: u32, height: u32, language: &str) -> Result<String> {
     #[cfg(windows)]
     {
-        let words = pdf_ocr::ocr_png(path, width, height)?;
+        // `pdf_ocr` is declared at the crate root, not next to this module.
+        // Use the explicit crate path so the Windows build resolves it too.
+        let words = crate::pdf_ocr::ocr_png(path, width, height)?;
         return Ok(pdf::words_to_lines(
             &words
                 .into_iter()

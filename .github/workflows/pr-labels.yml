@@ -28,6 +28,10 @@ permissions:
 
 jobs:
   title-type-label:
+    # release-please 的版本 PR 由 github-actions[bot] 创建。GitHub 会把这类
+    # pull_request 运行停在 action_required，未及时批准就过期并显示为失败；
+    # 版本 PR 的标题由 release-please 生成，不需要再跑这里的标题校验。
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     runs-on: ubuntu-latest
     steps:
       - name: Lint PR title (conventional commits)
