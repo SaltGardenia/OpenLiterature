@@ -2583,7 +2583,7 @@ impl OpenLiterature {
         &mut self,
         item_id: i64,
         pdf_path: PathBuf,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.iter().find(|tab| {
@@ -2607,7 +2607,7 @@ impl OpenLiterature {
         else {
             return;
         };
-        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), cx));
+        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), window, cx));
         let subscription = cx.subscribe(&workspace, |this, workspace, event: &PdfEvent, cx| {
             if matches!(event, PdfEvent::Closed) {
                 this.close_tab_for_pdf_entity(workspace.entity_id(), cx);

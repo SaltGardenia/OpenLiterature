@@ -11,10 +11,11 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, EventEmitter, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Window, canvas, div,
-    img, point, prelude::*, px, relative, rgb, rgba,
+    AnyElement, Bounds, ClipboardItem, Context, Entity, EventEmitter, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription,
+    Window, canvas, div, img, point, prelude::*, px, relative, rgb, rgba,
 };
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 
 use crate::{
     data::model::Item,
@@ -26,7 +27,10 @@ use crate::{
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 4.0;
 const DEFAULT_ZOOM: f32 = 1.4;
-const SELECTION_COLORS: [u32; 5] = [0xffd54a, 0x7bd88f, 0x6cb6ff, 0xff8fb3, 0xffae57];
+/// Zotero's default annotation palette.
+const ANNOTATION_COLORS: [u32; 8] = [
+    0xffd400, 0xff6666, 0x5fb236, 0x2ea8e5, 0xa28ae5, 0xe56eee, 0xf19837, 0xaaaaaa,
+];
 
 #[derive(Clone, Debug)]
 pub enum PdfEvent {
@@ -47,6 +51,7 @@ enum Tool {
     Highlight,
     Underline,
     Wavy,
+    Note,
     Eraser,
 }
 
@@ -215,7 +220,15 @@ pub struct PdfWorkspace {
     annotations: Vec<Annotation>,
     selection: Option<TextSelection>,
     selected_text: Option<SelectedText>,
+    selection_finished: bool,
+    selected_annotation: Option<u64>,
+    selection_annotation_mode: AnnotationKind,
+    annotations_open: bool,
+    annotation_color_filter: Option<u32>,
+    comment_editor: Entity<TextareaState>,
+    _comment_subscription: Subscription,
     page_bounds: Rc<RefCell<HashMap<usize, PageBounds>>>,
+    viewport_height: f32,
     scroll_handle: gpui::ScrollHandle,
     render_queue: VecDeque<usize>,
     rendering_page: Option<usize>,
@@ -225,7 +238,12 @@ pub struct PdfWorkspace {
 }
 
 impl PdfWorkspace {
-    pub fn new(item: &Item, pdf_path: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        item: &Item,
+        pdf_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sizes = pdf::page_sizes(&pdf_path).unwrap_or_else(|_| vec![(595.0, 842.0)]);
         let sizes = if sizes.is_empty() {
             vec![(595.0, 842.0)]
@@ -249,6 +267,28 @@ impl PdfWorkspace {
             .collect::<Vec<_>>();
         let annotations = pdf::load_annotations(&item.folder);
         let page_bounds = Rc::new(RefCell::new(HashMap::new()));
+        let comment_editor = cx.new(|cx| TextareaState::new(window, cx));
+        let comment_subscription =
+            cx.subscribe(&comment_editor, |this, _, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let Some(id) = this.selected_annotation else {
+                    return;
+                };
+                let comment = this.comment_editor.read(cx).value().to_string();
+                let mut changed = false;
+                if let Some(annotation) = this.annotations.iter_mut().find(|item| item.id == id)
+                    && annotation.comment != comment
+                {
+                    annotation.comment = comment;
+                    changed = true;
+                }
+                if changed {
+                    this.save_annotations();
+                    cx.notify();
+                }
+            });
         let mut workspace = Self {
             item_title: item.title.clone(),
             folder: item.folder.clone(),
@@ -258,12 +298,20 @@ impl PdfWorkspace {
             mode: ReadMode::Page,
             zoom: DEFAULT_ZOOM,
             tool: Tool::Select,
-            color: SELECTION_COLORS[0],
+            color: ANNOTATION_COLORS[0],
             style: AnnotationStyle::Medium,
             annotations,
             selection: None,
             selected_text: None,
+            selection_finished: false,
+            selected_annotation: None,
+            selection_annotation_mode: AnnotationKind::Highlight,
+            annotations_open: false,
+            annotation_color_filter: None,
+            comment_editor,
+            _comment_subscription: comment_subscription,
             page_bounds: page_bounds.clone(),
+            viewport_height: 800.0,
             scroll_handle: gpui::ScrollHandle::new(),
             render_queue: VecDeque::new(),
             rendering_page: None,
@@ -394,8 +442,10 @@ impl PdfWorkspace {
         self.zoom = zoom;
         self.generation = self.generation.wrapping_add(1);
         self.render_queue.clear();
+        self.deselect_annotation(cx);
         self.selection = None;
         self.selected_text = None;
+        self.selection_finished = false;
         if self.mode == ReadMode::Page {
             self.enqueue_page(self.page);
         } else {
@@ -410,8 +460,10 @@ impl PdfWorkspace {
             return;
         }
         self.mode = mode;
+        self.deselect_annotation(cx);
         self.selection = None;
         self.selected_text = None;
+        self.selection_finished = false;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         if mode == ReadMode::Scroll {
             self.enqueue_scroll_window(cx);
@@ -427,8 +479,10 @@ impl PdfWorkspace {
             return;
         }
         self.page = page;
+        self.deselect_annotation(cx);
         self.selection = None;
         self.selected_text = None;
+        self.selection_finished = false;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         self.enqueue_page(page);
         self.pump_render(cx);
@@ -453,7 +507,13 @@ impl PdfWorkspace {
         ))
     }
 
-    fn start_drag(&mut self, page: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn start_drag(
+        &mut self,
+        page: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.button != MouseButton::Left {
             return;
         }
@@ -465,6 +525,13 @@ impl PdfWorkspace {
             cx.notify();
             return;
         }
+        if self.tool == Tool::Note {
+            if let Some(id) = self.add_note_annotation(page, x, y) {
+                self.select_annotation(id, window, cx);
+            }
+            return;
+        }
+        self.deselect_annotation(cx);
         let Some(view) = self.pages.get(page) else {
             return;
         };
@@ -487,6 +554,7 @@ impl PdfWorkspace {
             focus,
         };
         self.selection = Some(selection);
+        self.selection_finished = false;
         self.selected_text = if self.tool == Tool::Select {
             self.build_selection_text(selection)
         } else {
@@ -520,54 +588,214 @@ impl PdfWorkspace {
                 selection.focus = offset;
             }
         }
+        self.selection_finished = false;
         cx.notify();
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = self.selection else {
-            return;
-        };
-        let (start, end) = selection_range(selection);
         match self.tool {
             Tool::Select => {
-                self.selected_text = self.build_selection_text(selection);
-            }
-            Tool::Highlight | Tool::Underline | Tool::Wavy => {
-                if start >= end {
-                    self.selection = None;
-                    cx.notify();
-                    return;
-                }
-                let Some(view) = self.pages.get(selection.page) else {
+                let Some(selection) = self.selection else {
                     return;
                 };
-                let mut rects = selection_rects(&view.chars, start, end);
-                if rects.is_empty() {
-                    self.selection = None;
-                    cx.notify();
-                    return;
-                }
-                let text = selection_text(&view.chars, start, end);
+                self.selected_text = self.build_selection_text(selection);
+                self.selection_finished = true;
+            }
+            Tool::Highlight | Tool::Underline | Tool::Wavy => {
                 let kind = match self.tool {
                     Tool::Underline => AnnotationKind::Underline,
                     Tool::Wavy => AnnotationKind::Wavy,
                     _ => AnnotationKind::Highlight,
                 };
-                if kind != AnnotationKind::Highlight {
-                    let line_height = (12.0 / self.page_size(selection.page).1.max(1.0)).max(0.001);
-                    for rect in &mut rects {
-                        let height = line_height.min(rect.h.max(0.001));
-                        rect.y = (rect.y + rect.h - height).clamp(0.0, 1.0);
-                        rect.h = height;
-                    }
-                }
-                self.push_annotation(selection.page, kind, rects, text);
-                self.selection = None;
-                self.selected_text = None;
+                let color = self.color;
+                self.add_annotation_from_selection(kind, color, cx);
+                return;
             }
-            Tool::Eraser => {}
+            Tool::Note | Tool::Eraser => {}
         }
         cx.notify();
+    }
+
+    fn add_annotation_from_selection(
+        &mut self,
+        kind: AnnotationKind,
+        color: u32,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let selection = self.selection?;
+        let (start, end) = selection_range(selection);
+        if start >= end {
+            self.selection = None;
+            self.selected_text = None;
+            self.selection_finished = false;
+            cx.notify();
+            return None;
+        }
+        let (rects, text) = {
+            let view = self.pages.get(selection.page)?;
+            (
+                selection_rects(&view.chars, start, end),
+                selection_text(&view.chars, start, end),
+            )
+        };
+        if rects.is_empty() || text.is_empty() {
+            self.selection = None;
+            self.selected_text = None;
+            self.selection_finished = false;
+            cx.notify();
+            return None;
+        }
+        let id = self.push_annotation(selection.page, kind, rects, text, color);
+        self.selection = None;
+        self.selected_text = None;
+        self.selection_finished = false;
+        cx.notify();
+        id
+    }
+
+    fn add_note_annotation(&mut self, page: usize, x: f32, y: f32) -> Option<u64> {
+        let (page_width, page_height) = self.page_size(page);
+        let width = (20.0 / page_width.max(1.0)).clamp(0.004, 0.08);
+        let height = (20.0 / page_height.max(1.0)).clamp(0.004, 0.08);
+        let rect = AnnotationRect {
+            x: (x - width / 2.0).clamp(0.0, 1.0 - width),
+            y: (y - height / 2.0).clamp(0.0, 1.0 - height),
+            w: width,
+            h: height,
+        };
+        let color = self.color;
+        self.selection = None;
+        self.selected_text = None;
+        self.selection_finished = false;
+        let id = self.push_annotation(page, AnnotationKind::Note, vec![rect], String::new(), color);
+        self.annotations_open = true;
+        id
+    }
+
+    fn select_annotation(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_annotation == Some(id) {
+            return;
+        }
+        let Some(comment) = self
+            .annotations
+            .iter()
+            .find(|annotation| annotation.id == id)
+            .map(|annotation| annotation.comment.clone())
+        else {
+            return;
+        };
+        self.selection = None;
+        self.selected_text = None;
+        self.selection_finished = false;
+        self.selected_annotation = Some(id);
+        self.comment_editor.update(cx, |editor, cx| {
+            editor.set_value(comment, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn deselect_annotation(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_annotation.take() else {
+            return;
+        };
+        let mut removed = false;
+        if let Some(index) = self.annotations.iter().position(|annotation| {
+            annotation.id == id
+                && annotation.kind == AnnotationKind::Note
+                && annotation.comment.trim().is_empty()
+        }) {
+            self.annotations.remove(index);
+            removed = true;
+        }
+        if removed {
+            self.save_annotations();
+        }
+        cx.notify();
+    }
+
+    fn delete_annotation(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.annotations.retain(|annotation| annotation.id != id);
+        if self.selected_annotation == Some(id) {
+            self.selected_annotation = None;
+        }
+        self.save_annotations();
+        cx.notify();
+    }
+
+    fn set_annotation_color(&mut self, id: u64, color: u32, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(annotation) = self.annotations.iter_mut().find(|item| item.id == id)
+            && annotation.color != color
+        {
+            annotation.color = color;
+            changed = true;
+        }
+        if changed {
+            self.save_annotations();
+            cx.notify();
+        }
+    }
+
+    fn set_annotation_kind(&mut self, id: u64, kind: AnnotationKind, cx: &mut Context<Self>) {
+        if kind == AnnotationKind::Note {
+            return;
+        }
+        let mut changed = false;
+        if let Some(annotation) = self.annotations.iter_mut().find(|item| item.id == id)
+            && annotation.kind != kind
+        {
+            annotation.kind = kind;
+            changed = true;
+        }
+        if changed {
+            self.save_annotations();
+            cx.notify();
+        }
+    }
+
+    fn goto_annotation(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self
+            .annotations
+            .iter()
+            .find(|annotation| annotation.id == id)
+            .map(|annotation| annotation.page)
+        else {
+            return;
+        };
+        if self.page != page {
+            self.goto_page(page, cx);
+        }
+        self.select_annotation(id, window, cx);
+        self.scroll_to_annotation(id);
+        cx.notify();
+    }
+
+    /// Bring an annotation to the middle of the reader, the way Zotero's
+    /// annotation sidebar scrolls the PDF to the selected item.
+    fn scroll_to_annotation(&self, id: u64) {
+        let Some(annotation) = self.annotations.iter().find(|item| item.id == id) else {
+            return;
+        };
+        let page_height = self.page_size(annotation.page).1;
+        let viewport_height = f32::from(self.scroll_handle.bounds().size.height);
+        if viewport_height <= 0.0 {
+            return;
+        }
+        let anchor = match self.mode {
+            ReadMode::Page => 20.0 + annotation.y * page_height,
+            ReadMode::Scroll => {
+                let mut offset = 20.0;
+                for index in 0..annotation.page {
+                    offset += self.page_size(index).1 + 24.0;
+                }
+                offset + annotation.y * page_height
+            }
+        };
+        let target = px(viewport_height * 0.4 - anchor);
+        let max_offset = self.scroll_handle.max_offset().y;
+        let y = target.clamp(-max_offset, px(0.));
+        let offset = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(offset.x, y));
     }
 
     fn build_selection_text(&self, selection: TextSelection) -> Option<SelectedText> {
@@ -594,7 +822,11 @@ impl PdfWorkspace {
                 })
         });
         if let Some(index) = index {
+            let id = self.annotations[index].id;
             self.annotations.remove(index);
+            if self.selected_annotation == Some(id) {
+                self.selected_annotation = None;
+            }
             self.save_annotations();
         }
     }
@@ -605,10 +837,9 @@ impl PdfWorkspace {
         kind: AnnotationKind,
         rects: Vec<AnnotationRect>,
         text: String,
-    ) {
-        let Some(first) = rects.first() else {
-            return;
-        };
+        color: u32,
+    ) -> Option<u64> {
+        let first = rects.first()?;
         let mut x = first.x;
         let mut y = first.y;
         let mut right = first.x + first.w;
@@ -636,7 +867,7 @@ impl PdfWorkspace {
             page,
             kind,
             style: self.style,
-            color: self.color,
+            color,
             x,
             y,
             w: (right - x).clamp(0.0, 1.0),
@@ -647,6 +878,7 @@ impl PdfWorkspace {
             created: String::new(),
         });
         self.save_annotations();
+        Some(id)
     }
 
     fn save_annotations(&self) {
@@ -1043,8 +1275,10 @@ impl PdfWorkspace {
             .hover(|style| style.bg(rgb(theme::colors().hover)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.tool = tool;
+                this.deselect_annotation(cx);
                 this.selection = None;
                 this.selected_text = None;
+                this.selection_finished = false;
                 cx.notify();
             }))
             .child(
@@ -1076,6 +1310,7 @@ impl PdfWorkspace {
             .child(self.tool_button("pdf-tool-highlight", "▮", Tool::Highlight, cx))
             .child(self.tool_button("pdf-tool-underline", "U", Tool::Underline, cx))
             .child(self.tool_button("pdf-tool-wavy", "≈", Tool::Wavy, cx))
+            .child(self.tool_button("pdf-tool-note", "✎", Tool::Note, cx))
             .child(self.tool_button("pdf-tool-eraser", "⌫", Tool::Eraser, cx))
             .child(
                 div()
@@ -1083,7 +1318,7 @@ impl PdfWorkspace {
                     .h(px(14.))
                     .bg(rgb(theme::colors().border_soft)),
             );
-        for (index, color) in SELECTION_COLORS.iter().enumerate() {
+        for (index, color) in ANNOTATION_COLORS.iter().enumerate() {
             let color = *color;
             let active = self.color == color;
             bar = bar.child(
@@ -1102,7 +1337,7 @@ impl PdfWorkspace {
                     .hover(|style| style.border_color(rgb(theme::colors().muted)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.color = color;
-                        if this.tool == Tool::Select || this.tool == Tool::Eraser {
+                        if this.tool == Tool::Eraser {
                             this.tool = Tool::Highlight;
                         }
                         cx.notify();
@@ -1158,6 +1393,48 @@ impl PdfWorkspace {
             )
             .child(
                 div()
+                    .id("pdf-annotations-toggle")
+                    .h(px(22.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if self.annotations_open {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border
+                    }))
+                    .bg(rgb(if self.annotations_open {
+                        theme::colors().active
+                    } else {
+                        theme::colors().panel
+                    }))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .tooltip(ui::tooltip(tr!("显示/隐藏注释列表", "Toggle annotations")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.annotations_open = !this.annotations_open;
+                        cx.notify();
+                    }))
+                    .child(ui::icon("panel-right", 10., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("注释", "Notes")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!("{}", self.annotations.len())),
+                    ),
+            )
+            .child(
+                div()
                     .id("pdf-ocr")
                     .h(px(22.))
                     .px(px(7.))
@@ -1200,6 +1477,7 @@ impl PdfWorkspace {
         let color = annotation.color;
         let style = annotation.style;
         let annotation_id = annotation.id;
+        let selected = self.selected_annotation == Some(annotation.id);
         let thickness = match style {
             AnnotationStyle::Thin => 1.5,
             AnnotationStyle::Medium => 2.5,
@@ -1242,8 +1520,8 @@ impl PdfWorkspace {
                             if width <= 0.0 || height <= 0.0 {
                                 return;
                             }
-                            let mid = f32::from(bounds.origin.y) + height / 2.0;
-                            let amplitude = (height / 2.0).min(3.5);
+                            let amplitude = (wave_height / 2.0).min(3.5);
+                            let mid = f32::from(bounds.origin.y) + height - amplitude - 1.0;
                             let period = (wave_height * 2.0).max(7.0);
                             let mut path = PathBuilder::stroke(px(thickness));
                             let mut x = 0.0;
@@ -1264,18 +1542,41 @@ impl PdfWorkspace {
                     .size_full(),
                 );
             }
+            AnnotationKind::Note => {
+                layer = layer
+                    .rounded(px(3.))
+                    .bg(rgb(color))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui::icon("pencil", 10., 0xffffff));
+            }
         }
-        if self.tool == Tool::Eraser {
-            layer = layer.cursor_pointer().on_mouse_down(
+        if selected {
+            layer = layer.border_1().border_color(rgb(theme::colors().accent));
+        }
+        let pointer = matches!(self.tool, Tool::Select | Tool::Eraser);
+        layer = layer
+            .when(pointer, |layer| layer.cursor_pointer())
+            .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.annotations.retain(|item| item.id != annotation_id);
-                    this.save_annotations();
+                cx.listener(move |this, _, window, cx| {
+                    // Text tools keep the page as their pointer target, even
+                    // when the press lands on an existing annotation. Zotero
+                    // lets a note/highlight be placed over annotated text.
+                    match this.tool {
+                        Tool::Eraser => {
+                            this.delete_annotation(annotation_id, cx);
+                        }
+                        Tool::Select => {
+                            this.select_annotation(annotation_id, window, cx);
+                        }
+                        _ => return,
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }),
             );
-        }
         layer.into_any_element()
     }
 
@@ -1294,12 +1595,13 @@ impl PdfWorkspace {
             .shadow_lg()
             .cursor(match self.tool {
                 Tool::Eraser => gpui::CursorStyle::PointingHand,
+                Tool::Note => gpui::CursorStyle::Crosshair,
                 _ => gpui::CursorStyle::IBeam,
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.start_drag(index, event, cx);
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.start_drag(index, event, window, cx);
                 }),
             );
         if let Some(image) = &view.image {
@@ -1357,8 +1659,10 @@ impl PdfWorkspace {
                 );
             }
         }
+        page = page.child(self.page_popups(index, width, height, cx));
         div()
             .w_full()
+            .min_w(px(width))
             .flex()
             .justify_center()
             .on_children_prepainted({
@@ -1385,8 +1689,8 @@ impl PdfWorkspace {
         let mut body = div()
             .id("pdf-body")
             .flex_1()
+            .min_w(px(0.))
             .min_h(px(0.))
-            .w_full()
             .overflow_scroll()
             .track_scroll(&self.scroll_handle)
             .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
@@ -1396,15 +1700,23 @@ impl PdfWorkspace {
             .bg(rgb(theme::colors().panel_alt))
             .py(px(20.));
         if self.mode == ReadMode::Page {
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(self.page_view(self.page, cx)),
-            );
+            body = body.child(self.page_view(self.page, cx));
         } else {
-            let mut list = div().w_full().flex().flex_col().items_center().gap_6();
+            // Keep a horizontally scrollable canvas that starts at the page's
+            // left edge instead of letting `justify_center` overflow both
+            // sides when the zoomed page is wider than the viewport.
+            let max_width = self
+                .pages
+                .iter()
+                .map(|view| view.width * self.zoom)
+                .fold(0.0, f32::max);
+            let mut list = div()
+                .w_full()
+                .min_w(px(max_width))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_6();
             for index in 0..self.pages.len() {
                 list = list.child(self.page_view(index, cx));
             }
@@ -1413,58 +1725,302 @@ impl PdfWorkspace {
         body.into_any_element()
     }
 
-    fn selection_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(selected) = &self.selected_text else {
-            return div().into_any_element();
-        };
-        let preview = selected.text.trim().replace('\n', " ");
-        let preview = if preview.chars().count() > 120 {
-            format!("{}…", preview.chars().take(120).collect::<String>())
-        } else if preview.is_empty() {
-            tr!("未选中文字（可尝试 OCR）", "No text selected (try OCR)").to_string()
+    /// Choose a page-local vertical position for a popup. Zotero flips the
+    /// popup above the annotation when the viewport bottom leaves no room, and
+    /// keeps it inside the page even when the page itself is taller than the
+    /// viewport.
+    fn popup_top(
+        &self,
+        page_top: f32,
+        page_height: f32,
+        anchor_top: f32,
+        anchor_bottom: f32,
+        popup_height: f32,
+    ) -> f32 {
+        let below = anchor_bottom + 8.0;
+        let above = anchor_top - popup_height - 8.0;
+        let below_fits = page_top + below + popup_height <= self.viewport_height - 8.0;
+        let above_fits = page_top + above >= 56.0;
+        let preferred = if below_fits {
+            below
+        } else if above_fits {
+            above
         } else {
-            preview
+            (self.viewport_height - page_top - popup_height) / 2.0
         };
-        div()
-            .absolute()
-            .left(px(0.))
-            .right(px(0.))
-            .bottom(px(14.))
-            .occlude()
-            .flex()
-            .justify_center()
+        preferred.clamp(4.0, (page_height - popup_height - 4.0).max(4.0))
+    }
+
+    /// Zotero keeps its annotation popups attached to the page content rather
+    /// than floating over the whole reader. Positioning them inside the page
+    /// also keeps their hitboxes in the same coordinate space as the painted
+    /// controls.
+    fn page_popups(
+        &self,
+        index: usize,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let layer = div().absolute().top_0().left_0();
+        if let Some(annotation) = self
+            .selected_annotation
+            .and_then(|id| self.annotations.iter().find(|item| item.id == id))
+            .filter(|annotation| annotation.page == index)
+        {
+            let popup_width = 340.0;
+            let popup_height = if annotation.text.trim().is_empty() {
+                236.0
+            } else {
+                300.0
+            };
+            let center_x = (annotation.x + annotation.w / 2.0) * width;
+            let left =
+                (center_x - popup_width / 2.0).clamp(4.0, (width - popup_width - 4.0).max(4.0));
+            let page_top = self
+                .page_bounds
+                .borrow()
+                .get(&index)
+                .map(|bounds| bounds.y)
+                .unwrap_or(0.0);
+            let top = self.popup_top(
+                page_top,
+                height,
+                annotation.y * height,
+                (annotation.y + annotation.h) * height,
+                popup_height,
+            );
+            return layer
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .child(self.annotation_popup(cx)),
+                )
+                .into_any_element();
+        }
+        if self.tool != Tool::Select || !self.selection_finished || self.selected_text.is_none() {
+            return layer.into_any_element();
+        }
+        let Some(selection) = self.selection.filter(|selection| selection.page == index) else {
+            return layer.into_any_element();
+        };
+        let (start, end) = selection_range(selection);
+        if start >= end {
+            return layer.into_any_element();
+        }
+        let Some(view) = self.pages.get(index) else {
+            return layer.into_any_element();
+        };
+        let rects = selection_rects(&view.chars, start, end);
+        let Some(first) = rects.first() else {
+            return layer.into_any_element();
+        };
+        let mut left = first.x;
+        let mut top = first.y;
+        let mut right = first.x + first.w;
+        let mut bottom = first.y + first.h;
+        for rect in rects.iter().skip(1) {
+            left = left.min(rect.x);
+            top = top.min(rect.y);
+            right = right.max(rect.x + rect.w);
+            bottom = bottom.max(rect.y + rect.h);
+        }
+        let popup_width = 330.0;
+        let popup_height = 78.0;
+        let center_x = (left + right) / 2.0 * width;
+        let popup_left =
+            (center_x - popup_width / 2.0).clamp(4.0, (width - popup_width - 4.0).max(4.0));
+        let page_top = self
+            .page_bounds
+            .borrow()
+            .get(&index)
+            .map(|bounds| bounds.y)
+            .unwrap_or(0.0);
+        let popup_top = self.popup_top(
+            page_top,
+            height,
+            top * height,
+            bottom * height,
+            popup_height,
+        );
+        layer
             .child(
                 div()
-                    .max_w(px(620.))
-                    .h(px(38.))
+                    .absolute()
+                    .left(px(popup_left))
+                    .top(px(popup_top))
+                    .child(self.selection_popup(cx)),
+            )
+            .into_any_element()
+    }
+
+    fn selection_mode_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        kind: AnnotationKind,
+        active: AnnotationKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = kind == active;
+        div()
+            .id(id)
+            .h(px(24.))
+            .min_w(px(28.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .when(selected, |button| {
+                button
+                    .bg(rgba((theme::colors().accent << 8) | 0x22))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .tooltip(ui::tooltip(Self::annotation_kind_label(kind)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selection_annotation_mode = kind;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(theme::semibold())
+                    .text_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    fn annotation_kind_label(kind: AnnotationKind) -> &'static str {
+        match kind {
+            AnnotationKind::Highlight => tr!("高亮", "Highlight"),
+            AnnotationKind::Underline => tr!("下划线", "Underline"),
+            AnnotationKind::Wavy => tr!("波浪线", "Wavy"),
+            AnnotationKind::Note => tr!("便签", "Note"),
+        }
+    }
+
+    fn annotation_kind_glyph(kind: AnnotationKind) -> &'static str {
+        match kind {
+            AnnotationKind::Highlight => "▮",
+            AnnotationKind::Underline => "U",
+            AnnotationKind::Wavy => "≈",
+            AnnotationKind::Note => "✎",
+        }
+    }
+
+    fn selection_popup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.selection_annotation_mode;
+        let mut colors = div().flex().items_center().gap_1();
+        for (index, color) in ANNOTATION_COLORS.iter().enumerate() {
+            let color = *color;
+            colors = colors.child(
+                div()
+                    .id(("pdf-selection-color", index))
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(theme::colors().panel))
+                    .hover(|style| style.border_color(rgb(theme::colors().text_strong)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_annotation_from_selection(mode, color, cx);
+                    })),
+            );
+        }
+        div()
+            .w(px(330.))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseUpEvent, _, cx| cx.stop_propagation()),
+            )
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(theme::colors().elevated))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .shadow_lg()
+                    .child(colors)
+                    .child(div().flex_1())
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme::colors().text))
-                            .child(preview),
-                    )
+                            .id("pdf-selection-close")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selection = None;
+                                this.selected_text = None;
+                                this.selection_finished = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.selection_mode_button(
+                        "pdf-selection-highlight",
+                        "▮",
+                        AnnotationKind::Highlight,
+                        mode,
+                        cx,
+                    ))
+                    .child(self.selection_mode_button(
+                        "pdf-selection-underline",
+                        "U",
+                        AnnotationKind::Underline,
+                        mode,
+                        cx,
+                    ))
+                    .child(self.selection_mode_button(
+                        "pdf-selection-wavy",
+                        "≈",
+                        AnnotationKind::Wavy,
+                        mode,
+                        cx,
+                    ))
+                    .child(div().flex_1())
                     .child(
                         div()
-                            .id("pdf-copy-selection")
+                            .id("pdf-selection-copy")
                             .h(px(24.))
-                            .px(px(8.))
+                            .px(px(7.))
                             .flex()
                             .items_center()
                             .gap_1()
                             .rounded_sm()
-                            .bg(rgb(theme::colors().active))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, _, cx| this.copy_selection(cx)))
@@ -1475,11 +2031,150 @@ impl PdfWorkspace {
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("复制", "Copy")),
                             ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn annotation_popup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(id) = self.selected_annotation else {
+            return div().into_any_element();
+        };
+        let Some((kind, color, text, page)) = self
+            .annotations
+            .iter()
+            .find(|annotation| annotation.id == id)
+            .map(|annotation| {
+                (
+                    annotation.kind,
+                    annotation.color,
+                    annotation.text.clone(),
+                    annotation.page,
+                )
+            })
+        else {
+            return div().into_any_element();
+        };
+        let mut colors = div().flex().items_center().gap_1();
+        for (index, palette_color) in ANNOTATION_COLORS.iter().enumerate() {
+            let palette_color = *palette_color;
+            let selected = color == palette_color;
+            colors = colors.child(
+                div()
+                    .id(("pdf-annotation-color", index))
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(rgb(palette_color))
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(if selected {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().panel
+                    }))
+                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_annotation_color(id, palette_color, cx);
+                    })),
+            );
+        }
+        let mut type_row = div().flex().items_center().gap_1();
+        if kind != AnnotationKind::Note {
+            for (button_id, label, annotation_kind) in [
+                ("pdf-annotation-highlight", "▮", AnnotationKind::Highlight),
+                ("pdf-annotation-underline", "U", AnnotationKind::Underline),
+                ("pdf-annotation-wavy", "≈", AnnotationKind::Wavy),
+            ] {
+                let selected = kind == annotation_kind;
+                type_row = type_row.child(
+                    div()
+                        .id(button_id)
+                        .h(px(24.))
+                        .min_w(px(28.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(selected, |button| {
+                            button
+                                .bg(rgba((theme::colors().accent << 8) | 0x22))
+                                .border_1()
+                                .border_color(rgb(theme::colors().accent))
+                        })
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .tooltip(ui::tooltip(Self::annotation_kind_label(annotation_kind)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_annotation_kind(id, annotation_kind, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(if selected {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(label),
+                        ),
+                );
+            }
+        }
+        let comment_label = if kind == AnnotationKind::Note {
+            tr!("便签内容", "Note")
+        } else {
+            tr!("备注", "Comment")
+        };
+        let mut popup = div()
+            .w(px(340.))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseUpEvent, _, cx| cx.stop_propagation()),
+            )
+            .p(px(9.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(color))
+                            .child(Self::annotation_kind_glyph(kind)),
                     )
                     .child(
                         div()
-                            .id("pdf-close-selection")
-                            .size(px(22.))
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!(
+                                "{} · {} {}",
+                                Self::annotation_kind_label(kind),
+                                tr!("第", "Page"),
+                                page + 1
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pdf-annotation-close")
+                            .size(px(20.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1487,13 +2182,375 @@ impl PdfWorkspace {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.selection = None;
-                                this.selected_text = None;
+                                this.deselect_annotation(cx);
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            )
+            .child(colors);
+        if kind != AnnotationKind::Note {
+            popup = popup.child(type_row);
+        }
+        if !text.trim().is_empty() {
+            popup = popup.child(
+                div()
+                    .max_h(px(56.))
+                    .overflow_hidden()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::colors().panel))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .text_size(px(9.5))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(annotation_preview(&text, 240)),
+            );
+        }
+        popup = popup
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(comment_label),
+            )
+            .child(
+                div()
+                    .h(px(74.))
+                    .w_full()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .overflow_hidden()
+                    .child(
+                        Textarea::new(&self.comment_editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .h_full()
+                            .w_full()
+                            .p(px(5.))
+                            .text_size(px(10.))
+                            .line_height(px(15.)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(!text.trim().is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id("pdf-annotation-copy")
+                                .h(px(22.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(annotation) =
+                                        this.annotations.iter().find(|item| item.id == id)
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            annotation.text.clone(),
+                                        ));
+                                        this.notice = Some(
+                                            tr!("已复制标注文字", "Copied annotation text")
+                                                .to_string(),
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(ui::icon("copy", 10., theme::colors().muted))
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(tr!("复制文字", "Copy")),
+                                ),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pdf-annotation-delete")
+                            .h(px(22.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_annotation(id, cx);
+                            }))
+                            .child(ui::icon("trash", 10., theme::colors().red))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().red))
+                                    .child(tr!("删除", "Delete")),
+                            ),
+                    ),
+            );
+        popup.into_any_element()
+    }
+
+    fn annotation_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut visible = self
+            .annotations
+            .iter()
+            .filter(|annotation| {
+                self.annotation_color_filter
+                    .is_none_or(|color| annotation.color == color)
+            })
+            .collect::<Vec<_>>();
+        visible.sort_by(|a, b| {
+            a.page
+                .cmp(&b.page)
+                .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let visible_count = visible.len();
+        let mut filters = div().flex().items_center().gap_1().child(
+            div()
+                .id("pdf-annotation-filter-all")
+                .h(px(20.))
+                .px(px(5.))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgb(if self.annotation_color_filter.is_none() {
+                    theme::colors().accent
+                } else {
+                    theme::colors().border
+                }))
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.annotation_color_filter = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("全部", "All")),
+                ),
+        );
+        for (index, color) in ANNOTATION_COLORS.iter().enumerate() {
+            let color = *color;
+            let selected = self.annotation_color_filter == Some(color);
+            filters = filters.child(
+                div()
+                    .id(("pdf-annotation-filter", index))
+                    .size(px(15.))
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(if selected {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().panel
+                    }))
+                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.annotation_color_filter =
+                            if this.annotation_color_filter == Some(color) {
+                                None
+                            } else {
+                                Some(color)
+                            };
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut list = div()
+            .id("pdf-annotation-list")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .gap_2();
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(28.))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("暂无注释", "No annotations yet")),
+            );
+        } else {
+            for annotation in visible {
+                list = list.child(self.annotation_card(annotation, cx));
+            }
+        }
+        div()
+            .w(px(268.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().panel))
+            .child(
+                div()
+                    .h(px(38.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("注释", "Annotations")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!("{}", visible_count)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pdf-annotations-close")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.annotations_open = false;
                                 cx.notify();
                             }))
                             .child(ui::icon("x", 9., theme::colors().faint)),
                     ),
             )
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(filters),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn annotation_card(&self, annotation: &Annotation, cx: &mut Context<Self>) -> AnyElement {
+        let id = annotation.id;
+        let selected = self.selected_annotation == Some(id);
+        let kind = annotation.kind;
+        let color = annotation.color;
+        let page = annotation.page + 1;
+        let text = annotation.text.clone();
+        let comment = annotation.comment.clone();
+        let preview = if kind == AnnotationKind::Note {
+            if comment.trim().is_empty() {
+                tr!("空便签", "Empty note").to_string()
+            } else {
+                annotation_preview(&comment, 120)
+            }
+        } else {
+            annotation_preview(&text, 120)
+        };
+        let comment_preview = if kind != AnnotationKind::Note && !comment.trim().is_empty() {
+            Some(annotation_preview(&comment, 90))
+        } else {
+            None
+        };
+        div()
+            .id(("pdf-annotation-card", id))
+            .p(px(7.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .bg(rgb(if selected {
+                theme::colors().active
+            } else {
+                theme::colors().panel_alt
+            }))
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::colors().accent
+            } else {
+                theme::colors().border_soft
+            }))
+            .hover(|style| style.border_color(rgb(theme::colors().border)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.goto_annotation(id, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(color))
+                            .child(Self::annotation_kind_glyph(kind)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!("{} {}", tr!("第", "P"), page)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(("pdf-annotation-card-delete", id))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_annotation(id, cx);
+                            }))
+                            .child(ui::icon("trash", 9., theme::colors().faint)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(preview),
+            )
+            .when_some(comment_preview, |card, comment| {
+                card.child(
+                    div()
+                        .text_size(px(9.))
+                        .line_height(px(13.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(comment),
+                )
+            })
             .into_any_element()
     }
 
@@ -1528,7 +2585,18 @@ impl PdfWorkspace {
 }
 
 impl Render for PdfWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_height = f32::from(window.viewport_size().height);
+        let mut content = div()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .child(self.body(cx));
+        if self.annotations_open {
+            content = content.child(self.annotation_sidebar(cx));
+        }
         div()
             .relative()
             .size_full()
@@ -1539,8 +2607,7 @@ impl Render for PdfWorkspace {
             .font(theme::sans_font())
             .child(self.toolbar(cx))
             .child(self.tools_bar(cx))
-            .child(self.body(cx))
-            .child(self.selection_bar(cx))
+            .child(content)
             .child(self.notice_bar())
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.drag_move(event, cx);
@@ -1551,6 +2618,15 @@ impl Render for PdfWorkspace {
                     this.finish_drag(cx);
                 }),
             )
+    }
+}
+
+fn annotation_preview(text: &str, max: usize) -> String {
+    let preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if preview.chars().count() > max {
+        format!("{}…", preview.chars().take(max).collect::<String>())
+    } else {
+        preview
     }
 }
 
