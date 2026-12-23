@@ -1049,18 +1049,6 @@ struct Tab {
     content: Option<TabContent>,
 }
 
-/// The workspace keeps one home tab as its fallback. A home tab may only be
-/// closed while another home tab still exists.
-fn is_last_home_tab_in(tabs: &[Tab], id: u64) -> bool {
-    let Some(tab) = tabs.iter().find(|tab| tab.id == id) else {
-        return false;
-    };
-    tab.kind == PageKind::Home
-        && !tabs
-            .iter()
-            .any(|other| other.id != id && other.kind == PageKind::Home)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditField {
     Title,
@@ -2363,17 +2351,9 @@ impl OpenLiterature {
         }
     }
 
-    /// The home tab is the workspace's fallback page and must always keep one
-    /// representative. Every close path funnels through `close_tab_inner`, so
-    /// protecting it here also covers middle-click, Cmd+W and bulk closes.
-    fn is_last_home_tab(&self, id: u64) -> bool {
-        is_last_home_tab_in(&self.tabs, id)
-    }
-
     fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let emptied_workspace = self.tabs.len() == 1 && !self.is_last_home_tab(id);
         self.close_tab_inner(id, cx);
-        if emptied_workspace {
+        if self.tabs.is_empty() {
             let focus = self.search_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
@@ -2416,22 +2396,11 @@ impl OpenLiterature {
     }
 
     fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let home = self
-            .tabs
-            .iter()
-            .find(|tab| tab.kind == PageKind::Home)
-            .map(|tab| tab.id);
         let ids = self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
         for id in ids {
-            if Some(id) != home {
-                self.close_tab_inner(id, cx);
-            }
+            self.close_tab_inner(id, cx);
         }
-        if let Some(home) = home {
-            self.active_tab = Some(home);
-        } else {
-            self.open_home_tab(cx);
-        }
+        self.active_tab = None;
         self.tab_menu = None;
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -2439,10 +2408,6 @@ impl OpenLiterature {
     }
 
     fn close_tab_inner(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.is_last_home_tab(id) {
-            cx.notify();
-            return;
-        }
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
@@ -2470,12 +2435,6 @@ impl OpenLiterature {
                 .get(index)
                 .or_else(|| self.tabs.get(index.saturating_sub(1)))
                 .map(|tab| tab.id);
-        }
-        if self.tabs.is_empty() {
-            // Every automatic close path (deleting an item, closing a note
-            // workspace, bulk closes) funnels through here. The workspace must
-            // never show the home page without a matching home tab.
-            self.open_home_tab(cx);
         }
         cx.notify();
     }
@@ -6802,7 +6761,7 @@ impl OpenLiterature {
             .map(|tab| self.tab_title(tab))
             .unwrap_or_else(|| tr!("标签页", "Tab").to_string());
         let has_tab = tab.is_some();
-        let can_close = has_tab && !self.is_last_home_tab(tab_id);
+        let can_close = has_tab;
         let has_others = has_tab && self.tabs.len() > 1;
         let has_tabs = !self.tabs.is_empty();
 
@@ -7796,7 +7755,9 @@ impl OpenLiterature {
                 .h_full()
                 .child(pdf)
                 .into_any_element(),
-            _ => self.render_home_page(cx).into_any_element(),
+            // Closing every tab leaves the workspace intentionally blank. The
+            // home page is a normal tab and is only shown while it is open.
+            _ => div().into_any_element(),
         };
         workspace.child(
             div()
@@ -7831,7 +7792,6 @@ impl OpenLiterature {
         for tab in &self.tabs {
             let active = self.active_tab == Some(tab.id);
             let tab_id = tab.id;
-            let can_close = !self.is_last_home_tab(tab_id);
             let title = self.tab_title(tab);
             let width = if compact_tabs {
                 132.0
@@ -7932,7 +7892,7 @@ impl OpenLiterature {
                             }))
                             .child(title),
                     )
-                    .when((!compact_tabs || active) && can_close, |element| {
+                    .when(!compact_tabs || active, |element| {
                         element.child(
                             div()
                                 .id(ElementId::named_usize(
@@ -14589,26 +14549,5 @@ mod shortcut_tests {
         let plain = ShortcutCombo::from_config("f", os).unwrap();
         assert!(!plain.modified());
         assert!(!plain.has_command_modifier());
-    }
-
-    fn test_tab(id: u64, kind: PageKind) -> Tab {
-        Tab {
-            id,
-            kind,
-            content: None,
-        }
-    }
-
-    #[test]
-    fn keeps_the_last_home_tab_but_allows_duplicate_homes_to_close() {
-        let library_only = [test_tab(2, PageKind::Library)];
-        assert!(!is_last_home_tab_in(&library_only, 2));
-
-        let home_and_library = [test_tab(1, PageKind::Home), test_tab(2, PageKind::Library)];
-        assert!(is_last_home_tab_in(&home_and_library, 1));
-
-        let two_homes = [test_tab(1, PageKind::Home), test_tab(3, PageKind::Home)];
-        assert!(!is_last_home_tab_in(&two_homes, 1));
-        assert!(!is_last_home_tab_in(&two_homes, 3));
     }
 }
