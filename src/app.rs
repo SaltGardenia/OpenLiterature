@@ -1090,6 +1090,14 @@ impl OpenLiterature {
         })
         .detach();
 
+        // The native close path (macOS traffic light, Alt+F4, Cmd+W…) doesn't
+        // go through `close_window`, so flush drafts here as well.
+        let entity = cx.entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = entity.update(cx, |this, cx| this.persist_open_notes(cx));
+            true
+        });
+
         Self {
             library: loaded.library,
             notice: loaded.notice,
@@ -4269,6 +4277,7 @@ impl OpenLiterature {
             ))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn window_control_button(
         &self,
         id: &'static str,
@@ -4307,6 +4316,7 @@ impl OpenLiterature {
             .child(ui::icon(icon_name, 12., theme::colors().muted))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn toggle_maximize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         #[cfg(target_os = "windows")]
         {
@@ -4337,7 +4347,10 @@ impl OpenLiterature {
         }
     }
 
-    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Flush every open note tab. Native close requests and the in-app close
+    /// button both go through this so nothing typed in the last autosave window
+    /// is lost.
+    fn persist_open_notes(&mut self, cx: &mut Context<Self>) {
         let workspaces: Vec<_> = self
             .tabs
             .iter()
@@ -4349,6 +4362,11 @@ impl OpenLiterature {
         for workspace in workspaces {
             workspace.update(cx, |workspace, cx| workspace.save(cx));
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.persist_open_notes(cx);
         window.remove_window();
     }
 }
@@ -4522,8 +4540,15 @@ impl OpenLiterature {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let maximized = window.is_maximized();
-        div()
+        // macOS keeps its native traffic lights in the top-left corner: leave
+        // room for them and let the system own minimize/maximize/close. Windows
+        // and Linux keep the fully custom titlebar with caption buttons.
+        let brand_padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(80.)
+        } else {
+            px(14.)
+        };
+        let top_bar = div()
             .h(theme::TOP_BAR_H)
             .flex()
             .items_center()
@@ -4538,7 +4563,7 @@ impl OpenLiterature {
                     .items_center()
                     .gap_2()
                     .h_full()
-                    .pl(px(14.))
+                    .pl(brand_padding)
                     .pr(px(14.))
                     .child(
                         gpui::img("branding/icon-256.png".to_string())
@@ -4710,39 +4735,47 @@ impl OpenLiterature {
                             cx.notify();
                         },
                     )),
-            )
-            .child(
-                div()
-                    .h(px(18.))
-                    .w(px(1.))
-                    .flex_shrink_0()
-                    .bg(rgb(theme::colors().border)),
-            )
-            .child(self.window_control_button(
-                "caption-minimize",
-                "window-minimize",
-                false,
-                cx,
-                |_, _, window, _| window.minimize_window(),
-            ))
-            .child(self.window_control_button(
-                "caption-maximize",
-                if maximized {
-                    "window-restore"
-                } else {
-                    "window-maximize"
-                },
-                false,
-                cx,
-                |this, _, window, cx| this.toggle_maximize(window, cx),
-            ))
-            .child(self.window_control_button(
-                "caption-close",
-                "x",
-                true,
-                cx,
-                |this, _, window, cx| this.close_window(window, cx),
-            ))
+            );
+
+        #[cfg(not(target_os = "macos"))]
+        let top_bar = {
+            let maximized = window.is_maximized();
+            top_bar
+                .child(
+                    div()
+                        .h(px(18.))
+                        .w(px(1.))
+                        .flex_shrink_0()
+                        .bg(rgb(theme::colors().border)),
+                )
+                .child(self.window_control_button(
+                    "caption-minimize",
+                    "window-minimize",
+                    false,
+                    cx,
+                    |_, _, window, _| window.minimize_window(),
+                ))
+                .child(self.window_control_button(
+                    "caption-maximize",
+                    if maximized {
+                        "window-restore"
+                    } else {
+                        "window-maximize"
+                    },
+                    false,
+                    cx,
+                    |this, _, window, cx| this.toggle_maximize(window, cx),
+                ))
+                .child(self.window_control_button(
+                    "caption-close",
+                    "x",
+                    true,
+                    cx,
+                    |this, _, window, cx| this.close_window(window, cx),
+                ))
+        };
+
+        top_bar
     }
 
     fn run_tree_action(
