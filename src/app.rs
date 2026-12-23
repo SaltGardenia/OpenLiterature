@@ -4076,6 +4076,17 @@ impl OpenLiterature {
         let Some(pending) = self.pending_delete.take() else {
             return;
         };
+        // Deleting a regular folder also removes every entry nested in it.
+        let nested_item_ids = if pending.is_dir && pending.item_id.is_none() {
+            self.library
+                .items
+                .iter()
+                .filter(|item| item.folder.starts_with(&pending.path))
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let result = if let (Some(item_id), Some(key)) = (pending.item_id, &pending.item_key) {
             library_db::remove_item(&self.library_root, item_id, key)
         } else if pending.is_dir {
@@ -4099,7 +4110,17 @@ impl OpenLiterature {
                 let _ = library_db::remove_file_record(&self.library_root, key, &relative);
             }
         }
+        // Deleting a regular folder also deletes every entry folder nested in
+        // it. Rebuild the index so the overview drops those entries too.
+        if pending.item_id.is_none() && pending.is_dir {
+            if let Err(error) = library_db::reconcile_folder_index(&self.library_root) {
+                self.set_status(format!("{error:#}"), cx);
+            }
+        }
         if let Some(item_id) = pending.item_id {
+            self.close_tabs_for_item(item_id, cx);
+        }
+        for item_id in nested_item_ids {
             self.close_tabs_for_item(item_id, cx);
         }
         self.close_tabs_for_path(&pending.path, cx);
@@ -7116,6 +7137,8 @@ impl OpenLiterature {
         header = header.child(actions);
 
         let tree_root = self.library_root.join("items");
+        // Only the row under the pointer highlights; the container stays
+        // neutral so the whole sidebar never turns into one drop target.
         let mut tree = div()
             .id("sidebar-tree-scroll")
             .flex()
@@ -7123,7 +7146,6 @@ impl OpenLiterature {
             .flex_1()
             .min_h(px(0.))
             .p(px(6.))
-            .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
             .on_drop(cx.listener({
                 let target = tree_root.clone();
                 move |this, drag: &TreeDrag, _, cx| {
