@@ -2,11 +2,12 @@
 //!
 //! A library is a portable workspace: its configuration, agent history,
 //! templates and entries all live inside the folder the user selected. The
-//! only file kept outside that folder is a tiny locator in the platform's
-//! application-config directory, so the next launch knows which workspace to
-//! reopen.
+//! only files kept outside that folder are a tiny locator in the platform's
+//! application-config directory and a machine-local provider secret store, so
+//! the next launch knows which workspace to reopen and API keys never sync.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{OnceLock, RwLock},
@@ -20,6 +21,7 @@ const CONFIG_FILE: &str = "config.json";
 const WORKSPACE_CONFIG_DIR: &str = "config";
 const WORKSPACE_CONFIG_FILE: &str = "config.json";
 const CONVERSATIONS_FILE: &str = "agent_conversations.json";
+const SECRETS_FILE: &str = "agent_secrets.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColumnPref {
@@ -55,6 +57,10 @@ pub struct Config {
     /// Absolute library path used by the pre-workspace layout. New workspace
     /// configs leave this empty; the path is kept in the machine-local locator.
     pub library_root: Option<PathBuf>,
+    /// Stable identity for this workspace. Machine-local API keys are stored
+    /// under this id outside the synced folder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_id: String,
     pub overview_columns: Vec<ColumnPref>,
     pub agent: crate::agent::config::AgentConfig,
     pub ui: UiConfig,
@@ -64,6 +70,13 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct Locator {
     library_root: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SecretStore {
+    version: u32,
+    keys: BTreeMap<String, String>,
 }
 
 static ACTIVE_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
@@ -112,6 +125,16 @@ pub fn normalize_library_root(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(&expanded))
             .unwrap_or(expanded)
     }
+}
+
+/// Machine-local provider secrets. This file lives next to the locator, never
+/// inside the synced workspace.
+pub fn secrets_path() -> PathBuf {
+    locator_path().with_file_name(SECRETS_FILE)
+}
+
+fn secrets_path_for(locator: &Path) -> PathBuf {
+    locator.with_file_name(SECRETS_FILE)
 }
 
 pub fn workspace_config_dir(root: &Path) -> PathBuf {
@@ -230,6 +253,10 @@ fn migrate_workspace(root: &Path, config_dir: &Path, locator: &Path) -> Result<(
             config.library_root = None;
             save_to(&destination, &config)?;
         }
+    }
+
+    if let Err(error) = strip_workspace_secrets(&destination, &secrets_path_for(locator)) {
+        eprintln!("could not move provider API keys to local secrets: {error:#}");
     }
 
     // State in the machine-local config directory belongs to the workspace
@@ -370,6 +397,190 @@ fn save_locator(path: &Path, root: &Path) -> Result<()> {
     write_json_atomic(path, &locator)
 }
 
+fn provider_secret_id(provider: &crate::agent::config::ProviderConfig) -> String {
+    provider.id.trim().to_string()
+}
+
+fn secret_key(workspace_id: &str, provider_id: &str) -> String {
+    format!("{workspace_id}/{provider_id}")
+}
+
+fn generate_workspace_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "ws-{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn generate_provider_id() -> String {
+    format!("provider-{}", generate_workspace_id())
+}
+
+fn ensure_workspace_id(config: &mut Config) -> String {
+    if config.workspace_id.is_empty() {
+        config.workspace_id = generate_workspace_id();
+    }
+    config.workspace_id.clone()
+}
+
+fn load_secret_store(path: &Path) -> Result<SecretStore> {
+    if !path.is_file() {
+        return Ok(SecretStore {
+            version: 1,
+            keys: BTreeMap::new(),
+        });
+    }
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn save_secret_store(path: &Path, store: &SecretStore) -> Result<()> {
+    write_json_atomic(path, store)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn store_agent_keys(
+    path: &Path,
+    workspace_id: &str,
+    agent: &crate::agent::config::AgentConfig,
+) -> Result<()> {
+    let mut store = load_secret_store(path)?;
+    let before = store.keys.clone();
+    let prefix = format!("{workspace_id}/");
+    let ids: HashSet<String> = agent
+        .providers
+        .iter()
+        .map(provider_secret_id)
+        .filter(|id| !id.is_empty())
+        .collect();
+    store.keys.retain(|key, _| {
+        !key.starts_with(&prefix)
+            || key
+                .strip_prefix(&prefix)
+                .is_some_and(|provider| ids.contains(provider))
+    });
+    for provider in &agent.providers {
+        let id = provider_secret_id(provider);
+        if id.is_empty() {
+            continue;
+        }
+        let key = secret_key(workspace_id, &id);
+        if provider.api_key.trim().is_empty() {
+            store.keys.remove(&key);
+        } else {
+            store.keys.insert(key, provider.api_key.trim().to_string());
+        }
+    }
+    if store.keys != before {
+        if store.version == 0 {
+            store.version = 1;
+        }
+        save_secret_store(path, &store)?;
+    }
+    Ok(())
+}
+
+fn hydrate_agent_keys_from(
+    path: &Path,
+    workspace_id: &str,
+    agent: &mut crate::agent::config::AgentConfig,
+) -> Result<()> {
+    if workspace_id.is_empty() {
+        return Ok(());
+    }
+    let store = load_secret_store(path)?;
+    if store.keys.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{workspace_id}/");
+    for provider in &mut agent.providers {
+        if !provider.api_key.trim().is_empty() {
+            continue;
+        }
+        let id = provider_secret_id(provider);
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(key) = store.keys.get(&secret_key(workspace_id, &id)) {
+            provider.api_key = key.clone();
+        }
+    }
+    Ok(())
+}
+
+/// Fill in provider API keys from the machine-local secret store. The synced
+/// workspace config only keeps provider ids and endpoints.
+pub fn hydrate_agent_keys(workspace_id: &str, agent: &mut crate::agent::config::AgentConfig) {
+    if let Err(error) = hydrate_agent_keys_from(&secrets_path(), workspace_id, agent) {
+        eprintln!("could not load local provider API keys: {error:#}");
+    }
+}
+
+fn strip_workspace_secrets(config_path: &Path, secret_path: &Path) -> Result<()> {
+    let mut config = load_from(config_path);
+    let mut changed = false;
+    if config.workspace_id.is_empty() {
+        config.workspace_id = generate_workspace_id();
+        changed = true;
+    }
+    let has_keys = config
+        .agent
+        .providers
+        .iter()
+        .any(|provider| !provider.api_key.is_empty());
+    if has_keys {
+        let mut store = load_secret_store(secret_path)?;
+        let mut store_changed = false;
+        for provider in &mut config.agent.providers {
+            if provider.api_key.is_empty() {
+                continue;
+            }
+            if provider.api_key.trim().is_empty() {
+                provider.api_key.clear();
+                changed = true;
+                continue;
+            }
+            if provider.id.trim().is_empty() {
+                provider.id = generate_provider_id();
+                changed = true;
+            }
+            let id = provider_secret_id(provider);
+            if id.is_empty() {
+                continue;
+            }
+            store.keys.insert(
+                secret_key(&config.workspace_id, &id),
+                provider.api_key.trim().to_string(),
+            );
+            provider.api_key.clear();
+            store_changed = true;
+            changed = true;
+        }
+        if store_changed {
+            if store.version == 0 {
+                store.version = 1;
+            }
+            save_secret_store(secret_path, &store)?;
+        }
+    }
+    if changed {
+        save_to(config_path, &config)?;
+    }
+    Ok(())
+}
+
 pub fn save_library_root(root: &Path) -> Result<()> {
     prepare_workspace(root)
 }
@@ -382,7 +593,18 @@ pub fn save_overview_columns(columns: Vec<ColumnPref>) -> Result<()> {
 
 pub fn save_agent(agent: &crate::agent::config::AgentConfig) -> Result<()> {
     let mut config = load();
-    config.agent = agent.clone();
+    let workspace_id = ensure_workspace_id(&mut config);
+    let mut stored = agent.clone();
+    for provider in &mut stored.providers {
+        if provider.id.trim().is_empty() {
+            provider.id = generate_provider_id();
+        }
+    }
+    store_agent_keys(&secrets_path(), &workspace_id, &stored)?;
+    for provider in &mut stored.providers {
+        provider.api_key.clear();
+    }
+    config.agent = stored;
     save(&config)
 }
 
@@ -456,6 +678,86 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value.as_object().unwrap().len(), 1);
+    }
+
+    fn provider_with_key(id: &str, api_key: &str) -> crate::agent::config::ProviderConfig {
+        crate::agent::config::ProviderConfig {
+            id: id.to_string(),
+            name: "Test".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: api_key.to_string(),
+            models: vec!["model".to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn provider_keys_are_stored_outside_the_workspace_config() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let config_path = sandbox.path().join("config.json");
+        let secrets_path = sandbox.path().join(SECRETS_FILE);
+        let agent = crate::agent::config::AgentConfig {
+            providers: vec![provider_with_key("provider-1", "sk-secret-value")],
+            ..Default::default()
+        };
+        let config = Config {
+            workspace_id: "ws-test".to_string(),
+            agent: agent.clone(),
+            ..Default::default()
+        };
+        save_to(&config_path, &config).unwrap();
+
+        strip_workspace_secrets(&config_path, &secrets_path).unwrap();
+
+        let stored = fs::read_to_string(&config_path).unwrap();
+        assert!(!stored.contains("sk-secret-value"));
+        assert!(!stored.contains("api_key"));
+        let config = load_from(&config_path);
+        assert!(config.agent.providers[0].api_key.is_empty());
+        let store = load_secret_store(&secrets_path).unwrap();
+        assert_eq!(
+            store.keys.get("ws-test/provider-1").map(String::as_str),
+            Some("sk-secret-value")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secrets_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let mut hydrated = config.agent;
+        hydrate_agent_keys_from(&secrets_path, "ws-test", &mut hydrated).unwrap();
+        assert_eq!(hydrated.providers[0].api_key, "sk-secret-value");
+    }
+
+    #[test]
+    fn saving_agent_keys_removes_cleared_or_deleted_providers() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let secrets_path = sandbox.path().join(SECRETS_FILE);
+        let workspace_id = "ws-test";
+        let mut agent = crate::agent::config::AgentConfig {
+            providers: vec![
+                provider_with_key("provider-1", "key-1"),
+                provider_with_key("provider-2", "key-2"),
+            ],
+            ..Default::default()
+        };
+        store_agent_keys(&secrets_path, workspace_id, &agent).unwrap();
+
+        agent.providers[0].api_key.clear();
+        agent.providers.remove(1);
+        store_agent_keys(&secrets_path, workspace_id, &agent).unwrap();
+
+        let store = load_secret_store(&secrets_path).unwrap();
+        assert!(store.keys.is_empty());
+    }
+
+    #[test]
+    fn api_keys_are_omitted_when_provider_json_is_written() {
+        let provider = provider_with_key("provider-1", "");
+        let value = serde_json::to_value(&provider).unwrap();
+        assert!(value.get("api_key").is_none());
     }
 
     #[test]
