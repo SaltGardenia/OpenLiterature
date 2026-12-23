@@ -16,8 +16,8 @@ use std::{
 
 use gpui::{
     Anchor, AnyElement, Bounds, Context, Div, ElementId, EventEmitter, Focusable, IntoElement,
-    KeyDownEvent, Pixels, Render, ScrollHandle, SharedString, Stateful, Window, anchored, div,
-    point, prelude::*, px, rems, rgb, rgba,
+    KeyDownEvent, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    Subscription, Window, anchored, div, point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_component::{
     highlighter::HighlightTheme,
@@ -27,7 +27,7 @@ use gpui_component::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ChatMessage, TodoItem, TodoStatus, Usage, config, llm, tools},
+    agent::{ChatMessage, TodoItem, TodoStatus, Usage, config, llm, mcp, skills, tools},
     i18n::tr,
     theme,
     ui::{self, text_input::TextInput},
@@ -43,6 +43,8 @@ pub enum AgentEvent {
     LibraryChanged,
     OpenSettings,
     OpenModels,
+    OpenSkills,
+    OpenMcp,
     CloseSidebar,
 }
 
@@ -176,6 +178,47 @@ struct ConversationStore {
     conversations: Vec<StoredConversation>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlashKind {
+    Skill,
+    Mcp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    Models,
+    Skills,
+    Mcp,
+}
+
+#[derive(Clone)]
+struct SlashItem {
+    kind: SlashKind,
+    name: String,
+    detail: String,
+    available: bool,
+}
+
+struct SlashMenu {
+    /// Byte range of the typed `/query` that the chosen token replaces.
+    range: std::ops::Range<usize>,
+    query: String,
+    selected: usize,
+    items: Vec<SlashItem>,
+}
+
+#[derive(Default)]
+struct SlashSelections {
+    skills: Vec<String>,
+    mcps: Vec<String>,
+}
+
+impl SlashSelections {
+    fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.mcps.is_empty()
+    }
+}
+
 pub struct AgentPanel {
     root: PathBuf,
     width: f32,
@@ -209,12 +252,30 @@ pub struct AgentPanel {
     /// Files and folders selected in the library tree, offered as inline
     /// references in the composer.
     references: Vec<ReferenceTarget>,
+    /// Window-space bounds of the composer text area, used to anchor the `/`
+    /// completion menu directly above the cursor's input field.
+    composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    slash_menu: Option<SlashMenu>,
+    slash_catalog: Vec<SlashItem>,
+    pending_slash_accept: bool,
+    slash_interceptor: Option<Subscription>,
+    /// Skill bodies and MCP tool hints for the current turn. Injected into the
+    /// leading system prompt without entering the persisted conversation.
+    ephemeral_system: Option<String>,
+    skill_scan: skills::PathScan,
+    skill_catalog: Vec<skills::Skill>,
+    mcp_scan: mcp::PathScan,
+    mcp_infos: Vec<mcp::ServerInfo>,
+    mcp_busy: bool,
+    skill_path_input: gpui::Entity<TextInput>,
+    mcp_path_input: gpui::Entity<TextInput>,
     expanded_reasoning: HashSet<u64>,
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
     context_limit_form: Option<ContextLimitForm>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
+    settings_page: Option<SettingsPage>,
     next_entry_id: u64,
     last_scroll: Instant,
     pending_submit: bool,
@@ -241,17 +302,22 @@ impl AgentPanel {
                 ))
         });
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(
-                event,
-                InputEvent::PressEnter {
-                    secondary: false,
-                    shift: false
+        cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => this.sync_slash_menu(cx),
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } => {
+                // The key handler accepts a highlighted slash item first. This
+                // fallback covers IMEs or key paths that bypass it.
+                if this.slash_menu.is_some() {
+                    this.pending_slash_accept = true;
+                } else {
+                    this.pending_submit = true;
                 }
-            ) {
-                this.pending_submit = true;
                 cx.notify();
             }
+            _ => {}
         })
         .detach();
         let (selected, selected_title) = match selected {
@@ -263,7 +329,29 @@ impl AgentPanel {
         } else {
             tr!("尚未配置模型", "No model configured").to_string()
         };
-        Self {
+        let skill_scan = skills::scan_paths(&config.skill_paths);
+        let skill_catalog = skills::discover_all(&root);
+        let mcp_scan = mcp::scan_paths(&config.mcp_paths);
+        let mcp_infos = mcp::server_infos(&config);
+        let skill_path_input = cx.new(|cx| {
+            TextInput::new(
+                tr!(
+                    "粘贴 SKILL.md、技能文件夹或技能目录的路径",
+                    "Paste a SKILL.md, skill folder or catalogue path"
+                ),
+                cx,
+            )
+        });
+        let mcp_path_input = cx.new(|cx| {
+            TextInput::new(
+                tr!(
+                    "粘贴 MCP JSON 配置文件或包含配置的文件夹",
+                    "Paste an MCP JSON config or a folder containing one"
+                ),
+                cx,
+            )
+        });
+        let mut panel = Self {
             root,
             width: 400.0,
             selected,
@@ -292,17 +380,83 @@ impl AgentPanel {
             model_menu: false,
             model_button_bounds: Rc::new(Cell::new(None)),
             references: Vec::new(),
+            composer_bounds: Rc::new(Cell::new(None)),
+            slash_menu: None,
+            slash_catalog: Vec::new(),
+            pending_slash_accept: false,
+            slash_interceptor: None,
+            ephemeral_system: None,
+            skill_scan,
+            skill_catalog,
+            mcp_scan,
+            mcp_infos,
+            mcp_busy: false,
+            skill_path_input,
+            mcp_path_input,
             expanded_reasoning: HashSet::new(),
             expanded_tools: HashSet::new(),
             provider_form: None,
             context_limit_form: None,
             settings_error: None,
             settings_notice: None,
+            settings_page: None,
             next_entry_id: 1,
             last_scroll: Instant::now(),
             pending_submit: false,
             pending_scheduled: None,
-        }
+        };
+        panel.slash_interceptor = Some(panel.install_slash_interceptor(cx));
+        panel
+    }
+
+    /// Key bindings such as `down` run before `capture_key_down`, so a focused
+    /// text area would move its cursor instead of the slash menu. Interceptors
+    /// run before action dispatch and let the menu own navigation while it is
+    /// open.
+    fn install_slash_interceptor(&self, cx: &mut Context<Self>) -> Subscription {
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let open = view.read(cx).slash_menu.is_some();
+            if !open || event.keystroke.modifiers.shift {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "up" => {
+                    cx.stop_propagation();
+                    view.update(cx, |panel, cx| panel.move_slash_selection(-1, cx));
+                }
+                "down" => {
+                    cx.stop_propagation();
+                    view.update(cx, |panel, cx| panel.move_slash_selection(1, cx));
+                }
+                "enter" | "tab" => {
+                    let has_items = view
+                        .read(cx)
+                        .slash_menu
+                        .as_ref()
+                        .is_some_and(|menu| !menu.items.is_empty());
+                    if has_items {
+                        cx.stop_propagation();
+                        view.update(cx, |panel, cx| {
+                            panel.accept_slash_selection(window, cx);
+                        });
+                    } else {
+                        view.update(cx, |panel, cx| panel.slash_menu = None);
+                    }
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    view.update(cx, |panel, cx| {
+                        panel.slash_menu = None;
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            }
+        })
     }
 
     /// Queue a prompt produced by the scheduler. It is submitted on the next
@@ -347,6 +501,195 @@ impl AgentPanel {
         cx.notify();
     }
 
+    fn refresh_slash_catalog(&mut self) {
+        let mut items = Vec::with_capacity(self.skill_catalog.len() + self.mcp_infos.len());
+        for skill in &self.skill_catalog {
+            items.push(SlashItem {
+                kind: SlashKind::Skill,
+                name: skill.name.clone(),
+                detail: truncate(&skill.description, 120),
+                available: true,
+            });
+        }
+        for server in self.mcp_infos.iter().filter(|server| server.enabled) {
+            let detail = if server.running {
+                format!("{} {}", server.tools.len(), tr!("个工具", "tools"))
+            } else if let Some(error) = &server.error {
+                format!("{}：{}", tr!("未运行", "Not running"), truncate(error, 90))
+            } else {
+                tr!("未运行", "Not running").to_string()
+            };
+            items.push(SlashItem {
+                kind: SlashKind::Mcp,
+                name: server.name.clone(),
+                detail,
+                available: server.running,
+            });
+        }
+        self.slash_catalog = items;
+    }
+
+    fn sync_slash_menu(&mut self, cx: &mut Context<Self>) {
+        let (value, cursor, has_selection) = {
+            let input = self.input.read(cx);
+            (
+                input.value().to_string(),
+                input.cursor().min(input.value().len()),
+                !input.selected_range().is_empty(),
+            )
+        };
+        if has_selection {
+            self.slash_menu = None;
+            cx.notify();
+            return;
+        }
+        let Some((range, query)) = slash_query_at(&value, cursor) else {
+            self.slash_menu = None;
+            cx.notify();
+            return;
+        };
+        let was_open = self.slash_menu.is_some();
+        if !was_open {
+            self.refresh_skill_data();
+            self.model_menu = false;
+            self.history_menu = false;
+        }
+        let previous_query = self
+            .slash_menu
+            .as_ref()
+            .map(|menu| menu.query.clone())
+            .unwrap_or_default();
+        let previous_selected = self
+            .slash_menu
+            .as_ref()
+            .map(|menu| menu.selected)
+            .unwrap_or(0);
+        let items = filter_slash_items(&self.slash_catalog, &query);
+        let selected = if was_open && previous_query == query {
+            previous_selected.min(items.len().saturating_sub(1))
+        } else {
+            0
+        };
+        self.slash_menu = Some(SlashMenu {
+            range,
+            query,
+            selected,
+            items,
+        });
+        cx.notify();
+    }
+
+    fn move_slash_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.slash_menu else {
+            return;
+        };
+        let len = menu.items.len();
+        if len == 0 {
+            return;
+        }
+        menu.selected = (menu.selected as isize + delta).rem_euclid(len as isize) as usize;
+        cx.notify();
+    }
+
+    fn accept_slash_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.slash_menu.take() else {
+            return false;
+        };
+        let Some(item) = menu.items.get(menu.selected).cloned() else {
+            cx.notify();
+            return false;
+        };
+        // The menu is an autocomplete over plain text, matching the host-side
+        // `/name` gesture: typing, pasting and picking a candidate all produce
+        // the same submitted text.
+        let text = format!("/{} ", item.name);
+        let end = menu.range.end.min(self.input.read(cx).value().len());
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(menu.range.start.min(end)..end, cx);
+            input.replace(text, window, cx);
+        });
+        self.model_menu = false;
+        self.history_menu = false;
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+        true
+    }
+
+    fn slash_system_prompt(&self, selections: &SlashSelections) -> Option<String> {
+        if selections.is_empty() {
+            return None;
+        }
+        let mut extra = String::from(
+            "本轮用户通过输入框里的 /名称 显式指定了以下能力。把它们当作本轮任务的强约束。",
+        );
+        if !selections.skills.is_empty() {
+            extra.push_str("\n\n## 显式指定的 Skills\n");
+            for name in &selections.skills {
+                let Some(skill) = self
+                    .skill_catalog
+                    .iter()
+                    .find(|skill| skill.name.eq_ignore_ascii_case(name))
+                else {
+                    extra.push_str(&format!(
+                        "\n技能 `{name}` 已不在可用目录中，请告知用户重新导入。\n"
+                    ));
+                    continue;
+                };
+                let body = fs::read_to_string(&skill.path)
+                    .map(|body| truncate(&body, 40_000))
+                    .unwrap_or_else(|error| format!("（读取失败：{error}）"));
+                let base = skill
+                    .path
+                    .parent()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                extra.push_str(&format!(
+                    "\n<skill_content name=\"{}\">\n<skill_resources>Base directory for this skill: {}</skill_resources>\n<skill_instructions>\n{}\n</skill_instructions>\n</skill_content>\n",
+                    skill.name, base, body
+                ));
+            }
+        }
+        if !selections.mcps.is_empty() {
+            extra.push_str("\n\n## 显式指定的 MCP Servers\n");
+            for name in &selections.mcps {
+                let Some(server) = self
+                    .mcp_infos
+                    .iter()
+                    .find(|server| server.name.eq_ignore_ascii_case(name))
+                else {
+                    extra.push_str(&format!(
+                        "\nMCP server `{name}` 已不在配置中，请告知用户检查设置。\n"
+                    ));
+                    continue;
+                };
+                if !server.enabled || !server.running {
+                    extra.push_str(&format!(
+                        "\nMCP server `{}` 当前不可用{}。如果任务依赖它，请先告知用户检查 MCP 设置。\n",
+                        server.name,
+                        server
+                            .error
+                            .as_deref()
+                            .map(|error| format!("：{error}"))
+                            .unwrap_or_default()
+                    ));
+                    continue;
+                }
+                extra.push_str(&format!(
+                    "\nMCP server `{}` 可用，优先使用它的工具：\n",
+                    server.name
+                ));
+                for tool in server.tools.iter().take(40) {
+                    extra.push_str(&format!("- {}\n", mcp::alias(&server.id, tool)));
+                }
+                if server.tools.is_empty() {
+                    extra.push_str("- （server 没有暴露工具）\n");
+                }
+            }
+        }
+        Some(extra)
+    }
+
     pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.width = width;
         cx.notify();
@@ -367,6 +710,10 @@ impl AgentPanel {
             self.root = root.to_path_buf();
             self.config = config::load_agent();
             self.history = load_conversations();
+            self.refresh_skill_data();
+            self.mcp_scan = mcp::scan_paths(&self.config.mcp_paths);
+            self.mcp_infos = mcp::server_infos(&self.config);
+            self.slash_catalog.clear();
             self.clear_conversation(cx);
             changed = true;
         }
@@ -452,6 +799,8 @@ impl AgentPanel {
         self.running = false;
         self.messages.clear();
         self.conversation_id = None;
+        self.ephemeral_system = None;
+        self.slash_menu = None;
         self.history_menu = false;
         self.entries.clear();
         self.todos.clear();
@@ -516,6 +865,8 @@ impl AgentPanel {
         self.running = false;
         self.conversation_id = Some(record.id);
         self.messages = record.messages;
+        self.ephemeral_system = None;
+        self.slash_menu = None;
         self.rebuild_transcript();
         self.context_tokens = estimate_messages_tokens(&self.messages);
         self.usage = Usage::default();
@@ -769,6 +1120,13 @@ impl AgentPanel {
             cx.notify();
             return;
         }
+        // Resolve `/name` against the current catalogue. This runs on the
+        // submitted text, so menu picks, hand-typed mentions and pasted text
+        // all take the same path.
+        self.refresh_skill_data();
+        let selections = parse_slash_mentions(&text, &self.slash_catalog);
+        self.ephemeral_system = self.slash_system_prompt(&selections);
+        self.slash_menu = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         let id = self.next_id();
@@ -905,6 +1263,10 @@ impl AgentPanel {
             } else {
                 history.push(message.clone());
             }
+        }
+        if let Some(extra) = &self.ephemeral_system {
+            system.push_str("\n\n");
+            system.push_str(extra);
         }
         let messages = llm::messages_json(&system, &history);
         Some(RequestSpec {
@@ -1832,6 +2194,7 @@ impl AgentPanel {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.history_menu = !this.history_menu;
                         this.model_menu = false;
+                        this.slash_menu = None;
                         cx.notify();
                     }))
                     .child(ui::icon("clock", 12., theme::colors().muted)),
@@ -2590,8 +2953,23 @@ impl AgentPanel {
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
+                    .on_children_prepainted({
+                        let bounds = self.composer_bounds.clone();
+                        move |children, _, _| {
+                            if let Some(child) = children.first() {
+                                bounds.set(Some(*child));
+                            }
+                        }
+                    })
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" && this.running {
+                        if event.keystroke.key != "escape" {
+                            return;
+                        }
+                        if this.slash_menu.is_some() {
+                            this.slash_menu = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.running {
                             this.stop(cx);
                             cx.stop_propagation();
                         }
@@ -2649,6 +3027,7 @@ impl AgentPanel {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model_menu = !this.model_menu;
                                         this.history_menu = false;
+                                        this.slash_menu = None;
                                         cx.notify();
                                     }))
                                     .child(ui::icon(
@@ -2782,6 +3161,283 @@ impl AgentPanel {
                     ),
             );
         card
+    }
+
+    fn slash_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.slash_menu else {
+            return div();
+        };
+        let selected = menu.selected;
+        let query = menu.query.clone();
+        let items = menu.items.clone();
+        let skill_count = items
+            .iter()
+            .filter(|item| item.kind == SlashKind::Skill)
+            .count();
+        let mcp_count = items.len().saturating_sub(skill_count);
+        let width = (self.width - 24.).max(260.);
+        let mut popup = div()
+            .id("agent-slash-menu")
+            .w(px(width))
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::section_label(tr!("技能与 MCP", "SKILLS & MCP")))
+                    .when(!query.is_empty(), |row| {
+                        row.child(ui::chip(&format!("/{query}"), theme::colors().faint))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("agent-slash-close")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.slash_menu = None;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            );
+
+        if items.is_empty() {
+            popup = popup.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "没有匹配的技能或 MCP。可以在设置中导入，或继续输入普通消息。",
+                                "No matching skill or MCP. Import one in Settings or keep typing a normal message."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.slash_manage_button(
+                                "agent-slash-open-skills",
+                                "book-open",
+                                tr!("管理技能", "Manage skills"),
+                                AgentEvent::OpenSkills,
+                                cx,
+                            ))
+                            .child(self.slash_manage_button(
+                                "agent-slash-open-mcp",
+                                "network",
+                                tr!("管理 MCP", "Manage MCP"),
+                                AgentEvent::OpenMcp,
+                                cx,
+                            )),
+                    ),
+            );
+        } else {
+            let mut previous_kind = None;
+            for (index, item) in items.iter().enumerate() {
+                if previous_kind != Some(item.kind) {
+                    previous_kind = Some(item.kind);
+                    let (label, count) = match item.kind {
+                        SlashKind::Skill => (tr!("技能", "SKILLS"), skill_count),
+                        SlashKind::Mcp => (tr!("MCP", "MCP"), mcp_count),
+                    };
+                    popup = popup.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(10.))
+                            .pt(px(7.))
+                            .pb(px(3.))
+                            .child(ui::section_label(label))
+                            .child(ui::chip(&count.to_string(), theme::colors().faint)),
+                    );
+                }
+                let active = index == selected;
+                let unavailable = !item.available;
+                let icon = match item.kind {
+                    SlashKind::Skill => "book-open",
+                    SlashKind::Mcp => "network",
+                };
+                let kind_label = match item.kind {
+                    SlashKind::Skill => tr!("技能", "SKILL").to_string(),
+                    SlashKind::Mcp => "MCP".to_string(),
+                };
+                let name = item.name.clone();
+                let detail = item.detail.clone();
+                popup = popup.child(
+                    div()
+                        .id(ElementId::Name(format!("agent-slash-item-{index}").into()))
+                        .h(px(38.))
+                        .mx(px(5.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .bg(rgb(if active {
+                            theme::colors().selection
+                        } else {
+                            theme::colors().elevated
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(menu) = &mut this.slash_menu {
+                                menu.selected = index;
+                            }
+                            this.accept_slash_selection(window, cx);
+                        }))
+                        .child(ui::icon(
+                            icon,
+                            11.,
+                            if unavailable {
+                                theme::colors().faint
+                            } else {
+                                theme::colors().accent
+                            },
+                        ))
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_size(px(10.))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(if active {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(format!("/{name}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(9.))
+                                .text_color(rgb(if unavailable {
+                                    theme::colors().faint
+                                } else {
+                                    theme::colors().muted
+                                }))
+                                .child(detail),
+                        )
+                        .child(ui::chip(
+                            &kind_label,
+                            if unavailable {
+                                theme::colors().faint
+                            } else {
+                                theme::colors().accent
+                            },
+                        )),
+                );
+            }
+            popup = popup.child(ui::divider()).child(
+                div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "↑↓ 选择 · Enter 插入 · Esc 关闭",
+                                "↑↓ select · Enter insert · Esc close"
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(self.slash_manage_button(
+                        "agent-slash-footer-skills",
+                        "book-open",
+                        tr!("技能", "Skills"),
+                        AgentEvent::OpenSkills,
+                        cx,
+                    ))
+                    .child(self.slash_manage_button(
+                        "agent-slash-footer-mcp",
+                        "network",
+                        "MCP",
+                        AgentEvent::OpenMcp,
+                        cx,
+                    )),
+            );
+        }
+
+        match self.composer_bounds.get() {
+            Some(target) => div().absolute().top_0().left_0().size_full().child(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .attach(target, Anchor::TopLeft)
+                    .offset(point(px(0.), px(-6.)))
+                    .child(popup),
+            ),
+            None => div().absolute().bottom(px(140.)).left(px(10.)).child(popup),
+        }
+    }
+
+    fn slash_manage_button(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        event: AgentEvent,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(22.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.slash_menu = None;
+                cx.emit(event.clone());
+            }))
+            .child(ui::icon(icon, 9., theme::colors().muted))
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(label),
+            )
     }
 
     fn model_menu(&mut self, cx: &mut Context<Self>) -> Div {
@@ -3005,7 +3661,267 @@ impl AgentPanel {
     // -----------------------------------------------------------------------
     // Settings section
 
+    // -----------------------------------------------------------------------
+    // Skill / MCP settings and import
+
+    fn refresh_skill_data(&mut self) {
+        self.skill_scan = skills::scan_paths(&self.config.skill_paths);
+        self.skill_catalog = skills::discover_all(&self.root);
+        self.refresh_slash_catalog();
+    }
+
+    fn refresh_mcp_data(&mut self) {
+        self.mcp_scan = mcp::scan_paths(&self.config.mcp_paths);
+        self.mcp_infos = mcp::server_infos(&self.config);
+        self.refresh_slash_catalog();
+    }
+
+    fn persist_agent_settings(&mut self) -> bool {
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.settings_error = None;
+                true
+            }
+            Err(error) => {
+                self.settings_error =
+                    Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+                false
+            }
+        }
+    }
+
+    fn add_skill_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let previous = self.config.skill_paths.clone();
+        for path in paths {
+            if path.as_os_str().is_empty() || self.config.skill_paths.contains(&path) {
+                continue;
+            }
+            if !path.exists() {
+                self.settings_error = Some(format!(
+                    "{}：{}",
+                    path.display(),
+                    tr!("路径不存在", "path does not exist")
+                ));
+                continue;
+            }
+            self.config.skill_paths.push(path);
+        }
+        if self.config.skill_paths == previous {
+            cx.notify();
+            return;
+        }
+        if !self.persist_agent_settings() {
+            self.config.skill_paths = previous;
+            cx.notify();
+            return;
+        }
+        self.refresh_skill_data();
+        self.settings_notice = Some(format!(
+            "{} {} {}",
+            tr!("已添加 skill 路径，共识别", "Added skill paths; found"),
+            self.skill_catalog.len(),
+            tr!("个技能", "skills")
+        ));
+        self.skill_path_input
+            .update(cx, |input, cx| input.replace_content("", cx));
+        cx.notify();
+    }
+
+    fn add_skill_path_from_input(&mut self, cx: &mut Context<Self>) {
+        let path = self.skill_path_input.read(cx).content().trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        self.add_skill_paths(vec![PathBuf::from(path)], cx);
+    }
+
+    fn remove_skill_path(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.config.skill_paths.len() {
+            return;
+        }
+        let previous = self.config.skill_paths.clone();
+        self.config.skill_paths.remove(index);
+        if !self.persist_agent_settings() {
+            self.config.skill_paths = previous;
+            cx.notify();
+            return;
+        }
+        self.refresh_skill_data();
+        self.settings_notice = Some(tr!("已移除 skill 路径", "Skill path removed").to_string());
+        cx.notify();
+    }
+
+    fn browse_skill_paths(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some(
+                tr!(
+                    "选择 SKILL.md 或技能文件夹",
+                    "Choose SKILL.md or a skill folder"
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| this.add_skill_paths(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn rescan_skills(&mut self, cx: &mut Context<Self>) {
+        self.refresh_skill_data();
+        self.settings_notice = Some(format!(
+            "{} {} {}",
+            tr!("已重新扫描，识别", "Rescanned; found"),
+            self.skill_catalog.len(),
+            tr!("个技能", "skills")
+        ));
+        cx.notify();
+    }
+
+    fn add_mcp_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let previous = self.config.mcp_paths.clone();
+        for path in paths {
+            if path.as_os_str().is_empty() || self.config.mcp_paths.contains(&path) {
+                continue;
+            }
+            if !path.exists() {
+                self.settings_error = Some(format!(
+                    "{}：{}",
+                    path.display(),
+                    tr!("路径不存在", "path does not exist")
+                ));
+                continue;
+            }
+            self.config.mcp_paths.push(path);
+        }
+        if self.config.mcp_paths == previous {
+            cx.notify();
+            return;
+        }
+        if !self.persist_agent_settings() {
+            self.config.mcp_paths = previous;
+            cx.notify();
+            return;
+        }
+        self.refresh_mcp_data();
+        self.mcp_path_input
+            .update(cx, |input, cx| input.replace_content("", cx));
+        self.reload_mcp_servers(cx);
+    }
+
+    fn add_mcp_path_from_input(&mut self, cx: &mut Context<Self>) {
+        let path = self.mcp_path_input.read(cx).content().trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        self.add_mcp_paths(vec![PathBuf::from(path)], cx);
+    }
+
+    fn remove_mcp_path(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.config.mcp_paths.len() {
+            return;
+        }
+        let previous = self.config.mcp_paths.clone();
+        self.config.mcp_paths.remove(index);
+        if !self.persist_agent_settings() {
+            self.config.mcp_paths = previous;
+            cx.notify();
+            return;
+        }
+        self.refresh_mcp_data();
+        self.reload_mcp_servers(cx);
+    }
+
+    fn browse_mcp_paths(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some(
+                tr!(
+                    "选择 MCP JSON 配置或包含配置的文件夹",
+                    "Choose an MCP JSON config or a folder containing one"
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| this.add_mcp_paths(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn reload_mcp_servers(&mut self, cx: &mut Context<Self>) {
+        if self.mcp_busy {
+            return;
+        }
+        self.mcp_busy = true;
+        self.settings_notice =
+            Some(tr!("正在启动 MCP servers…", "Starting MCP servers…").to_string());
+        self.settings_error = None;
+        let config = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { mcp::reload_with_config(&config) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_busy = false;
+                this.mcp_infos = mcp::server_infos(&this.config);
+                this.mcp_scan = mcp::scan_paths(&this.config.mcp_paths);
+                this.refresh_slash_catalog();
+                let tool_count = this
+                    .mcp_infos
+                    .iter()
+                    .map(|server| server.tools.len())
+                    .sum::<usize>();
+                let running = this
+                    .mcp_infos
+                    .iter()
+                    .filter(|server| server.running)
+                    .count();
+                let errors = status
+                    .get("errors")
+                    .and_then(|value| value.as_array())
+                    .map(|errors| {
+                        errors
+                            .iter()
+                            .filter_map(|error| error.as_str())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if errors.is_empty() {
+                    this.settings_error = None;
+                    this.settings_notice =
+                        Some(format!("MCP: {running} servers · {tool_count} tools"));
+                } else {
+                    this.settings_notice = None;
+                    this.settings_error = Some(errors.join("；"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn enter_settings_page(&mut self, page: SettingsPage) {
+        if self.settings_page != Some(page) {
+            self.settings_page = Some(page);
+            self.settings_notice = None;
+            self.settings_error = None;
+        }
+    }
+
     pub fn render_settings_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.enter_settings_page(SettingsPage::Models);
         let provider_count = self.config.providers.len().to_string();
         let mut section = div()
             .flex()
@@ -3125,6 +4041,678 @@ impl AgentPanel {
                         )),
                 ),
         );
+        if let Some(notice) = &self.settings_notice {
+            section = section.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().green))
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(error) = &self.settings_error {
+            section = section.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+        section.into_any_element()
+    }
+
+    fn settings_action(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        primary: bool,
+        handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(26.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(if primary {
+                theme::colors().accent
+            } else {
+                theme::colors().border
+            }))
+            .bg(rgb(if primary {
+                theme::colors().accent
+            } else {
+                theme::colors().panel_alt
+            }))
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.9))
+            .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+            .child(ui::icon(
+                icon,
+                10.,
+                if primary {
+                    theme::colors().bg
+                } else {
+                    theme::colors().muted
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(if primary {
+                        theme::colors().bg
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(label),
+            )
+    }
+
+    pub fn render_skills_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.enter_settings_page(SettingsPage::Skills);
+        let paths = self.config.skill_paths.clone();
+        let sources = self.skill_scan.sources.clone();
+        let skills = self.skill_catalog.clone();
+        let errors = self.skill_scan.errors.clone();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("导入路径", "IMPORT PATHS")))
+                    .child(ui::chip(&paths.len().to_string(), theme::colors().faint))
+                    .child(div().flex_1())
+                    .child(self.settings_action(
+                        "agent-skill-browse",
+                        "folder-open",
+                        tr!("浏览…", "Browse…"),
+                        false,
+                        |this, cx| this.browse_skill_paths(cx),
+                        cx,
+                    ))
+                    .child(self.settings_action(
+                        "agent-skill-rescan",
+                        "refresh",
+                        tr!("重新扫描", "Rescan"),
+                        false,
+                        |this, cx| this.rescan_skills(cx),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "可添加多条路径。路径可以是 SKILL.md、单个技能文件夹，或包含多个技能的父目录；也支持仓库内的 .agents/skills、.claude/skills 等嵌套目录。内置的 <书库>/skills 与 config/skills 始终可用。",
+                        "Add any number of paths: a SKILL.md, one skill folder, or a parent directory of skills. Nested layouts such as .agents/skills and .claude/skills are supported. The built-in <library>/skills and config/skills folders are always scanned."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter" {
+                                    this.add_skill_path_from_input(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(self.skill_path_input.clone()),
+                    )
+                    .child(self.settings_action(
+                        "agent-skill-add-path",
+                        "plus",
+                        tr!("添加", "Add"),
+                        true,
+                        |this, cx| this.add_skill_path_from_input(cx),
+                        cx,
+                    )),
+            );
+
+        if paths.is_empty() {
+            section = section.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "尚未添加额外路径。你仍可以使用书库自带的技能目录。",
+                        "No extra paths yet. The library's built-in skill folders remain available."
+                    )),
+            );
+        } else {
+            for (index, path) in paths.iter().enumerate() {
+                let count = sources
+                    .iter()
+                    .find(|source| &source.path == path)
+                    .map(|source| source.names.len())
+                    .unwrap_or(0);
+                let status = if count == 0 {
+                    tr!("未识别到技能", "No skills found").to_string()
+                } else {
+                    format!("{count} {}", tr!("个技能", "skills"))
+                };
+                section = section.child(
+                    div()
+                        .h(px(40.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .child(ui::icon(
+                            "folder",
+                            12.,
+                            if count == 0 {
+                                theme::colors().faint
+                            } else {
+                                theme::colors().accent
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(9.5))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(path.display().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(rgb(if count == 0 {
+                                            theme::colors().yellow
+                                        } else {
+                                            theme::colors().faint
+                                        }))
+                                        .child(status),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-skill-path-remove-{index}").into(),
+                                ))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .tooltip(ui::tooltip(tr!("移除路径", "Remove path")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_skill_path(index, cx);
+                                }))
+                                .child(ui::icon("x", 9., theme::colors().faint)),
+                        ),
+                );
+            }
+        }
+
+        section = section.child(ui::divider()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::section_label(tr!("已识别技能", "DISCOVERED SKILLS")))
+                .child(ui::chip(&skills.len().to_string(), theme::colors().faint))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!("含内置目录", "Includes built-in folders")),
+                ),
+        );
+
+        if skills.is_empty() {
+            section = section.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "还没有发现技能。每个技能需要一个带 name 和 description 的 SKILL.md。",
+                        "No skills yet. Each skill needs a SKILL.md with a name and description."
+                    )),
+            );
+        } else {
+            for (index, skill) in skills.iter().take(80).enumerate() {
+                section = section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(5.))
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                        .child(ui::icon("book-open", 11., theme::colors().accent))
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_size(px(10.))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().text))
+                                .child(skill.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(skill.description.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-skill-source-{index}").into(),
+                                ))
+                                .max_w(px(140.))
+                                .truncate()
+                                .text_size(px(8.))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .tooltip(ui::tooltip(skill.path.display().to_string()))
+                                .child(skill.path.display().to_string()),
+                        ),
+                );
+            }
+            if skills.len() > 80 {
+                section = section.child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(format!("+{}", skills.len() - 80)),
+                );
+            }
+        }
+
+        for error in errors {
+            section = section.child(
+                div()
+                    .text_size(px(9.))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error),
+            );
+        }
+        if let Some(notice) = &self.settings_notice {
+            section = section.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().green))
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(error) = &self.settings_error {
+            section = section.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+        section.into_any_element()
+    }
+
+    pub fn render_mcp_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.enter_settings_page(SettingsPage::Mcp);
+        let paths = self.config.mcp_paths.clone();
+        let sources = self.mcp_scan.sources.clone();
+        let servers = self.mcp_infos.clone();
+        let errors = self.mcp_scan.errors.clone();
+        let busy = self.mcp_busy;
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("导入路径", "IMPORT PATHS")))
+                    .child(ui::chip(&paths.len().to_string(), theme::colors().faint))
+                    .child(div().flex_1())
+                    .when(busy, |row| {
+                        row.child(ui::chip(
+                            tr!("启动中…", "STARTING…"),
+                            theme::colors().yellow,
+                        ))
+                    })
+                    .child(self.settings_action(
+                        "agent-mcp-browse",
+                        "folder-open",
+                        tr!("浏览…", "Browse…"),
+                        false,
+                        |this, cx| this.browse_mcp_paths(cx),
+                        cx,
+                    ))
+                    .child(self.settings_action(
+                        "agent-mcp-reload",
+                        "refresh",
+                        tr!("重新加载", "Reload"),
+                        false,
+                        |this, cx| this.reload_mcp_servers(cx),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "支持 Claude Desktop 的 mcpServers、VS Code 的 servers，以及通用的 name→command 映射。可添加多条路径；保存后会立即启动本地 stdio server，并连接带 url 的 streamable HTTP server。旧版 SSE transport 暂不支持。",
+                        "Supports Claude Desktop's mcpServers, VS Code's servers, and plain name→command maps. Multiple paths are allowed; local stdio servers and URL-based streamable HTTP servers start after saving. Legacy SSE transport is not supported."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter" {
+                                    this.add_mcp_path_from_input(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(self.mcp_path_input.clone()),
+                    )
+                    .child(self.settings_action(
+                        "agent-mcp-add-path",
+                        "plus",
+                        tr!("添加", "Add"),
+                        true,
+                        |this, cx| this.add_mcp_path_from_input(cx),
+                        cx,
+                    )),
+            );
+
+        if paths.is_empty() {
+            section = section.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "尚未添加 MCP 配置路径。可以指向 mcp.json、.mcp.json、claude_desktop_config.json，或包含这些文件的文件夹。",
+                        "No MCP config paths yet. Point at mcp.json, .mcp.json, claude_desktop_config.json, or a folder containing them."
+                    )),
+            );
+        } else {
+            for (index, path) in paths.iter().enumerate() {
+                let count = sources
+                    .iter()
+                    .find(|source| &source.path == path)
+                    .map(|source| source.server_names.len())
+                    .unwrap_or(0);
+                let status = if count == 0 {
+                    tr!("未识别到 server", "No servers found").to_string()
+                } else {
+                    format!("{count} {}", tr!("个 server", "servers"))
+                };
+                section = section.child(
+                    div()
+                        .h(px(40.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .child(ui::icon(
+                            "file-text",
+                            12.,
+                            if count == 0 {
+                                theme::colors().faint
+                            } else {
+                                theme::colors().accent
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(9.5))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(path.display().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(rgb(if count == 0 {
+                                            theme::colors().yellow
+                                        } else {
+                                            theme::colors().faint
+                                        }))
+                                        .child(status),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-mcp-path-remove-{index}").into(),
+                                ))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .tooltip(ui::tooltip(tr!("移除路径", "Remove path")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_mcp_path(index, cx);
+                                }))
+                                .child(ui::icon("x", 9., theme::colors().faint)),
+                        ),
+                );
+            }
+        }
+
+        section = section.child(ui::divider()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::section_label(tr!(
+                    "已识别 MCP Servers",
+                    "DISCOVERED MCP SERVERS"
+                )))
+                .child(ui::chip(&servers.len().to_string(), theme::colors().faint))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!("含手动配置", "Includes manual config")),
+                ),
+        );
+
+        if servers.is_empty() {
+            section = section.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "还没有 MCP server。添加配置路径后会自动解析并启动。",
+                        "No MCP servers yet. Add a config path and they will be parsed and started automatically."
+                    )),
+            );
+        } else {
+            for (index, server) in servers.iter().enumerate() {
+                let (label, color) = if !server.enabled {
+                    (tr!("已停用", "DISABLED"), theme::colors().faint)
+                } else if server.running {
+                    (tr!("运行中", "RUNNING"), theme::colors().green)
+                } else {
+                    (tr!("未运行", "NOT RUNNING"), theme::colors().yellow)
+                };
+                let target = server.url.clone().unwrap_or_else(|| server.command.clone());
+                section = section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p(px(10.))
+                        .rounded(px(7.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(if server.running {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(ui::icon("network", 11., color))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(theme::semibold())
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(server.name.clone()),
+                                )
+                                .child(ui::chip(label, color))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .font_family(theme::MONO)
+                                        .text_color(rgb(theme::colors().faint))
+                                        .child(format!(
+                                            "{} {}",
+                                            server.tools.len(),
+                                            tr!("个工具", "tools")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("agent-mcp-target-{index}").into()))
+                                .truncate()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .tooltip(ui::tooltip(target.clone()))
+                                .child(target),
+                        )
+                        .when_some(server.error.clone(), |card, error| {
+                            card.child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .line_height(px(13.))
+                                    .text_color(rgb(theme::colors().red))
+                                    .child(error),
+                            )
+                        })
+                        .when(!server.tools.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(8.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(server.tools.join(" · ")),
+                            )
+                        }),
+                );
+            }
+        }
+
+        for error in errors {
+            section = section.child(
+                div()
+                    .text_size(px(9.))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error),
+            );
+        }
         if let Some(notice) = &self.settings_notice {
             section = section.child(
                 div()
@@ -3942,6 +5530,12 @@ impl Render for AgentPanel {
                 self.pending_submit = true;
             }
         }
+        if self.pending_slash_accept {
+            self.pending_slash_accept = false;
+            if !self.accept_slash_selection(window, cx) {
+                self.pending_submit = true;
+            }
+        }
         if self.pending_submit {
             self.pending_submit = false;
             self.submit(window, cx);
@@ -3961,6 +5555,9 @@ impl Render for AgentPanel {
             .child(self.transcript(cx))
             .child(self.reference_bar(cx))
             .child(self.composer(cx));
+        if self.slash_menu.is_some() {
+            panel = panel.child(self.slash_popup(cx));
+        }
         if menu_open {
             panel = panel.child(self.model_menu(cx));
         }
@@ -4356,6 +5953,139 @@ fn truncate(text: &str, max: usize) -> String {
     output
 }
 
+fn slash_query_at(value: &str, cursor: usize) -> Option<(std::ops::Range<usize>, String)> {
+    if cursor > value.len() || !value.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &value[..cursor];
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace())
+        .map(|(index, character)| index + character.len_utf8())
+        .unwrap_or(0);
+    let token = &before[start..];
+    if token.starts_with("//") || !token.starts_with('/') {
+        return None;
+    }
+    let query = &token[1..];
+    if query.chars().any(char::is_whitespace) || query.chars().count() > 60 {
+        return None;
+    }
+    Some((start..cursor, query.to_string()))
+}
+
+fn filter_slash_items(items: &[SlashItem], query: &str) -> Vec<SlashItem> {
+    let query = query.trim();
+    let (kind, query) = if let Some(rest) = query.strip_prefix("skill:") {
+        (Some(SlashKind::Skill), rest)
+    } else if let Some(rest) = query.strip_prefix("mcp:") {
+        (Some(SlashKind::Mcp), rest)
+    } else {
+        (None, query)
+    };
+    let needle = query.to_lowercase();
+    items
+        .iter()
+        .filter(|item| kind.is_none_or(|kind| item.kind == kind))
+        .filter(|item| {
+            needle.is_empty()
+                || item.name.to_lowercase().contains(&needle)
+                || item.detail.to_lowercase().contains(&needle)
+        })
+        .take(20)
+        .cloned()
+        .collect()
+}
+
+fn is_mention_char(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | '/')
+}
+
+/// Resolve `/name` gestures against the current catalogue. Longest names win,
+/// so a skill called `read` does not shadow `/read-paper`. Both the plain form
+/// and the disambiguating `skill:` / `mcp:` prefixes are accepted.
+fn parse_slash_mentions(text: &str, catalog: &[SlashItem]) -> SlashSelections {
+    #[derive(Clone)]
+    struct Needle {
+        kind: SlashKind,
+        name: String,
+        needle: String,
+    }
+    let mut needles = Vec::new();
+    for item in catalog {
+        let name = item.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        needles.push(Needle {
+            kind: item.kind,
+            name: name.to_string(),
+            needle: format!("/{name}"),
+        });
+        let prefix = match item.kind {
+            SlashKind::Skill => "skill",
+            SlashKind::Mcp => "mcp",
+        };
+        needles.push(Needle {
+            kind: item.kind,
+            name: name.to_string(),
+            needle: format!("/{prefix}:{name}"),
+        });
+    }
+    needles.sort_by(|left, right| right.needle.len().cmp(&left.needle.len()));
+
+    let mut selections = SlashSelections::default();
+    let mut index = 0;
+    while let Some(relative) = text[index..].find('/') {
+        let position = index + relative;
+        if position > 0
+            && text[..position]
+                .chars()
+                .next_back()
+                .is_some_and(is_mention_char)
+        {
+            index = position + 1;
+            continue;
+        }
+        let rest = &text[position..];
+        let mut matched = None;
+        for needle in &needles {
+            let Some(prefix) = rest.get(..needle.needle.len()) else {
+                continue;
+            };
+            if !prefix.eq_ignore_ascii_case(&needle.needle) {
+                continue;
+            }
+            let end = position + needle.needle.len();
+            if text[end..]
+                .chars()
+                .next()
+                .is_none_or(|character| !is_mention_char(character))
+            {
+                matched = Some(needle.clone());
+                break;
+            }
+        }
+        let Some(needle) = matched else {
+            index = position + 1;
+            continue;
+        };
+        let target = match needle.kind {
+            SlashKind::Skill => &mut selections.skills,
+            SlashKind::Mcp => &mut selections.mcps,
+        };
+        if !target
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&needle.name))
+        {
+            target.push(needle.name.clone());
+        }
+        index = position + needle.needle.len();
+    }
+    selections
+}
+
 fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
@@ -4539,5 +6269,62 @@ mod tests {
             ChatMessage::user("c"),
         ];
         assert!(plan_compaction(&messages).is_none());
+    }
+
+    fn slash_item(kind: SlashKind, name: &str) -> SlashItem {
+        SlashItem {
+            kind,
+            name: name.to_string(),
+            detail: String::new(),
+            available: true,
+        }
+    }
+
+    #[test]
+    fn detects_slash_query_only_at_a_word_boundary() {
+        let value = "please /re";
+        assert_eq!(
+            slash_query_at(value, value.len()),
+            Some((7..10, "re".to_string()))
+        );
+        assert_eq!(slash_query_at("hello", 5), None);
+        assert_eq!(slash_query_at("/a/b", 4), Some((0..4, "a/b".to_string())));
+        assert_eq!(slash_query_at("https://example", 15), None);
+    }
+
+    #[test]
+    fn resolves_longest_skill_and_mcp_mentions() {
+        let catalog = vec![
+            slash_item(SlashKind::Skill, "read"),
+            slash_item(SlashKind::Skill, "read-paper"),
+            slash_item(SlashKind::Mcp, "server-one"),
+        ];
+        let selections =
+            parse_slash_mentions("/read-paper then /read and /mcp:server-one", &catalog);
+        let skills: Vec<&str> = selections.skills.iter().map(String::as_str).collect();
+        let servers: Vec<&str> = selections.mcps.iter().map(String::as_str).collect();
+        assert_eq!(skills, ["read-paper", "read"]);
+        assert_eq!(servers, ["server-one"]);
+
+        let no_match = parse_slash_mentions("/read-paperX", &catalog);
+        assert!(no_match.skills.is_empty());
+        let repeated = parse_slash_mentions("/read /READ /read", &catalog);
+        let skills: Vec<&str> = repeated.skills.iter().map(String::as_str).collect();
+        assert_eq!(skills, ["read"]);
+    }
+
+    #[test]
+    fn slash_filter_supports_kind_prefixes() {
+        let catalog = vec![
+            slash_item(SlashKind::Skill, "paper-reading"),
+            slash_item(SlashKind::Mcp, "paper-search"),
+        ];
+        let skills = filter_slash_items(&catalog, "skill:paper");
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].kind, SlashKind::Skill);
+        let mcp = filter_slash_items(&catalog, "mcp:paper");
+        assert_eq!(mcp.len(), 1);
+        assert_eq!(mcp[0].kind, SlashKind::Mcp);
+        assert_eq!(filter_slash_items(&catalog, "zzz").len(), 0);
     }
 }

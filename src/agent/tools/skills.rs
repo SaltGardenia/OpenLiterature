@@ -49,7 +49,7 @@ pub fn execute(
 }
 
 fn skill_list(root: &Path) -> Result<ToolOutcome> {
-    let found = skills::discover(root);
+    let found = skills::discover_all(root);
     let values: Vec<Value> = found
         .iter()
         .map(|skill| {
