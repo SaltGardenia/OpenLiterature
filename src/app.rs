@@ -5749,7 +5749,7 @@ impl OpenLiterature {
 
     fn toggle_or_open_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.active_note() {
-            workspace.update(cx, |workspace, cx| workspace.toggle_mode(cx));
+            workspace.update(cx, |workspace, cx| workspace.toggle_mode(window, cx));
             return;
         }
         self.open_note_for_selected(window, cx);
