@@ -719,6 +719,11 @@ struct TreeMenu {
     item_key: Option<String>,
 }
 
+struct TabMenu {
+    position: gpui::Point<gpui::Pixels>,
+    tab_id: u64,
+}
+
 struct MetadataFetch {
     item_id: i64,
     input: Entity<TextInput>,
@@ -996,6 +1001,7 @@ struct OpenLiterature {
     column_resize: Option<ColumnResize>,
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
+    tab_menu: Option<TabMenu>,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -1478,6 +1484,7 @@ impl OpenLiterature {
             column_resize: None,
             columns_menu: None,
             tag_menu: None,
+            tab_menu: None,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -1905,6 +1912,40 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn close_other_tabs(&mut self, keep: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == keep) else {
+            return;
+        };
+        if let PageKind::Item(item_id) = tab.kind {
+            self.selected = Some(item_id);
+            self.reset_detail_scroll();
+        }
+        let ids = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != keep)
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+        self.active_tab = Some(keep);
+        self.tab_menu = None;
+        cx.notify();
+    }
+
+    fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+        self.active_tab = None;
+        self.tab_menu = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     fn close_tab_inner(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -1918,6 +1959,9 @@ impl OpenLiterature {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
             Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
+        }
+        if self.tab_menu.as_ref().is_some_and(|menu| menu.tab_id == id) {
+            self.tab_menu = None;
         }
         if self.active_tab == Some(id) {
             // Chrome-style: prefer the tab that slides into the closed slot so
@@ -4866,6 +4910,11 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        if self.tab_menu.is_some() {
+            self.tab_menu = None;
+            cx.notify();
+            return;
+        }
         if self.tag_menu.is_some() {
             self.tag_menu = None;
             cx.notify();
@@ -5256,6 +5305,9 @@ impl Render for OpenLiterature {
         }
         if self.tag_menu.is_some() {
             root = root.child(self.render_tag_menu(cx));
+        }
+        if self.tab_menu.is_some() {
+            root = root.child(self.render_tab_menu(cx));
         }
         if self.column_resize.is_some() {
             root = root.child(self.render_column_resize_overlay(cx));
@@ -6053,6 +6105,191 @@ impl OpenLiterature {
                     .size_full()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tag_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.tab_menu else {
+            return div();
+        };
+        let position = menu.position;
+        let tab_id = menu.tab_id;
+        let tab = self.tabs.iter().find(|tab| tab.id == tab_id);
+        let title = tab
+            .map(|tab| self.tab_title(tab))
+            .unwrap_or_else(|| tr!("标签页", "Tab").to_string());
+        let has_tab = tab.is_some();
+        let has_others = has_tab && self.tabs.len() > 1;
+        let has_tabs = !self.tabs.is_empty();
+
+        let mut panel = div()
+            .id("tab-menu")
+            .occlude()
+            .absolute()
+            .left(position.x)
+            .top(position.y + px(4.))
+            .w(px(220.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("file-text", 11., theme::colors().accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(title),
+                    ),
+            )
+            .child(ui::divider());
+
+        let mut close = div()
+            .id("tab-menu-close")
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .child(ui::icon(
+                "x",
+                11.,
+                if has_tab {
+                    theme::colors().muted
+                } else {
+                    theme::colors().faint
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if has_tab {
+                        theme::colors().text
+                    } else {
+                        theme::colors().faint
+                    }))
+                    .child(tr!("关闭", "Close")),
+            );
+        if has_tab {
+            close = close
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.tab_menu = None;
+                    this.close_tab(tab_id, window, cx);
+                }));
+        }
+        panel = panel.child(close);
+
+        let mut close_others = div()
+            .id("tab-menu-close-others")
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .child(ui::icon(
+                "panel-left",
+                11.,
+                if has_others {
+                    theme::colors().muted
+                } else {
+                    theme::colors().faint
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if has_others {
+                        theme::colors().text
+                    } else {
+                        theme::colors().faint
+                    }))
+                    .child(tr!("关闭其他所有标签", "Close other tabs")),
+            );
+        if has_others {
+            close_others = close_others
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_other_tabs(tab_id, cx);
+                }));
+        }
+        panel = panel.child(close_others).child(ui::divider());
+
+        let mut close_all = div()
+            .id("tab-menu-close-all")
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .child(ui::icon(
+                "trash",
+                11.,
+                if has_tabs {
+                    theme::colors().red
+                } else {
+                    theme::colors().faint
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if has_tabs {
+                        theme::colors().red
+                    } else {
+                        theme::colors().faint
+                    }))
+                    .child(tr!("关闭所有标签", "Close all tabs")),
+            );
+        if has_tabs {
+            close_all = close_all
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_all_tabs(window, cx);
+                }));
+        }
+        panel = panel.child(close_all);
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("tab-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab_menu = None;
                         cx.notify();
                     })),
             )
@@ -6956,7 +7193,21 @@ impl OpenLiterature {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
+                            this.tab_menu = None;
                             this.close_tab(tab_id, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.tab_menu = Some(TabMenu {
+                                position: event.position,
+                                tab_id,
+                            });
+                            this.columns_menu = None;
+                            this.tag_menu = None;
+                            this.tree_menu = None;
+                            cx.notify();
                         }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7032,22 +7283,7 @@ impl OpenLiterature {
                     }),
             );
         }
-        bar = bar.child(strip).child(
-            div()
-                .id("workspace-home-tab")
-                .size(px(26.))
-                .mr(px(8.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .tooltip(ui::tooltip(tr!("新建标签页", "New tab")))
-                .on_click(cx.listener(|this, _, _, cx| this.open_home_tab(cx)))
-                .child(ui::icon("plus", 12., theme::colors().muted)),
-        );
+        bar = bar.child(strip);
         bar.into_any_element()
     }
 
