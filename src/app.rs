@@ -3843,6 +3843,30 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Leaving the editor saves it, matching the check button. A tag that was
+    /// typed but not confirmed with Enter is kept as part of the edit.
+    fn submit_field_edit_on_blur(&mut self, cx: &mut Context<Self>) {
+        let pending_tag = self.field_editor.as_ref().and_then(|editor| {
+            let FieldInput::Tags { input, .. } = &editor.input else {
+                return None;
+            };
+            let text = input.read(cx).content().trim().to_string();
+            (!text.is_empty()).then(|| (input.clone(), text))
+        });
+        if let Some((input, text)) = pending_tag {
+            if let Some(FieldEditor {
+                input: FieldInput::Tags { tags, .. },
+                ..
+            }) = &mut self.field_editor
+                && !tags.iter().any(|tag| tag == &text)
+            {
+                tags.push(text);
+            }
+            input.update(cx, |input, cx| input.replace_content("", cx));
+        }
+        self.submit_field_edit(cx);
+    }
+
     fn submit_field_edit(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.field_editor.take() else {
             return;
@@ -3856,7 +3880,8 @@ impl OpenLiterature {
         else {
             return;
         };
-        let mut fields = library_db::ItemFields::from_item(&item);
+        let current = library_db::ItemFields::from_item(&item);
+        let mut fields = current.clone();
         match &editor.input {
             FieldInput::Single(input) => {
                 let value = input.read(cx).content().to_string();
@@ -3869,6 +3894,10 @@ impl OpenLiterature {
             FieldInput::Tags { tags, .. } => {
                 fields.tags = tags.clone();
             }
+        }
+        if fields == current {
+            cx.notify();
+            return;
         }
         self.save_item_fields(editor.item_id, fields, cx);
     }
@@ -4204,16 +4233,11 @@ impl OpenLiterature {
             InlineKind::Rename => tr!("新名称", "New name"),
         };
         let weak = cx.weak_entity();
-        let submit = weak.clone();
         let cancel = weak.clone();
         let input = cx.new(|cx| {
-            TextInput::new(placeholder, cx)
-                .on_submit(move |_, app| {
-                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
-                })
-                .on_cancel(move |_, app| {
-                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
-                })
+            TextInput::new(placeholder, cx).on_cancel(move |_, app| {
+                let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
+            })
         });
         let focus = input.read(cx).focus_handle(cx);
         self.expanded_dirs.insert(parent.clone());
@@ -4240,16 +4264,13 @@ impl OpenLiterature {
             .unwrap_or("")
             .to_string();
         let weak = cx.weak_entity();
-        let submit = weak.clone();
         let cancel = weak.clone();
         let input = cx.new(|cx| {
-            TextInput::with_content(tr!("新名称", "New name"), &name, cx)
-                .on_submit(move |_, app| {
-                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
-                })
-                .on_cancel(move |_, app| {
+            TextInput::with_content(tr!("新名称", "New name"), &name, cx).on_cancel(
+                move |_, app| {
                     let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
-                })
+                },
+            )
         });
         let focus = input.read(cx).focus_handle(cx);
         self.expanded_dirs.insert(parent.clone());
@@ -4269,6 +4290,23 @@ impl OpenLiterature {
         self.inline_edit = None;
         self.tree_dirty = true;
         cx.notify();
+    }
+
+    /// Losing mouse focus commits the inline name, matching the check button.
+    /// An empty name has nothing to save, so it quietly exits instead.
+    fn commit_inline_edit_on_blur(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .inline_edit
+            .as_ref()
+            .map(|edit| edit.input.read(cx).content().trim().to_string())
+        else {
+            return;
+        };
+        if name.is_empty() {
+            self.cancel_inline_edit(cx);
+        } else {
+            self.commit_inline_edit(cx);
+        }
     }
 
     fn start_template_rename(
@@ -5483,8 +5521,9 @@ impl OpenLiterature {
     }
 
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+        // Inline naming commits with the check button or by losing focus, not
+        // with Enter; swallow the global open shortcut while editing.
         if self.inline_edit.is_some() {
-            self.commit_inline_edit(cx);
             return;
         }
         if self.template_rename.is_some() {
@@ -7233,17 +7272,13 @@ impl OpenLiterature {
             .pl(px(6. + depth as f32 * 12.))
             .pr(px(6.))
             .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.commit_inline_edit_on_blur(cx);
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" => {
-                        this.commit_inline_edit(cx);
-                        cx.stop_propagation();
-                    }
-                    "escape" => {
-                        this.cancel_inline_edit(cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
+                if event.keystroke.key == "escape" {
+                    this.cancel_inline_edit(cx);
+                    cx.stop_propagation();
                 }
             }))
             .child(ui::icon(icon, 12., theme::colors().accent))
@@ -9425,7 +9460,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.cancel_field_edit(cx);
+                        this.submit_field_edit_on_blur(cx);
                     }))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         match event.keystroke.key.as_str() {
@@ -9458,7 +9493,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.cancel_field_edit(cx);
+                        this.submit_field_edit_on_blur(cx);
                     }))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         match event.keystroke.key.as_str() {
@@ -9496,8 +9531,8 @@ impl OpenLiterature {
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!(
-                                        "Ctrl+Enter 保存 · Esc 取消",
-                                        "Ctrl+Enter saves · Esc cancels"
+                                        "失焦或 Ctrl+Enter 保存 · Esc 取消",
+                                        "Blur or Ctrl+Enter saves · Esc cancels"
                                     )),
                             )
                             .child(div().flex_1())
@@ -9520,7 +9555,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.cancel_field_edit(cx);
+                        this.submit_field_edit_on_blur(cx);
                     }))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
@@ -9833,10 +9868,12 @@ impl OpenLiterature {
             .py(px(2.))
             .rounded(px(4.))
             .cursor_pointer()
-            .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
+            .tooltip(ui::tooltip(tr!("双击编辑", "Double-click to edit")))
             .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.start_field_edit(item_id, field, window, cx);
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    this.start_field_edit(item_id, field, window, cx);
+                }
             }))
             .child(div().flex_1().min_w(px(0.)).child(inner))
             .child(ui::icon("pencil", 10., theme::colors().faint))
@@ -10598,10 +10635,12 @@ impl OpenLiterature {
                         .py(px(2.))
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
+                        .tooltip(ui::tooltip(tr!("双击编辑", "Double-click to edit")))
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_field_edit(item_id, field, window, cx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                this.start_field_edit(item_id, field, window, cx);
+                            }
                         }))
                         .child(label_element)
                         .child(value_row.child(ui::icon("pencil", 9., theme::colors().faint))),
