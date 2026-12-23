@@ -1113,24 +1113,36 @@ struct ZoteroAnnotation {
 
 impl ZoteroAnnotation {
     fn to_pdf_annotation(&self, page_sizes: &[(f32, f32)]) -> pdf::Annotation {
-        let (x, y, w, h) = self
+        let (page_width, page_height) = page_sizes
+            .get(self.page)
+            .copied()
+            .unwrap_or((self.page_width, self.page_height));
+        let page_width = page_width.max(1.0);
+        let page_height = page_height.max(1.0);
+        let rects = self
             .rects
-            .first()
-            .map(|(x1, y1, x2, y2)| {
-                let (page_width, page_height) = page_sizes
-                    .get(self.page)
-                    .copied()
-                    .unwrap_or((self.page_width, self.page_height));
-                let width = page_width.max(1.0);
-                let height = page_height.max(1.0);
-                (
-                    (x1 / width).clamp(0.0, 1.0),
-                    (y1 / height).clamp(0.0, 1.0),
-                    ((x2 - x1) / width).clamp(0.0, 1.0),
-                    ((y2 - y1) / height).clamp(0.0, 1.0),
-                )
+            .iter()
+            .map(|(x1, y1, x2, y2)| pdf::AnnotationRect {
+                x: (x1 / page_width).clamp(0.0, 1.0),
+                y: (y1 / page_height).clamp(0.0, 1.0),
+                w: ((x2 - x1) / page_width).clamp(0.0, 1.0),
+                h: ((y2 - y1) / page_height).clamp(0.0, 1.0),
             })
-            .unwrap_or((0.05, 0.05, 0.2, 0.02));
+            .collect::<Vec<_>>();
+        let (x, y, w, h) = if rects.is_empty() {
+            (0.05, 0.05, 0.2, 0.02)
+        } else {
+            let left = rects.iter().map(|rect| rect.x).fold(1.0, f32::min);
+            let top = rects.iter().map(|rect| rect.y).fold(1.0, f32::min);
+            let right = rects.iter().map(|rect| rect.x + rect.w).fold(0.0, f32::max);
+            let bottom = rects.iter().map(|rect| rect.y + rect.h).fold(0.0, f32::max);
+            (
+                left,
+                top,
+                (right - left).clamp(0.0, 1.0),
+                (bottom - top).clamp(0.0, 1.0),
+            )
+        };
         pdf::Annotation {
             id: 0,
             page: self.page,
@@ -1145,6 +1157,7 @@ impl ZoteroAnnotation {
             y,
             w,
             h,
+            rects,
             text: self.text.clone(),
             comment: self.comment.clone(),
             created: String::new(),

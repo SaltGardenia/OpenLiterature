@@ -513,13 +513,7 @@ fn ocr_page(path: &Path, width: u32, height: u32, language: &str) -> Result<Stri
         return Ok(pdf::words_to_lines(
             &words
                 .into_iter()
-                .map(|word| pdf::TextWord {
-                    text: word.text,
-                    x: word.x,
-                    y: word.y,
-                    w: word.w,
-                    h: word.h,
-                })
+                .map(|word| pdf::TextWord::from_box(word.text, word.x, word.y, word.w, word.h))
                 .collect::<Vec<_>>(),
         )
         .join("\n"));
@@ -638,6 +632,7 @@ fn pdf_annotations(root: &Path, selected: Option<i64>, args: &Value) -> Result<T
                 y,
                 w,
                 h,
+                rects: Vec::new(),
                 text,
                 comment: args
                     .get("comment")
