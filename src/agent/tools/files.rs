@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::data::formats;
+use crate::data::{formats, library_db};
 
 use super::{ToolOutcome, resolve_allowed_path, truncate};
 
@@ -362,8 +362,15 @@ fn file_move(root: &Path, args: &Value) -> Result<ToolOutcome> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(&from, &to)
-        .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+    if from.is_dir() && library_db::is_inside_items(root, &from) {
+        library_db::move_tree(root, &from, &to)?;
+    } else {
+        fs::rename(&from, &to)
+            .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+        if from.is_file() {
+            let _ = library_db::detach_file_path(root, &from);
+        }
+    }
     Ok(ToolOutcome::changed(
         json!({"from": from.display().to_string(), "to": to.display().to_string()}),
         "已移动文件",

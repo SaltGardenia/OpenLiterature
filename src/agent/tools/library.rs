@@ -1495,7 +1495,8 @@ fn library_export(root: &Path, args: &Value) -> Result<ToolOutcome> {
                         text.push('\n');
                     }
                 }
-                let file = directory.join(format!("{}.md", item.key));
+                let file_name = item.key.replace('/', "-").replace('\\', "-");
+                let file = directory.join(format!("{file_name}.md"));
                 fs::write(&file, text)?;
                 written += 1;
             }
