@@ -12,6 +12,7 @@ use gpui::{
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
     WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
+use gpui_component::InteractiveElementExt as _;
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_platform::application;
 
@@ -4807,7 +4808,12 @@ impl OpenLiterature {
                     .id("titlebar-drag-left")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    // macOS fills the screen on a titlebar double-click
+                    // instead of entering the green button's fullscreen space.
+                    .when(cfg!(target_os = "macos"), |this| {
+                        this.on_double_click(|_, window, _| window.zoom_window())
+                    }),
             )
             .child(
                 div()
@@ -4867,7 +4873,10 @@ impl OpenLiterature {
                     .id("titlebar-drag-right")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |this| {
+                        this.on_double_click(|_, window, _| window.zoom_window())
+                    }),
             )
             .child(
                 div()
