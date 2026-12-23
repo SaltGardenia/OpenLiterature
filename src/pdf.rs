@@ -817,6 +817,7 @@ pub enum AnnotationKind {
     Highlight,
     Underline,
     Wavy,
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -941,6 +942,36 @@ mod tests {
         assert!((word.chars[1].x - 0.12).abs() < 1e-6);
         assert!((word.chars[1].w - 0.02).abs() < 1e-6);
         assert!((word.chars[0].h - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn note_annotations_round_trip_with_their_comment() {
+        let folder = tempfile::tempdir().unwrap();
+        let note = Annotation {
+            id: 7,
+            page: 2,
+            kind: AnnotationKind::Note,
+            style: AnnotationStyle::Medium,
+            color: 0xffd400,
+            x: 0.4,
+            y: 0.5,
+            w: 0.02,
+            h: 0.02,
+            rects: vec![AnnotationRect {
+                x: 0.4,
+                y: 0.5,
+                w: 0.02,
+                h: 0.02,
+            }],
+            text: String::new(),
+            comment: "remember this".to_string(),
+            created: String::new(),
+        };
+        save_annotations(folder.path(), std::slice::from_ref(&note)).unwrap();
+        let loaded = load_annotations(folder.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].kind, AnnotationKind::Note);
+        assert_eq!(loaded[0].comment, "remember this");
     }
 
     #[test]
