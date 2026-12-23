@@ -517,6 +517,17 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
     if !items_dir.is_dir() {
         return Ok(());
     }
+    // Folder paths are authoritative: drop index rows whose entry folder is
+    // gone (for example after deleting a regular folder that contained entries).
+    let database = root.join(LIBRARY_DB);
+    if database.is_file() {
+        let existing = load(&database)?;
+        for item in existing.items {
+            if !item.folder.is_dir() {
+                remove_item(root, item.id, &item.key)?;
+            }
+        }
+    }
     let mut folders = Vec::new();
     collect_index_folders(&items_dir, &items_dir, 0, &mut folders);
     folders.sort();
@@ -883,9 +894,10 @@ pub struct NewItemRecord {
     pub pdf_relative_path: Option<String>,
 }
 
-/// Add index rows for entry folders that were created outside this device
-/// (for example by a sync pull) but are missing from the local database. Rows
-/// are only added, never removed, so existing metadata is preserved.
+/// Reconcile the folder tree with the local index: add rows for entry folders
+/// created outside the app (for example by a sync pull) and drop rows whose
+/// entry folder no longer exists. Rows that still have a folder are untouched,
+/// so existing metadata is preserved.
 pub fn reconcile_folder_index(root: &Path) -> Result<()> {
     rebuild_index_from_folders(root)
 }
@@ -2917,6 +2929,22 @@ Hello **world**",
                 .any(|item| item.key == key && item.title == "Notes in a folder")
         );
     }
+    #[test]
+    fn deleting_a_folder_and_reconciling_drops_nested_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let group = root.join("items").join("group");
+        fs::create_dir_all(&group).unwrap();
+        create_manual_item_in(&root, &group, "Nested").unwrap();
+        assert_eq!(load(&root.join(LIBRARY_DB)).unwrap().items.len(), 1);
+
+        fs::remove_dir_all(&group).unwrap();
+        reconcile_folder_index(&root).unwrap();
+        let library = ensure_library(&root).unwrap();
+        assert!(library.items.is_empty());
+    }
+
     fn test_record(key: &str, title: &str, tags: &[&str], doi: &str) -> NewItemRecord {
         NewItemRecord {
             key: key.to_string(),
