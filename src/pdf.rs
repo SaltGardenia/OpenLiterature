@@ -359,6 +359,207 @@ fn estimate_advance(text: &str, size: f32) -> f32 {
     advance.max(size * 0.25)
 }
 
+/// Number of pages in a PDF.
+pub fn page_count(pdf_path: &Path) -> Result<usize> {
+    let data = fs::read(pdf_path).with_context(|| format!("reading {}", pdf_path.display()))?;
+    let pdf = Pdf::new(data).map_err(|error| anyhow!("could not parse PDF: {error}"))?;
+    Ok(pdf.pages().len())
+}
+
+/// Group normalized word boxes into reading-order lines with their height.
+pub fn page_lines(words: &[TextWord]) -> Vec<(String, f32)> {
+    let mut sorted: Vec<&TextWord> = words
+        .iter()
+        .filter(|word| word.x + word.w < 0.985 && !(word.x < 0.06 && word.w < 0.12))
+        .collect();
+    sorted.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut lines: Vec<(f32, f32, String)> = Vec::new();
+    for word in sorted {
+        let text = word.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(last) = lines.last_mut() {
+            let tolerance = (last.1.max(word.h) * 0.55).max(0.004);
+            if (word.y - last.0).abs() <= tolerance {
+                let separator = if last.2.chars().last().is_some_and(char::is_whitespace)
+                    || text.chars().next().is_some_and(|character| {
+                        matches!(character, ',' | '.' | ';' | ':' | ')' | ']' | '}' | '%')
+                    }) {
+                    ""
+                } else {
+                    " "
+                };
+                last.2.push_str(separator);
+                last.2.push_str(text);
+                last.1 = last.1.max(word.h);
+                continue;
+            }
+        }
+        lines.push((word.y, word.h, text.to_string()));
+    }
+    lines
+        .into_iter()
+        .map(|(_, height, text)| {
+            (
+                text.split_whitespace().collect::<Vec<_>>().join(" "),
+                height,
+            )
+        })
+        .filter(|(line, _)| !line.is_empty())
+        .collect()
+}
+
+/// Group normalized word boxes into reading-order lines.
+pub fn words_to_lines(words: &[TextWord]) -> Vec<String> {
+    page_lines(words)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// Extract one page as a text string with line breaks.
+pub fn page_text(pdf_path: &Path, page_index: usize) -> Result<String> {
+    let words = extract_text(pdf_path, page_index)?;
+    Ok(words_to_lines(&words).join("\n"))
+}
+
+/// Whether the first page carries a real text layer. Scanned PDFs return
+/// almost no glyphs.
+pub fn has_text_layer(pdf_path: &Path) -> bool {
+    extract_text(pdf_path, 0)
+        .map(|words| {
+            words
+                .iter()
+                .map(|word| word.text.chars().count())
+                .sum::<usize>()
+                > 32
+        })
+        .unwrap_or(false)
+}
+
+/// Find the words that make up a quote on one page. The match ignores
+/// whitespace differences and returns an empty list when the quote is absent.
+pub fn find_quote(pdf_path: &Path, page_index: usize, quote: &str) -> Result<Vec<TextWord>> {
+    let words = extract_text(pdf_path, page_index)?;
+    let needle: String = quote
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut haystack = String::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(words.len());
+    for word in &words {
+        let normalized: String = word
+            .text
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let start = haystack.len();
+        haystack.push_str(&normalized);
+        spans.push((start, haystack.len()));
+    }
+    let Some(position) = haystack.find(&needle) else {
+        return Ok(Vec::new());
+    };
+    let end = position + needle.len();
+    Ok(words
+        .into_iter()
+        .zip(spans)
+        .filter(|(_, (start, stop))| *stop > position && *start < end)
+        .map(|(word, _)| word)
+        .collect())
+}
+
+/// Bounding box (normalized) that covers a set of words on one page.
+pub fn words_bounds(words: &[TextWord]) -> Option<(f32, f32, f32, f32)> {
+    let first = words.first()?;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x + first.w;
+    let mut max_y = first.y + first.h;
+    for word in words.iter().skip(1) {
+        min_x = min_x.min(word.x);
+        min_y = min_y.min(word.y);
+        max_x = max_x.max(word.x + word.w);
+        max_y = max_y.max(word.y + word.h);
+    }
+    Some((
+        min_x.clamp(0.0, 1.0),
+        min_y.clamp(0.0, 1.0),
+        (max_x - min_x).clamp(0.0, 1.0),
+        (max_y - min_y).clamp(0.0, 1.0),
+    ))
+}
+
+/// Extract a page range as Markdown-ish text. Headings are guessed from the
+/// line's font height relative to the page median.
+pub fn page_markdown(pdf_path: &Path, page_index: usize) -> Result<String> {
+    let words = extract_text(pdf_path, page_index)?;
+    if words.is_empty() {
+        return Ok(String::new());
+    }
+    let mut heights: Vec<f32> = words.iter().map(|word| word.h).collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = heights
+        .get(heights.len() / 2)
+        .copied()
+        .unwrap_or(0.01)
+        .max(0.001);
+    let mut sorted: Vec<&TextWord> = words
+        .iter()
+        .filter(|word| word.x + word.w < 0.985 && !(word.x < 0.06 && word.w < 0.12))
+        .collect();
+    sorted.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut lines: Vec<(f32, f32, String)> = Vec::new();
+    for word in &sorted {
+        let text = word.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let height = word.h;
+        if let Some(last) = lines.last_mut() {
+            let tolerance = (height * 0.55).max(0.004);
+            if (word.y - last.0).abs() <= tolerance {
+                last.2.push(' ');
+                last.2.push_str(text);
+                last.1 = last.1.max(height);
+                continue;
+            }
+        }
+        lines.push((word.y, height, text.to_string()));
+    }
+    let mut output = String::new();
+    for (_, height, mut line) in lines {
+        line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        let heading = height > median * 1.55
+            && line.chars().count() < 100
+            && line.chars().any(|character| character.is_alphabetic())
+            && !line.chars().all(|character| character.is_ascii_digit());
+        if heading {
+            output.push_str("## ");
+        }
+        output.push_str(&line);
+        output.push_str("\n\n");
+    }
+    Ok(output)
+}
+
 /// Whether a visual gap between two glyphs should become a space in extracted
 /// text. Punctuation stays attached to the word it follows/opens.
 pub fn space_between(previous: char, next: char) -> bool {
@@ -525,6 +726,15 @@ pub struct Annotation {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Text covered by the annotation, when the tool could resolve it.
+    #[serde(default)]
+    pub text: String,
+    /// Free-form note attached to the annotation.
+    #[serde(default)]
+    pub comment: String,
+    /// Creation timestamp (ISO-8601 or RFC 3339), when known.
+    #[serde(default)]
+    pub created: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]

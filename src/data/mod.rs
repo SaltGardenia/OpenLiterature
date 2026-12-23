@@ -1,7 +1,9 @@
+pub mod formats;
 pub mod import;
 pub mod library_db;
 pub mod meta;
 pub mod model;
+pub mod zotero;
 
 use std::path::Path;
 
@@ -66,6 +68,7 @@ pub fn empty_library(root: &Path) -> Library {
         items: Vec::new(),
         collections: Vec::new(),
         tags: Vec::new(),
+        projects: Vec::new(),
         source: LibrarySource::Local {
             data_dir: root.to_path_buf(),
             database: crate::config::database_path(root),

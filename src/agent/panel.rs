@@ -217,6 +217,7 @@ pub struct AgentPanel {
     next_entry_id: u64,
     last_scroll: Instant,
     pending_submit: bool,
+    pending_scheduled: Option<String>,
 }
 
 impl AgentPanel {
@@ -299,6 +300,16 @@ impl AgentPanel {
             next_entry_id: 1,
             last_scroll: Instant::now(),
             pending_submit: false,
+            pending_scheduled: None,
+        }
+    }
+
+    /// Queue a prompt produced by the scheduler. It is submitted on the next
+    /// render that finds the panel idle.
+    pub fn queue_scheduled(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if self.pending_scheduled.is_none() {
+            self.pending_scheduled = Some(prompt);
+            cx.notify();
         }
     }
 
@@ -3718,6 +3729,13 @@ impl AgentPanel {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.running {
+            if let Some(prompt) = self.pending_scheduled.take() {
+                self.input
+                    .update(cx, |input, cx| input.set_value(prompt, window, cx));
+                self.pending_submit = true;
+            }
+        }
         if self.pending_submit {
             self.pending_submit = false;
             self.submit(window, cx);

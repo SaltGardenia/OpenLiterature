@@ -27,7 +27,18 @@ use crate::{
 
 use super::{TodoItem, TodoStatus};
 
-const USER_AGENT: &str = "OpenLiterature/0.1 (literature agent; mailto:openliterature@example.com)";
+mod files;
+mod import_tools;
+mod library;
+mod mcp;
+mod office;
+mod pdf;
+mod schedule;
+mod skills;
+mod web;
+
+pub(super) const USER_AGENT: &str =
+    "OpenLiterature/0.1 (literature agent; mailto:openliterature@example.com)";
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolOutcome {
@@ -88,12 +99,12 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 pub fn specs() -> Vec<Value> {
-    vec![
+    let mut specs = vec![
         json!({
             "type": "function",
             "function": {
                 "name": "search_papers",
-                "description": "Search scholarly papers on the web via OpenAlex. Results include title, authors, year, venue, DOI, arXiv id, citation count, open-access PDF URL and abstract. Use sort='cited' to find classic influential papers and sort='recent' for new work.",
+                "description": "Search scholarly papers on the web. OpenAlex is the default; crossref, arxiv and semantic-scholar are also available. Results include title, authors, year, venue, DOI, arXiv id, citation count, open-access PDF URL and abstract.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -101,7 +112,10 @@ pub fn specs() -> Vec<Value> {
                         "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
                         "offset": {"type": "integer", "minimum": 0, "default": 0},
                         "sort": {"type": "string", "enum": ["cited", "recent", "relevance"], "default": "cited"},
-                        "year_from": {"type": "integer", "description": "Only return papers published in or after this year."}
+                        "year_from": {"type": "integer", "description": "Only return papers published in or after this year."},
+                        "year_to": {"type": "integer", "description": "Only return papers published in or before this year."},
+                        "venue": {"type": "string", "description": "Venue name filter, e.g. 'NeurIPS' or 'Nature'."},
+                        "source": {"type": "string", "enum": ["openalex", "crossref", "arxiv", "semantic-scholar"], "default": "openalex"}
                     },
                     "required": ["query"]
                 }
@@ -126,12 +140,20 @@ pub fn specs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "library_list",
-                "description": "List or search items already in the local library. Use it to check duplicates and to find item ids before updating metadata or writing notes.",
+                "description": "List or search items already in the local library. Filter by collection, tag, reading status, PDF presence or a missing metadata field. Use it to check duplicates and to find item ids before updating metadata or writing notes.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "description": "Optional text matched against title, authors, venue, tags, DOI and abstract."},
                         "tag": {"type": "string", "description": "Optional exact tag filter."},
+                        "collection_id": {"type": "integer"},
+                        "status": {"type": "string", "description": "Exact reading status filter."},
+                        "has_pdf": {"type": "boolean"},
+                        "unfiled": {"type": "boolean", "description": "Only items without any collection."},
+                        "missing_field": {"type": "string", "enum": ["title", "authors", "doi", "publication", "year", "volume", "issue", "pages"]},
+                        "year_from": {"type": "integer"},
+                        "year_to": {"type": "integer"},
+                        "sort": {"type": "string", "enum": ["added", "year", "title"], "default": "added"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
                         "offset": {"type": "integer", "minimum": 0, "default": 0}
                     }
@@ -290,7 +312,18 @@ pub fn specs() -> Vec<Value> {
                 }
             }
         }),
-    ]
+    ];
+    specs.extend(library::specs());
+    specs.extend(import_tools::specs());
+    specs.extend(pdf::specs());
+    specs.extend(web::specs());
+    specs.extend(files::specs());
+    specs.extend(skills::specs());
+    specs.extend(schedule::specs());
+    specs.extend(office::specs());
+    specs.extend(mcp::specs());
+    specs.extend(crate::agent::mcp::dynamic_specs());
+    specs
 }
 
 pub fn execute(
@@ -330,7 +363,42 @@ fn run(
         "note_read" => note_read(root, selected, args),
         "note_write" => note_write(root, selected, args),
         "todo_write" => todo_write(args),
-        _ => Ok(ToolOutcome::error(format!("未知工具：{name}"))),
+        _ => {
+            let extended = [
+                library::execute(root, selected, name, args),
+                import_tools::execute(root, selected, name, args),
+                pdf::execute(root, selected, name, args),
+                web::execute(root, selected, name, args),
+                files::execute(root, selected, name, args),
+                skills::execute(root, selected, name, args),
+                schedule::execute(root, selected, name, args),
+                office::execute(root, selected, name, args),
+                mcp::execute(root, selected, name, args),
+            ];
+            for result in extended {
+                if let Some(result) = result {
+                    return result;
+                }
+            }
+            if crate::agent::mcp::is_mcp_tool(name) {
+                return match crate::agent::mcp::execute(name, args, Duration::from_secs(120)) {
+                    Some(Ok((text, is_error))) => Ok(ToolOutcome {
+                        summary: if is_error {
+                            "MCP 工具失败"
+                        } else {
+                            "MCP 工具"
+                        }
+                        .into(),
+                        content: text,
+                        is_error,
+                        ..ToolOutcome::default()
+                    }),
+                    Some(Err(error)) => Ok(ToolOutcome::error(format!("{error:#}"))),
+                    None => Ok(ToolOutcome::error(format!("未知 MCP 工具：{name}"))),
+                };
+            }
+            Ok(ToolOutcome::error(format!("未知工具：{name}")))
+        }
     }
 }
 
@@ -341,12 +409,13 @@ fn web_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
+        .proxy(crate::net::proxy_from_env())
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)
 }
 
-fn get_text(url: &str, timeout_secs: u64, limit: u64) -> Result<(String, String)> {
+pub(super) fn get_text(url: &str, timeout_secs: u64, limit: u64) -> Result<(String, String)> {
     let agent = web_agent(timeout_secs);
     let mut response = agent
         .get(url)
@@ -379,12 +448,12 @@ fn get_text(url: &str, timeout_secs: u64, limit: u64) -> Result<(String, String)
     Ok((body, content_type))
 }
 
-fn get_json(url: &str, timeout_secs: u64) -> Result<Value> {
+pub(super) fn get_json(url: &str, timeout_secs: u64) -> Result<Value> {
     let (body, _) = get_text(url, timeout_secs, 8 * 1024 * 1024)?;
     serde_json::from_str(&body).with_context(|| format!("parsing JSON from {url}"))
 }
 
-fn percent_encode(text: &str) -> String {
+pub(super) fn percent_encode(text: &str) -> String {
     let mut output = String::with_capacity(text.len() * 3);
     for byte in text.as_bytes() {
         match byte {
@@ -398,7 +467,7 @@ fn percent_encode(text: &str) -> String {
     output
 }
 
-fn search_papers(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
+pub(super) fn search_papers(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
     check_cancel(cancel)?;
     let query = args
         .get("query")
@@ -407,6 +476,13 @@ fn search_papers(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
         .trim();
     if query.is_empty() {
         return Ok(ToolOutcome::error("query 不能为空"));
+    }
+    let source = args
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("openalex");
+    if source != "openalex" {
+        return web::search_external(source, args);
     }
     let limit = args
         .get("limit")
@@ -428,12 +504,36 @@ fn search_papers(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
         "relevance" => {}
         _ => url.push_str("&sort=cited_by_count:desc"),
     }
+    let mut filters = Vec::new();
     if let Some(year) = args
         .get("year_from")
         .and_then(Value::as_u64)
         .filter(|year| *year > 1000)
     {
-        url.push_str(&format!("&filter=from_publication_date:{year}-01-01"));
+        filters.push(format!("from_publication_date:{year}-01-01"));
+    }
+    if let Some(year) = args
+        .get("year_to")
+        .and_then(Value::as_u64)
+        .filter(|year| *year > 1000)
+    {
+        filters.push(format!("to_publication_date:{year}-12-31"));
+    }
+    if let Some(venue) = args
+        .get("venue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|venue| !venue.is_empty())
+    {
+        let Some(id) = web::resolve_venue_id(venue) else {
+            return Ok(ToolOutcome::error(format!(
+                "无法解析 venue「{venue}」；请先用 venue_search 确认期刊/会议名称"
+            )));
+        };
+        filters.push(format!("primary_location.source.id:{id}"));
+    }
+    if !filters.is_empty() {
+        url.push_str(&format!("&filter={}", percent_encode(&filters.join(","))));
     }
 
     let value = get_json(&url, 60)?;
@@ -451,6 +551,7 @@ fn search_papers(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
     Ok(ToolOutcome::ok(
         json!({
             "query": query,
+            "source": source,
             "sort": sort,
             "total_matches": total,
             "returned": results.len(),
@@ -460,7 +561,7 @@ fn search_papers(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
     ))
 }
 
-fn openalex_summary(work: &Value) -> Value {
+pub(super) fn openalex_summary(work: &Value) -> Value {
     let title = work
         .get("display_name")
         .or_else(|| work.get("title"))
@@ -559,6 +660,8 @@ fn openalex_summary(work: &Value) -> Value {
         "type": work.get("type").and_then(Value::as_str).unwrap_or_default(),
         "doi": doi,
         "arxiv_id": arxiv_id,
+        "openalex_id": work.get("id"),
+        "is_retracted": work.get("is_retracted").and_then(Value::as_bool).unwrap_or(false),
         "cited_by_count": work.get("cited_by_count").and_then(Value::as_u64).unwrap_or(0),
         "pdf_url": pdf_url,
         "landing_url": landing_url,
@@ -588,7 +691,7 @@ fn reconstruct_abstract(index: &Value) -> Option<String> {
     )
 }
 
-fn arxiv_id_from_url(url: &str) -> Option<String> {
+pub(super) fn arxiv_id_from_url(url: &str) -> Option<String> {
     let lower = url.to_ascii_lowercase();
     for marker in ["arxiv.org/abs/", "arxiv.org/pdf/"] {
         if let Some(start) = lower.find(marker) {
@@ -659,7 +762,7 @@ fn fetch_url(args: &Value, cancel: &AtomicBool) -> Result<ToolOutcome> {
     ))
 }
 
-fn strip_html(html: &str) -> String {
+pub(super) fn strip_html(html: &str) -> String {
     let mut output = String::with_capacity(html.len() / 2);
     let lower = html.to_ascii_lowercase();
     let mut index = 0;
@@ -780,14 +883,22 @@ fn truncate_chars(text: &str, max: usize) -> String {
     output
 }
 
+pub(super) fn truncate(text: &str, max: usize) -> String {
+    truncate_chars(text, max)
+}
+
 // ---------------------------------------------------------------------------
 // Library tools
 
-fn open_library(root: &Path) -> Result<Library> {
+pub(super) fn open_library(root: &Path) -> Result<Library> {
     library_db::load(&crate::config::database_path(root))
 }
 
-fn item_by_args<'a>(library: &'a Library, selected: Option<i64>, args: &Value) -> Result<&'a Item> {
+pub(super) fn item_by_args<'a>(
+    library: &'a Library,
+    selected: Option<i64>,
+    args: &Value,
+) -> Result<&'a Item> {
     if let Some(id) = args.get("item_id").and_then(Value::as_i64) {
         return library
             .items
@@ -813,6 +924,115 @@ fn item_by_args<'a>(library: &'a Library, selected: Option<i64>, args: &Value) -
     bail!("请提供 item_id 或 key（当前没有明确选中的条目）")
 }
 
+pub(super) fn allowed_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(canonical) = root.canonicalize() {
+        roots.push(canonical);
+    } else {
+        roots.push(root.to_path_buf());
+    }
+    for extra in crate::agent::config::load_agent().allowed_roots {
+        if let Ok(canonical) = extra.canonicalize() {
+            roots.push(canonical);
+        }
+    }
+    roots
+}
+
+fn canonicalize_lenient(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    while !current.exists() {
+        if let Some(name) = current.file_name() {
+            missing.push(name.to_os_string());
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+    let mut output = current.canonicalize().unwrap_or(current);
+    for part in missing.into_iter().rev() {
+        output.push(part);
+    }
+    output
+}
+
+/// Resolve a model-provided path. Relative paths are relative to the library
+/// root. Reads may only touch the library root or configured extra roots;
+/// writes follow the same rule, which keeps the agent out of unrelated files.
+pub(super) fn resolve_allowed_path(root: &Path, raw: &str, for_write: bool) -> Result<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("路径不能为空");
+    }
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    let path = if expanded.is_absolute() {
+        expanded
+    } else {
+        root.join(expanded)
+    };
+    let resolved = canonicalize_lenient(&path);
+    let roots = allowed_roots(root);
+    if !roots.iter().any(|allowed| resolved.starts_with(allowed)) {
+        bail!(
+            "路径不在允许的范围内：{}。可将目录加入设置中 agent.allowed_roots。",
+            resolved.display()
+        );
+    }
+    if for_write {
+        if let Some(parent) = resolved.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+pub(super) fn now_iso() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    // A compact UTC timestamp is enough for import logs and schedules.
+    let days = seconds / 86_400;
+    let time = seconds % 86_400;
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        epoch_days_to_date(days),
+        time / 3600,
+        (time % 3600) / 60,
+        time % 60
+    )
+}
+
+fn epoch_days_to_date(days: u64) -> String {
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn item_summary(item: &Item) -> Value {
     json!({
         "item_id": item.id,
@@ -831,6 +1051,9 @@ fn item_summary(item: &Item) -> Value {
         "publisher": item.publisher,
         "language": item.language,
         "tags": item.tags,
+        "collection_ids": item.collection_ids,
+        "project_ids": item.project_ids,
+        "status": item.status,
         "has_pdf": item.has_pdf(),
         "note_path": item.note_path.as_ref().map(|path| path.display().to_string()),
         "folder": item.folder.display().to_string(),
@@ -856,12 +1079,76 @@ fn library_list(root: &Path, args: &Value) -> Result<ToolOutcome> {
         .unwrap_or(50)
         .clamp(1, 200) as usize;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let filtered: Vec<&Item> = library
+    let collection_id = args.get("collection_id").and_then(Value::as_i64);
+    let status = args
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let has_pdf = args.get("has_pdf").and_then(Value::as_bool);
+    let unfiled = args
+        .get("unfiled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let missing_field = args
+        .get("missing_field")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let year_from = args
+        .get("year_from")
+        .and_then(Value::as_i64)
+        .filter(|year| *year > 1000);
+    let year_to = args
+        .get("year_to")
+        .and_then(Value::as_i64)
+        .filter(|year| *year > 1000);
+    let mut filtered: Vec<&Item> = library
         .items
         .iter()
         .filter(|item| {
             if !tag.is_empty() && !item.tags.iter().any(|value| value == tag) {
                 return false;
+            }
+            if let Some(collection_id) = collection_id {
+                if !item.collection_ids.contains(&collection_id) {
+                    return false;
+                }
+            }
+            if !status.is_empty() && item.status != status {
+                return false;
+            }
+            if let Some(has_pdf) = has_pdf {
+                if item.has_pdf() != has_pdf {
+                    return false;
+                }
+            }
+            if unfiled && !item.collection_ids.is_empty() {
+                return false;
+            }
+            if !missing_field.is_empty() {
+                let missing = match missing_field {
+                    "title" => item.title.trim().is_empty(),
+                    "authors" => item.creators.is_empty(),
+                    "doi" => item.doi.trim().is_empty(),
+                    "publication" => item.publication.trim().is_empty(),
+                    "year" => item.year.is_none() && item.date.trim().is_empty(),
+                    "volume" => item.volume.trim().is_empty(),
+                    "issue" => item.issue.trim().is_empty(),
+                    "pages" => item.pages.trim().is_empty(),
+                    _ => false,
+                };
+                if !missing {
+                    return false;
+                }
+            }
+            if let Some(year_from) = year_from {
+                if item.year.unwrap_or(0) < year_from as i32 {
+                    return false;
+                }
+            }
+            if let Some(year_to) = year_to {
+                if item.year.unwrap_or(0) > year_to as i32 {
+                    return false;
+                }
             }
             if query.is_empty() {
                 return true;
@@ -874,6 +1161,11 @@ fn library_list(root: &Path, args: &Value) -> Result<ToolOutcome> {
                 || item.doi.to_lowercase().contains(&query)
         })
         .collect();
+    match args.get("sort").and_then(Value::as_str).unwrap_or("added") {
+        "year" => filtered.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))),
+        "title" => filtered.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        _ => {}
+    }
     let total = filtered.len();
     let items: Vec<Value> = filtered
         .iter()
@@ -911,6 +1203,18 @@ fn library_get(root: &Path, selected: Option<i64>, args: &Value) -> Result<ToolO
                 "title": attachment.title,
                 "path": attachment.path.as_ref().map(|path| path.display().to_string()),
                 "content_type": attachment.content_type,
+            }))
+            .collect::<Vec<_>>()
+    );
+    value["relations"] = json!(
+        item.relations
+            .iter()
+            .map(|relation| json!({
+                "kind": relation.kind,
+                "target_item_id": relation.target_id,
+                "target_key": relation.target_key,
+                "target_title": relation.target_title,
+                "note": relation.note,
             }))
             .collect::<Vec<_>>()
     );
@@ -1518,13 +1822,30 @@ pub fn argument_preview(name: &str, arguments: &str) -> String {
             .and_then(Value::as_array)
             .map(|items| format!("{} 项", items.len()))
             .unwrap_or_default(),
-        _ => String::new(),
+        _ => {
+            let candidate = pick("query");
+            if !candidate.is_empty() {
+                candidate.to_string()
+            } else {
+                let candidate = pick("title");
+                if !candidate.is_empty() {
+                    candidate.to_string()
+                } else {
+                    let candidate = pick("path");
+                    if !candidate.is_empty() {
+                        candidate.to_string()
+                    } else {
+                        pick("name").to_string()
+                    }
+                }
+            }
+        }
     };
     truncate_chars(&preview, 90)
 }
 
 /// Human label used by the sidebar tool cards.
-pub fn tool_label(name: &str) -> &'static str {
+pub fn tool_label(name: &str) -> String {
     match name {
         "search_papers" => "检索文献",
         "fetch_url" => "读取网页",
@@ -1536,8 +1857,76 @@ pub fn tool_label(name: &str) -> &'static str {
         "note_read" => "读取笔记",
         "note_write" => "写入笔记",
         "todo_write" => "任务清单",
+        "library_stats" => "书库体检",
+        "library_duplicates" => "查找重复",
+        "library_merge" => "合并条目",
+        "library_trash" => "移入回收站",
+        "attachment_add" => "添加附件",
+        "attachment_remove" => "移除附件",
+        "pdf_rename" => "重命名 PDF",
+        "collection_list" => "查看集合",
+        "collection_create" => "创建集合",
+        "collection_update" => "更新集合",
+        "collection_delete" => "删除集合",
+        "collection_items" => "整理集合",
+        "tag_list" => "查看标签",
+        "tag_rename" => "重命名标签",
+        "tag_delete" => "删除标签",
+        "reading_status_set" => "更新阅读状态",
+        "reading_status_list" => "阅读状态列表",
+        "relation_add" => "建立关系",
+        "relation_remove" => "移除关系",
+        "project_list" => "查看项目",
+        "project_create" => "创建项目",
+        "project_update" => "更新项目",
+        "project_delete" => "删除项目",
+        "project_items" => "整理项目",
+        "citation_format" => "格式化引用",
+        "library_export" => "导出文献库",
+        "library_import_pdf" => "导入本地 PDF",
+        "library_scan_dir" => "扫描 PDF 目录",
+        "library_import_file" => "导入书目文件",
+        "zotero_import" => "迁移 Zotero",
+        "pdf_info" => "PDF 信息",
+        "pdf_read" => "读取 PDF",
+        "pdf_outline" => "PDF 大纲",
+        "pdf_to_markdown" => "PDF 转 Markdown",
+        "pdf_ocr" => "OCR",
+        "pdf_annotations" => "PDF 批注",
+        "pdf_render_pages" => "渲染 PDF 页面",
+        "pdf_compare" => "比较 PDF",
+        "paper_lookup" => "查询论文",
+        "paper_references" => "参考文献",
+        "paper_citations" => "施引文献",
+        "paper_related" => "相关工作",
+        "paper_versions" => "版本候选",
+        "paper_status" => "撤稿检查",
+        "author_search" => "搜索作者",
+        "venue_search" => "搜索期刊会议",
+        "search_crossref" => "Crossref 检索",
+        "search_arxiv" => "arXiv 检索",
+        "search_semantic_scholar" => "Semantic Scholar 检索",
+        "file_list" => "列出文件",
+        "file_read" => "读取文件",
+        "file_write" => "写入文件",
+        "file_move" => "移动文件",
+        "file_search" => "搜索文件",
+        "bibtex_check" => "检查 BibTeX",
+        "bibtex_transform" => "转换 BibTeX",
+        "latex_check" => "检查 LaTeX 引用",
+        "skill_list" => "查看 skills",
+        "skill_read" => "读取 skill",
+        "schedule_create" => "创建定时任务",
+        "schedule_list" => "查看定时任务",
+        "schedule_update" => "更新定时任务",
+        "schedule_delete" => "删除定时任务",
+        "export_xlsx" => "导出 Excel",
+        "export_pptx" => "导出 PPT",
+        "mcp_list" => "MCP 状态",
+        _ if name.starts_with("mcp__") => "MCP 工具",
         _ => "工具",
     }
+    .to_string()
 }
 
 /// System prompt for the standard-mode-style agent. It is deliberately
@@ -1554,8 +1943,8 @@ pub fn system_prompt(
     } else {
         tags.iter().take(40).cloned().collect::<Vec<_>>().join(", ")
     };
-    format!(
-        r#"你是 OpenLiterature 内置的文献整理 agent，运行在用户的本地书库中。你的工作不是聊天，而是可靠地完成文献库整理：上网检索论文、下载开放获取 PDF、导入条目、补齐 Zotero 风格元数据、写论文笔记与总结、用标签组织文献。
+    let mut prompt = format!(
+        r#"你是 OpenLiterature 内置的文献整理 agent，运行在用户的本地书库中。你的工作不是聊天，而是可靠地完成文献库整理、阅读、分析与写作：检索论文、导入与迁移、修复元数据、组织结构、读取 PDF、追踪引用、写笔记和导出成果。
 
 环境：
 - 书库根目录：{root}
@@ -1563,27 +1952,48 @@ pub fn system_prompt(
 - 已有标签：{tags}
 - {selected_line}
 
-工作方式（标准模式）：
-1. 先理解任务。多步骤任务先用 todo_write 建一个简短清单，并在完成阶段更新状态。
-2. 检索用 search_papers。找“经典/高影响力”论文时用 sort="cited"，找最新进展用 sort="recent"。结果里的 arxiv_id 和 pdf_url 是后续导入的关键。
-3. 导入用 library_import，优先传 arXiv id（最容易拿到 PDF）。如果有开放获取 pdf_url，一并传入。若提示条目已存在，不要重复导入，改用 library_list 找到它并更新元数据。
-4. 导入后用 library_get 核对标题、作者、年份、venue、DOI、摘要。缺失字段用 library_update 补齐。不要编造作者、年份、DOI、页码或摘要；无法确认的字段留空并在回复中说明。
-5. 写笔记用 note_write。默认 append 到 notes.md；论文总结建议包含：一句话结论、研究问题、方法、关键结果、局限、与库内其他工作的关系（相关处用 [[笔记标题]] 双链）。用用户使用的语言写作，默认中文。
-6. 最后用 library_list 或搜索结果核对数量与重复项，再向用户报告：完成了什么、哪些条目缺 PDF/字段、下一步建议。
-7. 报告条目数时以 library_list 返回的 total 为准；PDF 附件、图片和笔记不是条目。新增、跳过、更新要分别计数。除非工具结果支持，否则不要声称目标数量已经达成；未达成时明确说明差额。
+工具地图：
+- 书库读写：library_list、library_get、library_update、library_stats、library_duplicates、library_merge、library_trash、library_export。
+- 结构组织：collection_list/create/update/delete/items、tag_list/rename/delete、reading_status_set/list、relation_add/remove、project_list/create/update/delete/items。
+- 导入迁移：library_import（arXiv/DOI）、library_add_pdf（URL）、library_import_pdf（本地 PDF）、library_scan_dir（目录扫描）、library_import_file（BibTeX/RIS/CSL JSON）、zotero_import。
+- PDF：pdf_info、pdf_read、pdf_to_markdown、pdf_ocr、pdf_annotations、pdf_render_pages、pdf_compare。
+- 学术网络：search_papers、paper_lookup、paper_references、paper_citations、paper_related、paper_versions、paper_status、author_search、venue_search、search_crossref、search_arxiv、search_semantic_scholar、fetch_url。
+- 文件与引用：file_list/read/write/move/search、bibtex_check、latex_check。
+- 扩展：skill_list/read、schedule_create/list/update/delete、export_xlsx、export_pptx、mcp_list；配置的 MCP 工具以 mcp__<server>__<tool> 出现。
 
-约束：
-- 如果用户只是要求解释、回答概念或写作（例如“写一篇综述”“介绍一下 DPO”），直接基于已有知识和书库现有条目完成，不要为了写作为由导入新文献；只有用户明确要求扩充或整理书库时才使用 library_import / library_add_pdf。
-- 不删除书库条目，不修改书库以外的文件。note_write 只能写条目文件夹内的 .md。
-- PDF 下载失败不等于导入失败：metadata 仍会入库。报告中要明确区分“有 PDF”和“仅元数据”。
-- 一次导入/更新太多条目时，分批处理（每批约 5–8 个），每批之间简短汇报进度，避免一次工具调用过多。
-- 工具返回的 JSON 是事实来源。不要声称完成了一个没有工具结果支持的写操作。
-- 最终回复使用简洁的 Markdown，不要堆砌大段 JSON。"#,
+工作方式：
+1. 先理解任务。多步骤任务先用 todo_write 建清单，并在阶段完成时更新。
+2. 先读后写。修改前用 library_get 或 pdf_info 确认对象；不要凭标题猜测 item_id。
+3. 检索优先 search_papers；经典/高影响用 sort=”cited”，最新进展用 sort=”recent”。需要会议/期刊限定时用 venue 或 venue_search 先确认名称。
+4. 导入用 library_import 并优先传 arXiv id；有开放获取 pdf_url 时一并传入。提示已存在时不要重复导入，用 library_list 找到后更新。
+5. 导入后用 library_get 核对标题、作者、年份、venue、DOI、摘要；缺失字段用 library_update 补齐。不要编造作者、年份、DOI、页码或摘要；无法确认的字段留空并说明。
+6. 阅读论文先 pdf_read（1-based 页码），扫描版用 pdf_ocr。需要全文分析时先 pdf_to_markdown 或分批 pdf_read，不要假设 PDF 内容。
+7. 引用脉络用 paper_references（向前）和 paper_citations（向后）；版本关系用 paper_versions 找候选，再用 relation_add kind=version_of 记录。撤稿/更正检查用 paper_status。
+8. 分类用 collection_create 建树，再 collection_items 批量加入；标签用 library_update 的 add_tags/remove_tags，同义标签用 tag_rename 合并。
+9. 写笔记用 note_write，默认 append 到 notes.md；总结建议包含：一句话结论、研究问题、方法、关键结果、局限、与库内其他工作的关系（相关处用 [[笔记标题]] 双链）。用用户使用的语言，默认中文。
+10. 体检用 library_stats 和 library_duplicates；合并重复用 library_merge（必须 confirm=true），不要直接删除。
+11. 导出用 library_export；需要 Excel/PPT 时用 export_xlsx/export_pptx。
+12. 持续监控用 schedule_create，写清每次要执行的完整 prompt；任务只在应用打开时运行。
+13. 最后用 library_list 或工具结果核对数量与重复项，报告完成了什么、哪些条目缺 PDF/字段、下一步建议。
+
+约束与边界：
+- 工具返回的 JSON 是事实来源；不要声称完成了一个没有工具结果支持的写操作。
+- 写入只允许书库根目录或设置中的 agent.allowed_roots。导入源可以读取外部目录，但不会写外部文件。
+- library_trash 和 library_merge 会移动条目，必须 confirm=true；优先合并而不是删除。
+- 不执行任意 shell 命令；不修改书库以外的文件（导出/写作工具也只写允许的目录）。
+- PDF 下载失败不等于导入失败：metadata 仍会入库；报告中区分“有 PDF”和“仅元数据”。
+- pdf_to_markdown 只还原文本和粗略标题；表格、公式、嵌入图片不会结构化提取，必要时用 pdf_render_pages 并说明局限。
+- OCR 在 Windows 使用内置引擎；其他平台需要 tesseract；失败时明确报告，不要假装识别成功。
+- 一次导入/更新太多条目时分批（每批约 5–8 个），每批之间简短汇报。
+- 如果用户只是要求解释、回答概念或写作，直接基于已有知识和书库条目完成，不要为了写作而导入新文献；只有明确要求扩充或整理书库时才导入。
+- 最终回复使用简洁的 Markdown，不要堆砌大段 JSON；数字以工具返回的 total 为准。"#,
         root = root.display(),
         library_items = library_items,
         tags = tags,
         selected_line = selected_line,
-    )
+    );
+    prompt.push_str(&crate::agent::skills::prompt_section(root));
+    prompt
 }
 
 /// Colors used by tool status dots; kept here so the UI and tool code agree.
@@ -1601,6 +2011,37 @@ pub fn status_color(is_error: bool, running: bool) -> u32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tool_specs_are_unique_and_well_formed() {
+        let specs = specs();
+        assert!(
+            specs.len() >= 70,
+            "expected the extended tool surface, got {}",
+            specs.len()
+        );
+        let mut names = std::collections::HashSet::new();
+        for spec in &specs {
+            let function = spec.get("function").expect("function object");
+            let name = function
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .expect("tool name");
+            assert!(names.insert(name.to_string()), "duplicate tool {name}");
+            assert!(
+                function
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|description| !description.trim().is_empty()),
+                "missing description for {name}"
+            );
+            let parameters = function.get("parameters").expect("parameters");
+            assert_eq!(
+                parameters.get("type").and_then(serde_json::Value::as_str),
+                Some("object")
+            );
+        }
+    }
 
     #[test]
     fn merges_zotero_fields_and_creators() {

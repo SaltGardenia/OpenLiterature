@@ -9,6 +9,7 @@ mod assets;
 mod config;
 mod data;
 mod i18n;
+mod net;
 mod pdf;
 mod pdf_ocr;
 mod theme;

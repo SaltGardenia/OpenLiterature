@@ -24,6 +24,7 @@ pub struct Stats {
     pub tags: usize,
     pub with_pdf: usize,
     pub unfiled: usize,
+    pub projects: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -31,8 +32,32 @@ pub struct Library {
     pub items: Vec<Item>,
     pub collections: Vec<Collection>,
     pub tags: Vec<TagCount>,
+    pub projects: Vec<Project>,
     pub source: LibrarySource,
     pub stats: Stats,
+}
+
+/// A research project that groups library items independently of collections.
+#[derive(Clone, Debug, Default)]
+pub struct Project {
+    pub id: i64,
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub created: String,
+}
+
+/// A directed, typed relation between two library items. `kind` is free-form
+/// but the UI and agent use `version_of`, `preprint_of`, `cites`, `cited_by`,
+/// `related`, `code`, `dataset` and `project`.
+#[derive(Clone, Debug, Default)]
+pub struct ItemRelation {
+    pub kind: String,
+    pub target_id: i64,
+    pub target_key: String,
+    pub target_title: String,
+    pub note: String,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +155,11 @@ pub struct Item {
     pub extra: Vec<(String, String)>,
     pub tags: Vec<String>,
     pub collection_ids: Vec<i64>,
+    pub project_ids: Vec<i64>,
+    pub relations: Vec<ItemRelation>,
+    /// Reading workflow state: `to_read`, `reading`, `read`, `important` or
+    /// `archived`. Empty means unset.
+    pub status: String,
     pub attachments: Vec<Attachment>,
     pub notes: Vec<Note>,
     pub date_added: String,
@@ -475,6 +505,7 @@ impl Library {
                 .iter()
                 .filter(|item| item.collection_ids.is_empty())
                 .count(),
+            projects: self.projects.len(),
         };
         self.tags = tags;
         self.stats = stats;
@@ -830,6 +861,9 @@ mod tests {
             extra: Vec::new(),
             tags: tags.iter().map(|tag| tag.to_string()).collect(),
             collection_ids: collection_ids.to_vec(),
+            project_ids: Vec::new(),
+            relations: Vec::new(),
+            status: String::new(),
             attachments: Vec::new(),
             notes: Vec::new(),
             date_added: String::new(),
@@ -845,6 +879,7 @@ mod tests {
             items,
             collections,
             tags: Vec::new(),
+            projects: Vec::new(),
             source: LibrarySource::Local {
                 data_dir: PathBuf::new(),
                 database: PathBuf::new(),

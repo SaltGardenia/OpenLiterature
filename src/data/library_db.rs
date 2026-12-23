@@ -302,6 +302,77 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
         }
     }
 
+    let mut projects: Vec<crate::data::model::Project> = Vec::new();
+    if table_exists(&connection, "projects") {
+        let mut statement = connection.prepare(
+            "SELECT projectID, key, name, description, status, dateAdded FROM projects ORDER BY name",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(crate::data::model::Project {
+                id: row.get(0)?,
+                key: row.get(1)?,
+                name: row.get(2)?,
+                description: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                status: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                created: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            })
+        })?;
+        for row in rows {
+            projects.push(row?);
+        }
+    }
+
+    let mut statuses: HashMap<i64, String> = HashMap::new();
+    if table_exists(&connection, "itemStatus") {
+        let mut statement = connection.prepare("SELECT itemID, status FROM itemStatus")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (item_id, status) = row?;
+            if !status.trim().is_empty() {
+                statuses.insert(item_id, status);
+            }
+        }
+    }
+
+    let mut item_projects: HashMap<i64, Vec<i64>> = HashMap::new();
+    if table_exists(&connection, "projectItems") {
+        let mut statement = connection.prepare("SELECT projectID, itemID FROM projectItems")?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (project_id, item_id) = row?;
+            if items.contains_key(&item_id) {
+                item_projects.entry(item_id).or_default().push(project_id);
+            }
+        }
+    }
+
+    let mut relations: HashMap<i64, Vec<(i64, String, String)>> = HashMap::new();
+    if table_exists(&connection, "itemRelations") {
+        let mut statement = connection.prepare(
+            "SELECT itemID, targetItemID, kind, note FROM itemRelations ORDER BY kind, targetItemID",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            ))
+        })?;
+        for row in rows {
+            let (item_id, target_id, kind, note) = row?;
+            if items.contains_key(&item_id) {
+                relations
+                    .entry(item_id)
+                    .or_default()
+                    .push((target_id, kind, note));
+            }
+        }
+    }
+
     let pending_items: Vec<(i64, Item)> = items.drain().collect();
     let mut all_items: Vec<Item> = Vec::with_capacity(pending_items.len());
     for (id, mut item) in pending_items {
@@ -349,14 +420,45 @@ fn load_once(database: &Path, data_dir: &Path) -> Result<Library> {
         item.collection_ids.dedup();
         item.attachments = attachments.remove(&id).unwrap_or_default();
         item.notes = notes.remove(&id).unwrap_or_default();
+        item.status = statuses.remove(&id).unwrap_or_default();
+        item.project_ids = item_projects.remove(&id).unwrap_or_default();
+        item.project_ids.sort_unstable();
+        item.project_ids.dedup();
         all_items.push(item.finish());
     }
     all_items.sort_by(|a, b| b.date_added.cmp(&a.date_added));
+
+    // Relations are resolved after every item's metadata is loaded so the
+    // target title/key shown by the agent is accurate.
+    if !relations.is_empty() {
+        let index: HashMap<i64, (String, String)> = all_items
+            .iter()
+            .map(|item| (item.id, (item.key.clone(), item.title.clone())))
+            .collect();
+        for item in &mut all_items {
+            if let Some(list) = relations.remove(&item.id) {
+                item.relations = list
+                    .into_iter()
+                    .filter_map(|(target_id, kind, note)| {
+                        let (target_key, target_title) = index.get(&target_id)?.clone();
+                        Some(crate::data::model::ItemRelation {
+                            kind,
+                            target_id,
+                            target_key,
+                            target_title,
+                            note,
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
 
     let mut library = Library {
         items: all_items,
         collections,
         tags: Vec::new(),
+        projects,
         source: LibrarySource::Local {
             data_dir: data_dir.to_path_buf(),
             database: database.to_path_buf(),
@@ -618,6 +720,32 @@ CREATE TABLE IF NOT EXISTS itemNotes (
     parentItemID INTEGER,
     note TEXT,
     title TEXT
+);
+CREATE TABLE IF NOT EXISTS projects (
+    projectID INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    dateAdded TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS projectItems (
+    projectID INTEGER NOT NULL,
+    itemID INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (projectID, itemID)
+);
+CREATE TABLE IF NOT EXISTS itemStatus (
+    itemID INTEGER PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS itemRelations (
+    itemID INTEGER NOT NULL,
+    targetItemID INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (itemID, targetItemID, kind)
 );
 CREATE TABLE IF NOT EXISTS deletedItems (itemID INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS settings (
@@ -965,6 +1093,27 @@ fn field_or_insert(
     Ok(transaction.last_insert_rowid())
 }
 
+fn field_or_insert_connection(
+    connection: &Connection,
+    table: &str,
+    id_column: &str,
+    name_column: &str,
+    value: &str,
+) -> Result<i64> {
+    if let Ok(id) = connection.query_row(
+        &format!("SELECT {id_column} FROM {table} WHERE {name_column} = ?1"),
+        params![value],
+        |row| row.get(0),
+    ) {
+        return Ok(id);
+    }
+    connection.execute(
+        &format!("INSERT INTO {table} ({name_column}) VALUES (?1)"),
+        params![value],
+    )?;
+    Ok(connection.last_insert_rowid())
+}
+
 /// Editable metadata for an existing item.
 #[derive(Clone, Debug, Default)]
 pub struct ItemFields {
@@ -1218,6 +1367,25 @@ pub fn remove_item(root: &Path, item_id: i64, key: &str) -> Result<()> {
                 params![item_id],
             )?;
         }
+        for table in [
+            "itemStatus",
+            "projectItems",
+            "collectionItems",
+            "itemRelations",
+        ] {
+            if table_exists(&transaction, table) {
+                let _ = transaction.execute(
+                    &format!("DELETE FROM {table} WHERE itemID = ?1"),
+                    params![item_id],
+                );
+            }
+        }
+        if table_exists(&transaction, "itemRelations") {
+            let _ = transaction.execute(
+                "DELETE FROM itemRelations WHERE targetItemID = ?1",
+                params![item_id],
+            );
+        }
         transaction.execute(
             "DELETE FROM itemAttachments WHERE parentItemID = ?1",
             params![item_id],
@@ -1283,7 +1451,7 @@ pub fn remove_file_record(root: &Path, key: &str, relative: &str) -> Result<()> 
     if !database.is_file() {
         return Ok(());
     }
-    let mut connection = Connection::open(&database)
+    let connection = Connection::open(&database)
         .with_context(|| format!("opening {} for writing", database.display()))?;
     connection.execute_batch(SCHEMA)?;
     let stored = format!("items/{key}/{}", relative.replace('\\', "/"));
@@ -1295,6 +1463,835 @@ pub fn remove_file_record(root: &Path, key: &str, relative: &str) -> Result<()> 
 }
 
 /// Attach on-disk notes and arbitrary files from each item's folder.
+/// Create a collection and return its id and stable key.
+pub fn create_collection(root: &Path, name: &str, parent: Option<i64>) -> Result<(i64, String)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("集合名称不能为空"));
+    }
+    let database = root.join(LIBRARY_DB);
+    let connection = Connection::open(&database)
+        .with_context(|| format!("opening {} for writing", database.display()))?;
+    connection.execute_batch(SCHEMA)?;
+    if let Some(parent_id) = parent {
+        let exists: bool = connection
+            .query_row(
+                "SELECT 1 FROM collections WHERE collectionID = ?1",
+                params![parent_id],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !exists {
+            return Err(anyhow!("父集合不存在：{parent_id}"));
+        }
+    }
+    let base = slug_key(name);
+    let mut key = base.clone();
+    let mut counter = 2;
+    while collection_key_exists(&connection, &key) {
+        key = format!("{base}-{counter}");
+        counter += 1;
+    }
+    connection.execute(
+        "INSERT INTO collections (collectionName, parentCollectionID, key) VALUES (?1, ?2, ?3)",
+        params![name, parent, key],
+    )?;
+    let id = connection.last_insert_rowid();
+    Ok((id, key))
+}
+
+fn collection_key_exists(connection: &Connection, key: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM collections WHERE key = ?1",
+            params![key],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+
+/// Rename a collection without changing its id or children.
+pub fn rename_collection(root: &Path, id: i64, name: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("集合名称不能为空"));
+    }
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let changed = connection.execute(
+        "UPDATE collections SET collectionName = ?1 WHERE collectionID = ?2",
+        params![name, id],
+    )?;
+    if changed == 0 {
+        return Err(anyhow!("集合不存在：{id}"));
+    }
+    Ok(())
+}
+
+/// Move a collection under another collection, rejecting cycles.
+pub fn move_collection(root: &Path, id: i64, parent: Option<i64>) -> Result<()> {
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    if let Some(parent_id) = parent {
+        if parent_id == id {
+            return Err(anyhow!("不能把集合移动到自身下面"));
+        }
+        let mut current = Some(parent_id);
+        let mut guard = 0;
+        while let Some(candidate) = current {
+            if candidate == id {
+                return Err(anyhow!("不能把集合移动到自己的子集合下面"));
+            }
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            current = connection
+                .query_row(
+                    "SELECT parentCollectionID FROM collections WHERE collectionID = ?1",
+                    params![candidate],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap_or(None);
+        }
+    }
+    connection.execute(
+        "UPDATE collections SET parentCollectionID = ?1 WHERE collectionID = ?2",
+        params![parent, id],
+    )?;
+    Ok(())
+}
+
+/// Delete a collection; child collections are re-parented to its parent.
+pub fn delete_collection(root: &Path, id: i64) -> Result<()> {
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+    let parent: Option<i64> = transaction
+        .query_row(
+            "SELECT parentCollectionID FROM collections WHERE collectionID = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|_| anyhow!("集合不存在：{id}"))?;
+    transaction.execute(
+        "UPDATE collections SET parentCollectionID = ?1 WHERE parentCollectionID = ?2",
+        params![parent, id],
+    )?;
+    transaction.execute(
+        "DELETE FROM collectionItems WHERE collectionID = ?1",
+        params![id],
+    )?;
+    transaction.execute(
+        "DELETE FROM collections WHERE collectionID = ?1",
+        params![id],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Add or remove items from a collection and return the number of rows touched.
+pub fn set_collection_items(
+    root: &Path,
+    collection_id: i64,
+    item_ids: &[i64],
+    add: bool,
+) -> Result<usize> {
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT 1 FROM collections WHERE collectionID = ?1",
+            params![collection_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Err(anyhow!("集合不存在：{collection_id}"));
+    }
+    let transaction = connection.transaction()?;
+    let mut touched = 0usize;
+    for item_id in item_ids {
+        let item_exists: bool = transaction
+            .query_row(
+                "SELECT 1 FROM items WHERE itemID = ?1",
+                params![item_id],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !item_exists {
+            continue;
+        }
+        touched += if add {
+            transaction.execute(
+                "INSERT OR IGNORE INTO collectionItems (collectionID, itemID) VALUES (?1, ?2)",
+                params![collection_id, item_id],
+            )?
+        } else {
+            transaction.execute(
+                "DELETE FROM collectionItems WHERE collectionID = ?1 AND itemID = ?2",
+                params![collection_id, item_id],
+            )?
+        };
+    }
+    transaction.commit()?;
+    Ok(touched)
+}
+
+/// Rename a tag. When the target name already exists the two tags are merged.
+pub fn rename_tag(root: &Path, old: &str, new: &str) -> Result<usize> {
+    let old = old.trim();
+    let new = new.trim();
+    if old.is_empty() || new.is_empty() {
+        return Err(anyhow!("标签名不能为空"));
+    }
+    if old == new {
+        return Ok(0);
+    }
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let old_id: i64 = connection
+        .query_row(
+            "SELECT tagID FROM tags WHERE name = ?1",
+            params![old],
+            |row| row.get(0),
+        )
+        .map_err(|_| anyhow!("标签不存在：{old}"))?;
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+        params![new],
+    )?;
+    let new_id: i64 = transaction.query_row(
+        "SELECT tagID FROM tags WHERE name = ?1",
+        params![new],
+        |row| row.get(0),
+    )?;
+    let affected: usize = transaction.query_row(
+        "SELECT COUNT(DISTINCT itemID) FROM itemTags WHERE tagID = ?1",
+        params![old_id],
+        |row| row.get::<_, i64>(0).map(|value| value as usize),
+    )?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO itemTags (itemID, tagID, type)
+         SELECT itemID, ?1, type FROM itemTags WHERE tagID = ?2",
+        params![new_id, old_id],
+    )?;
+    transaction.execute("DELETE FROM itemTags WHERE tagID = ?1", params![old_id])?;
+    transaction.execute("DELETE FROM tags WHERE tagID = ?1", params![old_id])?;
+    transaction.execute(
+        "DELETE FROM itemTags WHERE rowid NOT IN
+         (SELECT MIN(rowid) FROM itemTags GROUP BY itemID, tagID)",
+        [],
+    )?;
+    transaction.commit()?;
+    Ok(affected)
+}
+
+/// Delete a tag and every item association that uses it.
+pub fn delete_tag(root: &Path, name: &str) -> Result<usize> {
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let tag_id: i64 = connection
+        .query_row(
+            "SELECT tagID FROM tags WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .map_err(|_| anyhow!("标签不存在：{name}"))?;
+    let transaction = connection.transaction()?;
+    let affected: usize = transaction.query_row(
+        "SELECT COUNT(DISTINCT itemID) FROM itemTags WHERE tagID = ?1",
+        params![tag_id],
+        |row| row.get::<_, i64>(0).map(|value| value as usize),
+    )?;
+    transaction.execute("DELETE FROM itemTags WHERE tagID = ?1", params![tag_id])?;
+    transaction.execute("DELETE FROM tags WHERE tagID = ?1", params![tag_id])?;
+    transaction.commit()?;
+    Ok(affected)
+}
+
+/// Set (or clear) an item's reading status.
+pub fn set_item_status(root: &Path, item_id: i64, status: &str) -> Result<()> {
+    let status = status.trim();
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    if status.is_empty() {
+        connection.execute("DELETE FROM itemStatus WHERE itemID = ?1", params![item_id])?;
+    } else {
+        connection.execute(
+            "INSERT OR REPLACE INTO itemStatus (itemID, status, updated) VALUES (?1, ?2, datetime('now'))",
+            params![item_id, status],
+        )?;
+    }
+    Ok(())
+}
+
+/// Add a typed relation between two items.
+pub fn add_relation(
+    root: &Path,
+    item_id: i64,
+    target_id: i64,
+    kind: &str,
+    note: &str,
+) -> Result<()> {
+    if item_id == target_id {
+        return Err(anyhow!("不能建立指向自身的条目关系"));
+    }
+    let kind = kind.trim();
+    if kind.is_empty() {
+        return Err(anyhow!("关系类型不能为空"));
+    }
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    for id in [item_id, target_id] {
+        let exists: bool = connection
+            .query_row("SELECT 1 FROM items WHERE itemID = ?1", params![id], |_| {
+                Ok(true)
+            })
+            .unwrap_or(false);
+        if !exists {
+            return Err(anyhow!("条目不存在：{id}"));
+        }
+    }
+    connection.execute(
+        "INSERT OR REPLACE INTO itemRelations (itemID, targetItemID, kind, note)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![item_id, target_id, kind, note],
+    )?;
+    Ok(())
+}
+
+/// Remove a typed relation between two items.
+pub fn remove_relation(root: &Path, item_id: i64, target_id: i64, kind: &str) -> Result<()> {
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    connection.execute(
+        "DELETE FROM itemRelations WHERE itemID = ?1 AND targetItemID = ?2 AND kind = ?3",
+        params![item_id, target_id, kind],
+    )?;
+    Ok(())
+}
+
+/// Create a research project and return its id and stable key.
+pub fn create_project(root: &Path, name: &str, description: &str) -> Result<(i64, String)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("项目名称不能为空"));
+    }
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let base = slug_key(name);
+    let mut key = base.clone();
+    let mut counter = 2;
+    while connection
+        .query_row(
+            "SELECT 1 FROM projects WHERE key = ?1",
+            params![key],
+            |_| Ok(()),
+        )
+        .is_ok()
+    {
+        key = format!("{base}-{counter}");
+        counter += 1;
+    }
+    connection.execute(
+        "INSERT INTO projects (key, name, description, status, dateAdded)
+         VALUES (?1, ?2, ?3, 'active', datetime('now'))",
+        params![key, name, description.trim()],
+    )?;
+    let id = connection.last_insert_rowid();
+    Ok((id, key))
+}
+
+/// Update a project's name, description or status. Empty strings leave a field
+/// unchanged.
+pub fn update_project(
+    root: &Path,
+    id: i64,
+    name: Option<&str>,
+    description: Option<&str>,
+    status: Option<&str>,
+) -> Result<()> {
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let mut changed = 0;
+    if let Some(name) = name.map(str::trim).filter(|value| !value.is_empty()) {
+        changed += connection.execute(
+            "UPDATE projects SET name = ?1 WHERE projectID = ?2",
+            params![name, id],
+        )?;
+    }
+    if let Some(description) = description {
+        changed += connection.execute(
+            "UPDATE projects SET description = ?1 WHERE projectID = ?2",
+            params![description.trim(), id],
+        )?;
+    }
+    if let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) {
+        changed += connection.execute(
+            "UPDATE projects SET status = ?1 WHERE projectID = ?2",
+            params![status, id],
+        )?;
+    }
+    if changed == 0 {
+        return Err(anyhow!("项目不存在：{id}"));
+    }
+    Ok(())
+}
+
+/// Delete a project and its item links.
+pub fn delete_project(root: &Path, id: i64) -> Result<()> {
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+    transaction.execute("DELETE FROM projectItems WHERE projectID = ?1", params![id])?;
+    let changed = transaction.execute("DELETE FROM projects WHERE projectID = ?1", params![id])?;
+    if changed == 0 {
+        return Err(anyhow!("项目不存在：{id}"));
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Add or remove items from a project.
+pub fn set_project_items(
+    root: &Path,
+    project_id: i64,
+    item_ids: &[i64],
+    add: bool,
+    role: &str,
+) -> Result<usize> {
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+    let mut touched = 0usize;
+    for item_id in item_ids {
+        touched += if add {
+            transaction.execute(
+                "INSERT OR REPLACE INTO projectItems (projectID, itemID, role) VALUES (?1, ?2, ?3)",
+                params![project_id, item_id, role.trim()],
+            )?
+        } else {
+            transaction.execute(
+                "DELETE FROM projectItems WHERE projectID = ?1 AND itemID = ?2",
+                params![project_id, item_id],
+            )?
+        };
+    }
+    transaction.commit()?;
+    Ok(touched)
+}
+
+/// Index an attachment whose file has already been placed inside the item
+/// folder. `relative_path` is relative to the library root.
+pub fn add_attachment_record(
+    root: &Path,
+    item_id: i64,
+    item_key: &str,
+    relative_path: &str,
+    content_type: &str,
+    title: &str,
+) -> Result<i64> {
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let attachment_type = field_or_insert_connection(
+        &connection,
+        "itemTypes",
+        "itemTypeID",
+        "typeName",
+        "attachment",
+    )?;
+    let key = unique_attachment_key(&connection, item_key);
+    connection.execute(
+        "INSERT INTO items (itemTypeID, key, dateAdded, dateModified) VALUES (?1, ?2, datetime('now'), datetime('now'))",
+        params![attachment_type, key],
+    )?;
+    let attachment_id = connection.last_insert_rowid();
+    connection.execute(
+        "INSERT INTO itemAttachments (itemID, parentItemID, contentType, path, linkMode)
+         VALUES (?1, ?2, ?3, ?4, 0)",
+        params![
+            attachment_id,
+            item_id,
+            if content_type.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                content_type
+            },
+            relative_path
+        ],
+    )?;
+    let _ = title;
+    Ok(attachment_id)
+}
+
+/// Copy a local file into an item folder and index it as an attachment.
+pub fn add_attachment(
+    root: &Path,
+    item_id: i64,
+    item_key: &str,
+    source: &Path,
+    title: &str,
+) -> Result<(i64, String)> {
+    if !source.is_file() {
+        return Err(anyhow!("附件不存在：{}", source.display()));
+    }
+    let folder = root.join("items").join(item_key);
+    fs::create_dir_all(&folder)?;
+    let original = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment");
+    let (stem, extension) = split_extension(original);
+    let mut file_name = original.to_string();
+    let mut counter = 2;
+    while folder.join(&file_name).exists() {
+        file_name = format!("{stem}-{counter}{extension}");
+        counter += 1;
+    }
+    let destination = folder.join(&file_name);
+    fs::copy(source, &destination)
+        .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
+
+    let relative = format!("items/{item_key}/{file_name}");
+    let content_type = guess_content_type(&destination);
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let attachment_type = field_or_insert_connection(
+        &connection,
+        "itemTypes",
+        "itemTypeID",
+        "typeName",
+        "attachment",
+    )?;
+    let key = unique_attachment_key(&connection, item_key);
+    connection.execute(
+        "INSERT INTO items (itemTypeID, key, dateAdded, dateModified) VALUES (?1, ?2, datetime('now'), datetime('now'))",
+        params![attachment_type, key],
+    )?;
+    let attachment_id = connection.last_insert_rowid();
+    connection.execute(
+        "INSERT INTO itemAttachments (itemID, parentItemID, contentType, path, linkMode)
+         VALUES (?1, ?2, ?3, ?4, 0)",
+        params![attachment_id, item_id, content_type, relative],
+    )?;
+    let display = if title.trim().is_empty() {
+        file_name
+    } else {
+        title.trim().to_string()
+    };
+    Ok((attachment_id, display))
+}
+
+fn unique_attachment_key(connection: &Connection, item_key: &str) -> String {
+    let mut counter = 2;
+    let mut key = format!("{item_key}-att");
+    while connection
+        .query_row("SELECT 1 FROM items WHERE key = ?1", params![key], |_| {
+            Ok(())
+        })
+        .is_ok()
+    {
+        key = format!("{item_key}-att-{counter}");
+        counter += 1;
+    }
+    key
+}
+
+fn split_extension(name: &str) -> (String, String) {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), format!(".{extension}")),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+/// Remove an attachment record. The file stays on disk so a mistaken call is
+/// recoverable; `pdf_rename` and `library_get` stop reporting it.
+pub fn remove_attachment(root: &Path, attachment_id: i64) -> Result<String> {
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let (path, key): (Option<String>, String) = connection
+        .query_row(
+            "SELECT ia.path, i.key FROM itemAttachments ia
+             JOIN items i ON i.itemID = ia.itemID WHERE ia.itemID = ?1",
+            params![attachment_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| anyhow!("附件不存在：{attachment_id}"))?;
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM itemAttachments WHERE itemID = ?1",
+        params![attachment_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM items WHERE itemID = ?1",
+        params![attachment_id],
+    )?;
+    transaction.commit()?;
+    Ok(path.unwrap_or(key))
+}
+
+/// Rename the primary PDF of an item, keeping the index and metadata in sync.
+pub fn rename_pdf(root: &Path, item_id: i64, item_key: &str, new_name: &str) -> Result<String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err(anyhow!("PDF 文件名不能为空"));
+    }
+    let new_name = if new_name.to_ascii_lowercase().ends_with(".pdf") {
+        new_name.to_string()
+    } else {
+        format!("{new_name}.pdf")
+    };
+    if new_name.contains('/') || new_name.contains('\\') || new_name == "." || new_name == ".." {
+        return Err(anyhow!("PDF 文件名不能包含路径分隔符"));
+    }
+    let connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let (attachment_id, raw_path): (i64, Option<String>) = connection
+        .query_row(
+            "SELECT ia.itemID, ia.path FROM itemAttachments ia
+             JOIN items i ON i.itemID = ia.itemID
+             WHERE ia.parentItemID = ?1 AND lower(ia.contentType) LIKE '%pdf%'
+             ORDER BY ia.itemID LIMIT 1",
+            params![item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| anyhow!("该条目没有 PDF 附件"))?;
+    let old_path = resolve_attachment_path(root, item_key, raw_path.as_deref())
+        .ok_or_else(|| anyhow!("PDF 附件路径无效"))?;
+    let folder = old_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join("items").join(item_key));
+    let destination = folder.join(&new_name);
+    if destination.exists() && destination != old_path {
+        return Err(anyhow!("目标文件已存在：{}", destination.display()));
+    }
+    fs::rename(&old_path, &destination).with_context(|| {
+        format!(
+            "renaming {} to {}",
+            old_path.display(),
+            destination.display()
+        )
+    })?;
+    let relative = destination
+        .strip_prefix(root)
+        .unwrap_or(&destination)
+        .display()
+        .to_string();
+    connection.execute(
+        "UPDATE itemAttachments SET path = ?1 WHERE itemID = ?2",
+        params![relative, attachment_id],
+    )?;
+    // Keep metadata.json's `pdf` field in sync when it points at this file.
+    let metadata_path = folder.join("metadata.json");
+    if let Ok(text) = fs::read_to_string(&metadata_path) {
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("pdf".into(), serde_json::json!(new_name));
+                let _ = fs::write(
+                    &metadata_path,
+                    serde_json::to_string_pretty(&value).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    Ok(relative)
+}
+
+/// Move an item folder into `.trash` and remove its index rows.
+pub fn trash_item(root: &Path, item_id: i64, key: &str) -> Result<PathBuf> {
+    let folder = root.join("items").join(key);
+    let trash = root.join(".trash");
+    fs::create_dir_all(&trash)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let destination = trash.join(format!("{key}-{stamp}"));
+    if folder.is_dir() {
+        fs::rename(&folder, &destination)
+            .with_context(|| format!("moving {} to {}", folder.display(), destination.display()))?;
+    }
+    remove_item(root, item_id, key)?;
+    Ok(destination)
+}
+
+/// Merge `source` into `target`: tags, collections, projects, relations,
+/// attachments and notes are combined, then the source is trashed.
+pub fn merge_items(
+    root: &Path,
+    target_id: i64,
+    target_key: &str,
+    source_id: i64,
+    source_key: &str,
+) -> Result<MergeSummary> {
+    if target_id == source_id {
+        return Err(anyhow!("不能把条目合并到自身"));
+    }
+    let library = load(&root.join(LIBRARY_DB))?;
+    let target = library
+        .items
+        .iter()
+        .find(|item| item.id == target_id)
+        .ok_or_else(|| anyhow!("目标条目不存在：{target_id}"))?
+        .clone();
+    let source = library
+        .items
+        .iter()
+        .find(|item| item.id == source_id)
+        .ok_or_else(|| anyhow!("源条目不存在：{source_id}"))?
+        .clone();
+
+    let mut connection = Connection::open(root.join(LIBRARY_DB))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+    let mut summary = MergeSummary::default();
+
+    for tag in &source.tags {
+        transaction.execute(
+            "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+            params![tag],
+        )?;
+        let tag_id: i64 = transaction.query_row(
+            "SELECT tagID FROM tags WHERE name = ?1",
+            params![tag],
+            |row| row.get(0),
+        )?;
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO itemTags (itemID, tagID, type) VALUES (?1, ?2, 0)",
+            params![target_id, tag_id],
+        )?;
+        summary.tags += inserted;
+    }
+    for collection_id in &source.collection_ids {
+        summary.collections += transaction.execute(
+            "INSERT OR IGNORE INTO collectionItems (collectionID, itemID) VALUES (?1, ?2)",
+            params![collection_id, target_id],
+        )?;
+    }
+    for project_id in &source.project_ids {
+        summary.projects += transaction.execute(
+            "INSERT OR IGNORE INTO projectItems (projectID, itemID, role) VALUES (?1, ?2, '')",
+            params![project_id, target_id],
+        )?;
+    }
+    for relation in &source.relations {
+        if relation.target_id == target_id {
+            continue;
+        }
+        summary.relations += transaction.execute(
+            "INSERT OR IGNORE INTO itemRelations (itemID, targetItemID, kind, note)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![target_id, relation.target_id, relation.kind, relation.note],
+        )?;
+    }
+    // Preserve a second PDF as a distinct attachment instead of silently
+    // dropping it when both items carry one.
+    let target_folder = root.join("items").join(target_key);
+    let source_folder = root.join("items").join(source_key);
+    fs::create_dir_all(&target_folder)?;
+    let target_has_pdf = target
+        .attachments
+        .iter()
+        .any(|attachment| attachment.content_type.to_ascii_lowercase().contains("pdf"));
+    for attachment in &source.attachments {
+        let Some(path) = attachment.path.as_ref().filter(|path| path.is_file()) else {
+            continue;
+        };
+        let is_pdf = attachment.content_type.to_ascii_lowercase().contains("pdf");
+        let file_name = if is_pdf && !target_has_pdf && summary.moved_pdfs == 0 {
+            summary.moved_pdfs += 1;
+            "paper.pdf".to_string()
+        } else {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("attachment");
+            format!("{source_key}-{name}")
+        };
+        let destination = target_folder.join(&file_name);
+        if !destination.exists() {
+            fs::copy(path, &destination).with_context(|| {
+                format!("copying {} to {}", path.display(), destination.display())
+            })?;
+            summary.attachments += 1;
+        }
+        let relative = format!("items/{target_key}/{file_name}");
+        transaction.execute(
+            "UPDATE itemAttachments SET parentItemID = ?1, path = ?2 WHERE itemID = ?3",
+            params![target_id, relative, attachment.id],
+        )?;
+    }
+    // Append source notes to the target note.
+    let source_note = fs::read_to_string(source_folder.join("notes.md")).unwrap_or_default();
+    if !source_note.trim().is_empty() {
+        let target_note_path = target_folder.join("notes.md");
+        let existing = fs::read_to_string(&target_note_path).unwrap_or_default();
+        let merged = format!(
+            "{}\n\n## 合并自《{}》\n\n{}\n",
+            existing.trim_end(),
+            source.title,
+            source_note.trim()
+        );
+        fs::write(&target_note_path, merged)?;
+        summary.note_chars = source_note.chars().count();
+    }
+    // Move source relations that point at the source onto the target.
+    transaction.execute(
+        "UPDATE OR IGNORE itemRelations SET targetItemID = ?1 WHERE targetItemID = ?2",
+        params![target_id, source_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM itemRelations WHERE itemID = ?1 OR targetItemID = ?1",
+        params![source_id],
+    )?;
+    transaction.commit()?;
+    drop(connection);
+
+    trash_item(root, source_id, source_key)?;
+    summary.source_key = source_key.to_string();
+    summary.target_key = target_key.to_string();
+    Ok(summary)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MergeSummary {
+    pub source_key: String,
+    pub target_key: String,
+    pub tags: usize,
+    pub collections: usize,
+    pub projects: usize,
+    pub relations: usize,
+    pub attachments: usize,
+    pub moved_pdfs: usize,
+    pub note_chars: usize,
+}
+
+pub(crate) fn slug_key(text: &str) -> String {
+    let mut output = String::new();
+    let mut last_dash = false;
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric() {
+            output.push(character.to_ascii_lowercase());
+            last_dash = false;
+        } else if character.is_alphanumeric() {
+            output.push(character);
+            last_dash = false;
+        } else if !last_dash && !output.is_empty() {
+            output.push('-');
+            last_dash = true;
+        }
+    }
+    let output = output.trim_matches('-').to_string();
+    if output.is_empty() {
+        "item".to_string()
+    } else {
+        output.chars().take(64).collect()
+    }
+}
+
 pub fn attach_item_folders(library: &mut Library) {
     let LibrarySource::Local { data_dir, .. } = &library.source;
     let root = data_dir.clone();
@@ -1614,6 +2611,112 @@ Hello **world**",
                 .items
                 .iter()
                 .any(|item| item.key == key && item.title == "Notes in a folder")
+        );
+    }
+    fn test_record(key: &str, title: &str, tags: &[&str], doi: &str) -> NewItemRecord {
+        NewItemRecord {
+            key: key.to_string(),
+            item_type: "journalArticle".to_string(),
+            title: title.to_string(),
+            creators: vec![("Ada".to_string(), "Lovelace".to_string())],
+            date: "2020".to_string(),
+            publication: "Testing".to_string(),
+            volume: String::new(),
+            issue: String::new(),
+            pages: String::new(),
+            doi: doi.to_string(),
+            url: String::new(),
+            isbn: String::new(),
+            issn: String::new(),
+            publisher: String::new(),
+            language: String::new(),
+            abstract_note: String::new(),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            metadata: BTreeMap::new(),
+            pdf_relative_path: None,
+        }
+    }
+
+    #[test]
+    fn manages_collections_tags_status_relations_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let first = add_item(&root, &test_record("alpha", "Alpha", &["old"], "")).unwrap();
+        let second = add_item(&root, &test_record("beta", "Beta", &["old"], "")).unwrap();
+
+        let (collection, _) = create_collection(&root, "Reading", None).unwrap();
+        assert_eq!(
+            set_collection_items(&root, collection, &[first], true).unwrap(),
+            1
+        );
+        assert_eq!(rename_tag(&root, "old", "new").unwrap(), 2);
+
+        set_item_status(&root, first, "reading").unwrap();
+        add_relation(&root, first, second, "related", "same line").unwrap();
+
+        let (project, _) = create_project(&root, "Thesis", "main project").unwrap();
+        set_project_items(&root, project, &[first, second], true, "core").unwrap();
+
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let alpha = library
+            .items
+            .iter()
+            .find(|item| item.key == "alpha")
+            .unwrap();
+        assert_eq!(alpha.collection_ids, vec![collection]);
+        assert_eq!(alpha.tags, vec!["new".to_string()]);
+        assert_eq!(alpha.status, "reading");
+        assert_eq!(alpha.relations.len(), 1);
+        assert_eq!(alpha.relations[0].target_key, "beta");
+        assert_eq!(alpha.project_ids, vec![project]);
+        assert_eq!(library.projects.len(), 1);
+
+        rename_collection(&root, collection, "Read Later").unwrap();
+        delete_collection(&root, collection).unwrap();
+        assert!(load(&root.join(LIBRARY_DB)).unwrap().collections.is_empty());
+    }
+
+    #[test]
+    fn merges_duplicates_and_trashes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let target = add_item(
+            &root,
+            &test_record("target", "Same Paper", &["keep"], "10.1/x"),
+        )
+        .unwrap();
+        let source = add_item(
+            &root,
+            &test_record("source", "Same Paper", &["extra"], "10.1/x"),
+        )
+        .unwrap();
+        for key in ["target", "source"] {
+            let folder = root.join("items").join(key);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("notes.md"), format!("# {key}\n")).unwrap();
+        }
+        let (collection, _) = create_collection(&root, "Duplicates", None).unwrap();
+        set_collection_items(&root, collection, &[source], true).unwrap();
+        add_relation(&root, source, target, "related", "").unwrap();
+
+        let summary = merge_items(&root, target, "target", source, "source").unwrap();
+        assert_eq!(summary.attachments, 0);
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        assert_eq!(library.items.len(), 1);
+        let item = library
+            .items
+            .iter()
+            .find(|item| item.key == "target")
+            .unwrap();
+        assert!(item.tags.contains(&"extra".to_string()));
+        assert_eq!(item.collection_ids, vec![collection]);
+        assert!(root.join(".trash").is_dir());
+        assert!(
+            fs::read_to_string(root.join("items/target/notes.md"))
+                .unwrap()
+                .contains("合并自")
         );
     }
 }
