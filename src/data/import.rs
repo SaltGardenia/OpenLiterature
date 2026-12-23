@@ -50,6 +50,8 @@ struct Paper {
     item_type: String,
     tags: Vec<String>,
     pdf_url: String,
+    code_url: String,
+    project_url: String,
 }
 
 /// Import one paper and return where it was stored.
@@ -103,6 +105,8 @@ pub fn import_coolpaper(
     branch: &str,
     id: &str,
     upstream_url: &str,
+    code_url: &str,
+    project_url: &str,
 ) -> Result<CoolPaperImport> {
     let _guard = COOLPAPER_IMPORT_LOCK
         .lock()
@@ -120,11 +124,17 @@ pub fn import_coolpaper(
     }
 
     let agent = http_agent();
-    let paper = match branch {
+    let mut paper = match branch {
         "arxiv" => fetch_arxiv(&agent, id)?,
         "venue" => fetch_coolpaper_page(&agent, id, upstream_url)?,
         _ => bail!("不支持的 papers.cool 分类：{branch}"),
     };
+    if is_http_url(code_url) {
+        paper.code_url = code_url.trim().to_string();
+    }
+    if is_http_url(project_url) {
+        paper.project_url = project_url.trim().to_string();
+    }
     if let Some(title) = existing_title(root, &paper)? {
         return Ok(CoolPaperImport::AlreadyInLibrary { title });
     }
@@ -194,6 +204,8 @@ fn parse_coolpaper_page(html: &str, id: &str, upstream_url: &str) -> Result<Pape
         item_type: "conferencePaper".to_string(),
         tags: Vec::new(),
         pdf_url,
+        code_url: String::new(),
+        project_url: String::new(),
     })
 }
 
@@ -390,6 +402,23 @@ fn commit_paper(
     } else {
         paper.url.clone()
     };
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "paperUrl".to_string(),
+        serde_json::Value::String(paper_url.clone()),
+    );
+    if !paper.code_url.is_empty() {
+        fields.insert(
+            "codeUrl".to_string(),
+            serde_json::Value::String(paper.code_url.clone()),
+        );
+    }
+    if !paper.project_url.is_empty() {
+        fields.insert(
+            "projectUrl".to_string(),
+            serde_json::Value::String(paper.project_url.clone()),
+        );
+    }
     let metadata = serde_json::json!({
         "key": key,
         "type": paper.item_type,
@@ -410,9 +439,7 @@ fn commit_paper(
         "tags": paper.tags,
         "pdf": "paper.pdf",
         "notes": "notes.md",
-        "fields": {
-            "paperUrl": paper_url.clone(),
-        },
+        "fields": fields,
     });
     fs::write(
         folder.join("metadata.json"),
@@ -422,6 +449,13 @@ fn commit_paper(
 
     library_db::ensure_library(root)?;
     let relative_pdf = pdf_path.as_ref().map(|_| format!("items/{key}/paper.pdf"));
+    let mut link_metadata = std::collections::BTreeMap::from([("paperUrl".to_string(), paper_url)]);
+    if !paper.code_url.is_empty() {
+        link_metadata.insert("codeUrl".to_string(), paper.code_url.clone());
+    }
+    if !paper.project_url.is_empty() {
+        link_metadata.insert("projectUrl".to_string(), paper.project_url.clone());
+    }
     let record = library_db::NewItemRecord {
         key: key.clone(),
         item_type: paper.item_type.clone(),
@@ -440,7 +474,7 @@ fn commit_paper(
         language: String::new(),
         abstract_note: paper.abstract_note.clone(),
         tags: paper.tags.clone(),
-        metadata: std::collections::BTreeMap::from([("paperUrl".to_string(), paper_url)]),
+        metadata: link_metadata,
         pdf_relative_path: relative_pdf,
     };
     library_db::add_item(root, &record)?;
@@ -577,6 +611,8 @@ pub fn import_pdf_data(root: &Path, data: &[u8], title: &str) -> Result<ImportSu
         item_type: "manuscript".to_string(),
         tags: Vec::new(),
         pdf_url: String::new(),
+        code_url: String::new(),
+        project_url: String::new(),
     };
 
     let note = notes_template(&paper, cover.as_deref());
@@ -796,6 +832,8 @@ fn fetch_arxiv(agent: &ureq::Agent, id: &str) -> Result<Paper> {
         item_type: "preprint".to_string(),
         tags,
         pdf_url,
+        code_url: String::new(),
+        project_url: String::new(),
     })
 }
 
@@ -919,6 +957,8 @@ fn fetch_crossref(agent: &ureq::Agent, doi: &str) -> Result<Paper> {
         item_type,
         tags,
         pdf_url,
+        code_url: String::new(),
+        project_url: String::new(),
     })
 }
 
@@ -1142,5 +1182,49 @@ mod tests {
     #[test]
     fn rejects_pages_without_citation_metadata() {
         assert!(parse_coolpaper_page("<html></html>", "1@AAAI", "").is_err());
+    }
+
+    #[test]
+    fn stores_code_and_project_links_in_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        library_db::ensure_library(dir.path()).unwrap();
+        let paper = Paper {
+            arxiv_id: None,
+            title: "Linked paper".to_string(),
+            authors: vec![("Ada".to_string(), "Lovelace".to_string())],
+            date: "2026".to_string(),
+            publication: "Test".to_string(),
+            volume: String::new(),
+            issue: String::new(),
+            pages: String::new(),
+            doi: String::new(),
+            url: "https://example.org/paper".to_string(),
+            publisher: String::new(),
+            abstract_note: String::new(),
+            item_type: "preprint".to_string(),
+            tags: Vec::new(),
+            pdf_url: String::new(),
+            code_url: "https://github.com/example/repo".to_string(),
+            project_url: "https://example.org/project".to_string(),
+        };
+        let summary = commit_paper(dir.path(), paper, None, None).unwrap();
+        let metadata = fs::read_to_string(summary.folder.join("metadata.json")).unwrap();
+        assert!(metadata.contains("\"codeUrl\": \"https://github.com/example/repo\""));
+        assert!(metadata.contains("\"projectUrl\": \"https://example.org/project\""));
+
+        let library = library_db::load(&config_db_path(dir.path())).unwrap();
+        let item = library
+            .items
+            .iter()
+            .find(|item| item.key == summary.key)
+            .unwrap();
+        assert_eq!(
+            item.metadata.get("codeUrl").map(String::as_str),
+            Some("https://github.com/example/repo")
+        );
+        assert_eq!(
+            item.metadata.get("projectUrl").map(String::as_str),
+            Some("https://example.org/project")
+        );
     }
 }

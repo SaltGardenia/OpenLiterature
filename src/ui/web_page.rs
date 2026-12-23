@@ -25,6 +25,10 @@ pub enum PageMessage {
         url: String,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default, rename = "codeUrl")]
+        code_url: String,
+        #[serde(default, rename = "projectUrl")]
+        project_url: String,
     },
     OpenExternal {
         url: String,
@@ -426,7 +430,7 @@ mod tests {
     #[test]
     fn parses_import_messages() {
         let message = PageMessage::parse(
-            r#"{"type":"import","id":"2612.37726","branch":"arxiv","url":"https://arxiv.org/abs/2612.37726","title":"A paper"}"#,
+            r#"{"type":"import","id":"2612.37726","branch":"arxiv","url":"https://arxiv.org/abs/2612.37726","title":"A paper","codeUrl":"https://github.com/example/repo","projectUrl":"https://example.org/project"}"#,
         );
         assert_eq!(
             message,
@@ -435,6 +439,23 @@ mod tests {
                 branch: "arxiv".to_string(),
                 url: "https://arxiv.org/abs/2612.37726".to_string(),
                 title: Some("A paper".to_string()),
+                code_url: "https://github.com/example/repo".to_string(),
+                project_url: "https://example.org/project".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn import_messages_without_links_get_empty_urls() {
+        assert_eq!(
+            PageMessage::parse(r#"{"type":"import","id":"1@AAAI","branch":"venue","url":""}"#),
+            Some(PageMessage::Import {
+                id: "1@AAAI".to_string(),
+                branch: "venue".to_string(),
+                url: String::new(),
+                title: None,
+                code_url: String::new(),
+                project_url: String::new(),
             })
         );
     }
