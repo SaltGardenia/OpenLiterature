@@ -3747,17 +3747,12 @@ impl OpenLiterature {
         let placeholder = field_label(field);
         let weak = cx.weak_entity();
         let submit = weak.clone();
-        let cancel = weak.clone();
         let input = if field == EditField::Tags {
             let add = weak.clone();
-            let cancel = cancel.clone();
             let input = cx.new(|cx| {
                 TextInput::with_content(tr!("输入标签后回车", "Type a tag and press Enter"), "", cx)
                     .on_submit(move |_, app| {
                         let _ = add.update(app, |this, cx| this.add_tag_from_input(cx));
-                    })
-                    .on_cancel(move |_, app| {
-                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
                     })
             });
             FieldInput::Tags {
@@ -3769,13 +3764,9 @@ impl OpenLiterature {
             FieldInput::Multi(cx.new(|cx| TextareaState::new(window, cx).default_value(value)))
         } else {
             FieldInput::Single(cx.new(|cx| {
-                TextInput::with_content(placeholder, &value, cx)
-                    .on_submit(move |_, app| {
-                        let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
-                    })
-                    .on_cancel(move |_, app| {
-                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
-                    })
+                TextInput::with_content(placeholder, &value, cx).on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
+                })
             }))
         };
         let focus = match &input {
@@ -4232,13 +4223,7 @@ impl OpenLiterature {
             InlineKind::NewFolder => tr!("文件夹名称", "Folder name"),
             InlineKind::Rename => tr!("新名称", "New name"),
         };
-        let weak = cx.weak_entity();
-        let cancel = weak.clone();
-        let input = cx.new(|cx| {
-            TextInput::new(placeholder, cx).on_cancel(move |_, app| {
-                let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
-            })
-        });
+        let input = cx.new(|cx| TextInput::new(placeholder, cx));
         let focus = input.read(cx).focus_handle(cx);
         self.expanded_dirs.insert(parent.clone());
         self.inline_edit = Some(InlineEdit {
@@ -4263,15 +4248,7 @@ impl OpenLiterature {
             .and_then(|name| name.to_str())
             .unwrap_or("")
             .to_string();
-        let weak = cx.weak_entity();
-        let cancel = weak.clone();
-        let input = cx.new(|cx| {
-            TextInput::with_content(tr!("新名称", "New name"), &name, cx).on_cancel(
-                move |_, app| {
-                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
-                },
-            )
-        });
+        let input = cx.new(|cx| TextInput::with_content(tr!("新名称", "New name"), &name, cx));
         let focus = input.read(cx).focus_handle(cx);
         self.expanded_dirs.insert(parent.clone());
         self.inline_edit = Some(InlineEdit {
@@ -4288,7 +4265,10 @@ impl OpenLiterature {
 
     fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
         self.inline_edit = None;
-        self.tree_dirty = true;
+        // Rebuild immediately so the uniform list never sees a stale inline
+        // row (which has zero height once the editor is gone) as its first item.
+        self.rebuild_tree_rows();
+        self.tree_dirty = false;
         cx.notify();
     }
 
@@ -5521,9 +5501,19 @@ impl OpenLiterature {
     }
 
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
-        // Inline naming commits with the check button or by losing focus, not
-        // with Enter; swallow the global open shortcut while editing.
+        // The editor owns Enter while it is open: inline naming commits, tags
+        // add the typed tag, and other fields save. Escape still cancels.
         if self.inline_edit.is_some() {
+            self.commit_inline_edit(cx);
+            return;
+        }
+        if let Some(editor) = self.field_editor.as_ref() {
+            match editor.field {
+                EditField::Tags => self.add_tag_from_input(cx),
+                // The abstract textarea keeps Enter for new lines.
+                EditField::Abstract => {}
+                _ => self.submit_field_edit(cx),
+            }
             return;
         }
         if self.template_rename.is_some() {
@@ -5579,8 +5569,11 @@ impl OpenLiterature {
             return;
         }
         if self.inline_edit.is_some() {
-            self.inline_edit = None;
-            cx.notify();
+            self.cancel_inline_edit(cx);
+            return;
+        }
+        if self.field_editor.is_some() {
+            self.cancel_field_edit(cx);
             return;
         }
         if self.template_rename.is_some() {
@@ -7259,9 +7252,8 @@ impl OpenLiterature {
                 }
             }
         };
-        // Buttons live inside a fixed-width box so a long name can never push
-        // them outside the sidebar or underneath the input text.
-        let box_width = 160.;
+        // The row itself becomes the editor, like Obsidian's inline rename.
+        // Enter or losing focus commits; Escape cancels.
         div()
             .id("tree-inline-row")
             .h(px(25.))
@@ -7276,76 +7268,33 @@ impl OpenLiterature {
                 this.commit_inline_edit_on_blur(cx);
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.cancel_inline_edit(cx);
-                    cx.stop_propagation();
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.commit_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
                 }
             }))
             .child(ui::icon(icon, 12., theme::colors().accent))
             .child(
                 div()
-                    .relative()
                     .h(px(22.))
-                    .w(px(box_width))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w(px(0.))
                     .overflow_hidden()
                     .rounded_sm()
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(6.))
-                            .right(px(46.))
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .child(input),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(2.))
-                            .top(px(1.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("tree-inline-confirm")
-                                    .size(px(20.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.commit_inline_edit(cx);
-                                    }))
-                                    .child(ui::icon("check", 10., theme::colors().accent)),
-                            )
-                            .child(
-                                div()
-                                    .id("tree-inline-cancel")
-                                    .size(px(20.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_inline_edit(cx);
-                                    }))
-                                    .child(ui::icon("x", 9., theme::colors().faint)),
-                            ),
-                    ),
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .child(input),
             )
             .into_any_element()
     }
@@ -9476,8 +9425,6 @@ impl OpenLiterature {
                         }
                     }))
                     .child(div().flex_1().min_w(px(0.)).child(input))
-                    .child(self.field_editor_cancel_button(cx))
-                    .child(self.field_editor_save_button(cx))
                     .into_any_element()
             }
             FieldInput::Multi(input) => {
@@ -9522,22 +9469,13 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(tr!(
-                                        "失焦或 Ctrl+Enter 保存 · Esc 取消",
-                                        "Blur or Ctrl+Enter saves · Esc cancels"
-                                    )),
-                            )
-                            .child(div().flex_1())
-                            .child(self.field_editor_cancel_button(cx))
-                            .child(self.field_editor_save_button(cx)),
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "失焦或 Ctrl+Enter 保存 · Esc 取消",
+                                "Blur or Ctrl+Enter saves · Esc cancels"
+                            )),
                     )
                     .into_any_element()
             }
@@ -9698,58 +9636,17 @@ impl OpenLiterature {
                     })
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(tr!(
-                                        "输入后回车添加到上方",
-                                        "Type and press Enter to add"
-                                    )),
-                            )
-                            .child(div().flex_1())
-                            .child(self.field_editor_cancel_button(cx))
-                            .child(self.field_editor_save_button(cx)),
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "输入后回车添加到上方 · 失焦保存",
+                                "Type and press Enter to add · Blur saves"
+                            )),
                     );
                 panel.into_any_element()
             }
         }
-    }
-
-    fn field_editor_save_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("field-save")
-            .size(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .tooltip(ui::tooltip(tr!("保存", "Save")))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(|this, _, _, cx| this.submit_field_edit(cx)))
-            .child(ui::icon("check", 11., theme::colors().accent))
-            .into_any_element()
-    }
-
-    fn field_editor_cancel_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("field-cancel")
-            .size(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .tooltip(ui::tooltip(tr!("取消", "Cancel")))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
-            .child(ui::icon("x", 10., theme::colors().muted))
-            .into_any_element()
     }
 
     fn render_item_type_editor(&self, item_id: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -9767,19 +9664,7 @@ impl OpenLiterature {
             .items_center()
             .gap_1()
             .p(px(3.))
-            .child(
-                div()
-                    .id("type-edit-cancel")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
-                    .child(ui::icon("x", 10., theme::colors().muted)),
-            );
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)));
         for item_type in ITEM_TYPE_CHOICES {
             let selected = current == *item_type;
             let item_type = item_type.to_string();
