@@ -10356,9 +10356,11 @@ impl OpenLiterature {
                     }
                     Ok(update::CheckResult::UpToDate { version }) => {
                         this.update.phase = update::UpdatePhase::UpToDate;
-                        this.update.latest = Some(version);
-                        this.update.message =
-                            tr!("已是最新版本", "You are on the latest version").to_string();
+                        this.update.latest = Some(version.clone());
+                        this.update.message = tr!(
+                            format!("当前已是最新版本（v{version}）"),
+                            format!("You are on the latest version (v{version})")
+                        );
                         cx.notify();
                     }
                     Ok(update::CheckResult::Available(candidate)) => {
@@ -10380,8 +10382,11 @@ impl OpenLiterature {
                     }
                     Err(error) => {
                         this.update.phase = update::UpdatePhase::Error;
-                        this.update.message =
-                            format!("{}：{}", tr!("检查更新失败", "Update check failed"), error);
+                        let current = this.update.current.clone();
+                        this.update.message = tr!(
+                            format!("暂时无法检查更新（当前 v{current}）：{error}"),
+                            format!("Could not check for updates (current v{current}): {error}")
+                        );
                         cx.notify();
                     }
                 }
@@ -10524,7 +10529,7 @@ impl OpenLiterature {
             update::UpdatePhase::Installing => {
                 (tr!("安装中", "INSTALLING"), theme::colors().accent)
             }
-            update::UpdatePhase::Error => (tr!("失败", "ERROR"), theme::colors().red),
+            update::UpdatePhase::Error => (tr!("无法检查", "UNAVAILABLE"), theme::colors().yellow),
         };
         let check_id = if busy {
             "update-check-busy"
@@ -10598,7 +10603,7 @@ impl OpenLiterature {
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().text))
                         .child(format!("v{} → v{}", state.current, latest))
-                        .when(!state.notes.is_empty(), |row| {
+                        .when(!state.release_url.is_empty(), |row| {
                             row.child(div().flex_1()).child(
                                 div()
                                     .id("update-release-notes")
@@ -10608,7 +10613,11 @@ impl OpenLiterature {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_url(this.update.release_url.clone(), cx);
                                     }))
-                                    .child(tr!("发布说明", "Release notes")),
+                                    .child(if state.notes.is_empty() {
+                                        tr!("打开发布页", "Open release page")
+                                    } else {
+                                        tr!("发布说明", "Release notes")
+                                    }),
                             )
                         }),
                 );

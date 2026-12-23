@@ -17,6 +17,13 @@ use serde_json::Value;
 
 const RELEASES_API: &str =
     "https://api.github.com/repos/SaltGardenia/OpenLiterature/releases/latest";
+/// The unauthenticated REST API allows only 60 requests per hour per IP, which
+/// is easy to exhaust. This redirect endpoint is not rate limited and tells us
+/// the latest tag when the API is unavailable.
+const RELEASES_LATEST: &str = "https://github.com/SaltGardenia/OpenLiterature/releases/latest";
+const RELEASES_TAG_BASE: &str = "https://github.com/SaltGardenia/OpenLiterature/releases/tag";
+const RELEASES_DOWNLOAD_BASE: &str =
+    "https://github.com/SaltGardenia/OpenLiterature/releases/download";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdatePhase {
@@ -121,8 +128,25 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
 pub fn check_latest() -> Result<CheckResult, String> {
     let api =
         std::env::var("OPENLITERATURE_UPDATE_API").unwrap_or_else(|_| RELEASES_API.to_string());
+    let current = current_version();
+    match check_latest_api(&api, current) {
+        Ok(result) => Ok(result),
+        Err(api_error) => {
+            // The REST API is rate limited for unauthenticated clients. The
+            // release redirect gives the same version without that limit, so a
+            // busy or unavailable API doesn't turn "up to date" into an error.
+            match check_latest_web(current) {
+                Ok(result) => Ok(result),
+                Err(web_error) if web_error.starts_with("发现新版本") => Err(web_error),
+                Err(_) => Err(api_error),
+            }
+        }
+    }
+}
+
+fn check_latest_api(api: &str, current: &str) -> Result<CheckResult, String> {
     let mut response = http_agent(Duration::from_secs(30))
-        .get(&api)
+        .get(api)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
@@ -155,7 +179,7 @@ pub fn check_latest() -> Result<CheckResult, String> {
     if version.is_empty() {
         return Err("最新版本缺少 tag_name".to_string());
     }
-    if !is_newer(&version, current_version()) {
+    if !is_newer(&version, current) {
         return Ok(CheckResult::UpToDate { version });
     }
     let assets: Vec<Asset> = value
@@ -190,6 +214,114 @@ pub fn check_latest() -> Result<CheckResult, String> {
             .to_string(),
         asset,
     }))
+}
+
+/// Fallback used when the REST API is rate limited or otherwise unavailable.
+/// It reads the latest tag from GitHub's release redirect and derives the
+/// installer URL from the naming scheme published by the release workflow.
+fn check_latest_web(current: &str) -> Result<CheckResult, String> {
+    let Some(tag) = latest_tag_from_web()? else {
+        return Ok(CheckResult::NoRelease);
+    };
+    let version = tag.trim_start_matches('v').to_string();
+    if version.is_empty() {
+        return Err("最新版本缺少 tag".to_string());
+    }
+    if !is_newer(&version, current) {
+        return Ok(CheckResult::UpToDate { version });
+    }
+    let asset_name = expected_asset_name()
+        .ok_or_else(|| format!("发现新版本 v{version}，但当前系统暂不支持自动更新"))?;
+    let asset_url = format!("{RELEASES_DOWNLOAD_BASE}/{tag}/{asset_name}");
+    let asset_size = probe_asset(&asset_url, &version)?;
+    Ok(CheckResult::Available(UpdateCandidate {
+        version,
+        notes: String::new(),
+        release_url: format!("{RELEASES_TAG_BASE}/{tag}"),
+        asset: Asset {
+            name: asset_name,
+            url: asset_url,
+            size: asset_size,
+        },
+    }))
+}
+
+fn latest_tag_from_web() -> Result<Option<String>, String> {
+    let response = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .proxy(ureq::Proxy::try_from_env())
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent("OpenLiterature-Updater")
+            .build(),
+    )
+    .get(RELEASES_LATEST)
+    .call()
+    .map_err(|error| format!("连接 GitHub 失败：{error}"))?;
+    let status = response.status();
+    if status.as_u16() == 404 {
+        return Ok(None);
+    }
+    if !status.is_redirection() {
+        return Err(format!("GitHub 返回 HTTP {}", status.as_u16()));
+    }
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    Ok(tag_from_release_location(location))
+}
+
+fn tag_from_release_location(location: &str) -> Option<String> {
+    let (_, tag) = location.split_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#']).next()?.trim_end_matches('/');
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+fn probe_asset(url: &str, version: &str) -> Result<u64, String> {
+    let response = http_agent(Duration::from_secs(30))
+        .head(url)
+        .call()
+        .map_err(|error| format!("发现新版本 v{version}，但检查安装包失败：{error}"))?;
+    let status = response.status();
+    if status.as_u16() == 404 {
+        return Err(format!(
+            "发现新版本 v{version}，但当前系统的安装包尚未生成，请稍后重试"
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "发现新版本 v{version}，但安装包返回 HTTP {}",
+            status.as_u16()
+        ));
+    }
+    Ok(response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+fn expected_asset_name() -> Option<String> {
+    expected_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn expected_asset_name_for(os: &str, arch: &str) -> Option<String> {
+    let arch_tag = match arch {
+        "aarch64" | "arm64" => "arm64",
+        "x86_64" | "amd64" => "x64",
+        _ => return None,
+    };
+    match os {
+        "windows" => Some(format!("OpenLiterature-windows-{arch_tag}-setup.exe")),
+        "macos" => Some(format!("OpenLiterature-macos-{arch_tag}.dmg")),
+        "linux" => Some(format!("OpenLiterature-linux-{arch_tag}.deb")),
+        _ => None,
+    }
 }
 
 fn pick_asset(assets: Vec<Asset>) -> Option<Asset> {
@@ -431,5 +563,42 @@ mod tests {
         assert_eq!(parse_version("v1.2").unwrap().0, 1);
         assert_eq!(parse_version("v1.2").unwrap().1, 2);
         assert_eq!(parse_version("v1.2").unwrap().2, 0);
+    }
+
+    #[test]
+    fn reads_tag_from_release_redirect() {
+        assert_eq!(
+            tag_from_release_location(
+                "https://github.com/SaltGardenia/OpenLiterature/releases/tag/v0.3.0"
+            )
+            .as_deref(),
+            Some("v0.3.0")
+        );
+        assert_eq!(
+            tag_from_release_location("https://github.com/SaltGardenia/OpenLiterature/releases")
+                .as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_installer_names() {
+        assert_eq!(
+            expected_asset_name_for("macos", "aarch64").as_deref(),
+            Some("OpenLiterature-macos-arm64.dmg")
+        );
+        assert_eq!(
+            expected_asset_name_for("macos", "x86_64").as_deref(),
+            Some("OpenLiterature-macos-x64.dmg")
+        );
+        assert_eq!(
+            expected_asset_name_for("windows", "x86_64").as_deref(),
+            Some("OpenLiterature-windows-x64-setup.exe")
+        );
+        assert_eq!(
+            expected_asset_name_for("linux", "x86_64").as_deref(),
+            Some("OpenLiterature-linux-x64.deb")
+        );
+        assert!(expected_asset_name_for("macos", "mips").is_none());
     }
 }
