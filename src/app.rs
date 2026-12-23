@@ -1,17 +1,19 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::atomic::AtomicBool,
     time::Duration,
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
-    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    Action, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem,
+    PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
+    prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::input::{Textarea, TextareaState};
@@ -227,6 +229,12 @@ pub fn run() {
         bind_app_keys(cx);
         #[cfg(target_os = "macos")]
         install_macos_menu(cx);
+        let base_key_bindings = cx
+            .key_bindings()
+            .borrow()
+            .bindings()
+            .cloned()
+            .collect::<Vec<_>>();
 
         let root = startup_root.clone();
         let loaded_data = root.as_ref().map(|root| data::load(root));
@@ -266,7 +274,14 @@ pub fn run() {
                 window.set_traffic_light_position(gpui::point(px(8.), px(15.)));
                 apply_windows_titlebar_theme(window);
                 let view = cx.new(|cx| {
-                    OpenLiterature::new(loaded_data, view_startup, default_root, window, cx)
+                    OpenLiterature::new(
+                        loaded_data,
+                        view_startup,
+                        default_root,
+                        base_key_bindings,
+                        window,
+                        cx,
+                    )
                 });
                 let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
@@ -588,6 +603,421 @@ impl SettingsSection {
             Self::About => "info",
         }
     }
+}
+
+/// Actions whose global key binding the user can change on the Shortcuts
+/// settings page. The ids are persisted in the workspace config, so they must
+/// stay stable even if labels or defaults change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutAction {
+    FocusSearch,
+    OpenQuickOpen,
+    OpenCommandPalette,
+    ToggleSidebar,
+    ToggleDetails,
+    CloseTab,
+    OpenHome,
+    CopyCitation,
+    ToggleTheme,
+    ToggleLanguage,
+    OpenSettings,
+}
+
+impl ShortcutAction {
+    const ALL: [Self; 11] = [
+        Self::FocusSearch,
+        Self::OpenQuickOpen,
+        Self::OpenCommandPalette,
+        Self::ToggleSidebar,
+        Self::ToggleDetails,
+        Self::CloseTab,
+        Self::OpenHome,
+        Self::CopyCitation,
+        Self::ToggleTheme,
+        Self::ToggleLanguage,
+        Self::OpenSettings,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::FocusSearch => "focus_search",
+            Self::OpenQuickOpen => "quick_open",
+            Self::OpenCommandPalette => "command_palette",
+            Self::ToggleSidebar => "toggle_sidebar",
+            Self::ToggleDetails => "toggle_details",
+            Self::CloseTab => "close_tab",
+            Self::OpenHome => "open_home",
+            Self::CopyCitation => "copy_citation",
+            Self::ToggleTheme => "toggle_theme",
+            Self::ToggleLanguage => "toggle_language",
+            Self::OpenSettings => "open_settings",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FocusSearch => tr!("聚焦搜索", "Focus search"),
+            Self::OpenQuickOpen => tr!("快速打开文献", "Quick open"),
+            Self::OpenCommandPalette => tr!("命令面板", "Command palette"),
+            Self::ToggleSidebar => tr!("显示/隐藏侧边栏", "Toggle sidebar"),
+            Self::ToggleDetails => tr!("显示/隐藏 Agent 侧栏", "Toggle agent sidebar"),
+            Self::CloseTab => tr!("关闭当前标签", "Close current tab"),
+            Self::OpenHome => tr!("新建标签页", "New tab"),
+            Self::CopyCitation => tr!("复制引用", "Copy citation"),
+            Self::ToggleTheme => tr!("切换主题", "Toggle theme"),
+            Self::ToggleLanguage => tr!("切换语言", "Toggle language"),
+            Self::OpenSettings => tr!("打开设置", "Open settings"),
+        }
+    }
+
+    /// The bindings registered today. macOS keeps the Ctrl aliases that older
+    /// builds exposed alongside the Command shortcuts.
+    fn defaults(self) -> &'static [&'static str] {
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Self::FocusSearch => &["cmd-f", "ctrl-f"],
+                Self::OpenQuickOpen => &["cmd-p", "ctrl-p"],
+                Self::OpenCommandPalette => &["cmd-shift-p", "ctrl-shift-p"],
+                Self::ToggleSidebar => &["cmd-b", "ctrl-b"],
+                Self::ToggleDetails => &["cmd-alt-b", "ctrl-alt-b"],
+                Self::CloseTab => &["cmd-w", "ctrl-w"],
+                Self::OpenHome => &["ctrl-t"],
+                Self::CopyCitation => &["cmd-shift-c", "ctrl-shift-c"],
+                Self::ToggleTheme => &["cmd-shift-t", "ctrl-shift-t"],
+                Self::ToggleLanguage => &["cmd-shift-l", "ctrl-shift-l"],
+                Self::OpenSettings => &["cmd-,", "ctrl-,"],
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Self::FocusSearch => &["ctrl-f"],
+                Self::OpenQuickOpen => &["ctrl-p"],
+                Self::OpenCommandPalette => &["ctrl-shift-p"],
+                Self::ToggleSidebar => &["ctrl-b"],
+                Self::ToggleDetails => &["ctrl-alt-b"],
+                Self::CloseTab => &["ctrl-w"],
+                Self::OpenHome => &["ctrl-t"],
+                Self::CopyCitation => &["ctrl-shift-c"],
+                Self::ToggleTheme => &["ctrl-shift-t"],
+                Self::ToggleLanguage => &["ctrl-shift-l"],
+                Self::OpenSettings => &["ctrl-,"],
+            }
+        }
+    }
+
+    fn primary_default(self) -> &'static str {
+        self.defaults()[0]
+    }
+
+    fn action(self) -> Box<dyn Action> {
+        match self {
+            Self::FocusSearch => Box::new(FocusSearch),
+            Self::OpenQuickOpen => Box::new(OpenQuickOpen),
+            Self::OpenCommandPalette => Box::new(OpenCommandPalette),
+            Self::ToggleSidebar => Box::new(ToggleSidebar),
+            Self::ToggleDetails => Box::new(ToggleDetails),
+            Self::CloseTab => Box::new(CloseTab),
+            Self::OpenHome => Box::new(OpenHome),
+            Self::CopyCitation => Box::new(CopyCitation),
+            Self::ToggleTheme => Box::new(ToggleTheme),
+            Self::ToggleLanguage => Box::new(ToggleLanguage),
+            Self::OpenSettings => Box::new(OpenSettings),
+        }
+    }
+
+    fn effective_keys(self, overrides: &BTreeMap<String, String>) -> Vec<String> {
+        match overrides.get(self.id()) {
+            Some(key) => vec![key.clone()],
+            None => self.defaults().iter().map(|key| key.to_string()).collect(),
+        }
+    }
+}
+
+/// A platform-normalized key combination. Overrides are stored with
+/// `secondary` instead of `cmd`/`ctrl` so a workspace synced between macOS and
+/// Windows keeps the same intentional shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutCombo {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    secondary: bool,
+    function: bool,
+    key: String,
+}
+
+impl ShortcutCombo {
+    fn from_keystroke(keystroke: &Keystroke, os: OperatingSystem) -> Option<Self> {
+        if keystroke.is_modifier_key() || keystroke.key.is_empty() {
+            return None;
+        }
+        let (control, secondary) = if os == OperatingSystem::Mac {
+            (keystroke.modifiers.control, keystroke.modifiers.platform)
+        } else {
+            // Win/Super is not portable across platforms; keep it out of the
+            // synced config. Ctrl is the secondary modifier elsewhere.
+            if keystroke.modifiers.platform {
+                return None;
+            }
+            (false, keystroke.modifiers.control)
+        };
+        Some(Self {
+            control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+            secondary,
+            function: keystroke.modifiers.function,
+            key: keystroke.key.to_ascii_lowercase(),
+        })
+    }
+
+    fn from_config(config: &str, os: OperatingSystem) -> Option<Self> {
+        let keystroke = Keystroke::parse_with_os(config, os).ok()?;
+        Self::from_keystroke(&keystroke, os)
+    }
+
+    fn modified(&self) -> bool {
+        self.control || self.alt || self.shift || self.secondary || self.function
+    }
+
+    fn has_command_modifier(&self) -> bool {
+        self.control || self.alt || self.secondary || self.function
+    }
+
+    fn to_config(&self) -> String {
+        let mut parts = Vec::new();
+        if self.function {
+            parts.push("fn");
+        }
+        if self.control {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.secondary {
+            parts.push("secondary");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        let mut text = parts.join("-");
+        if !text.is_empty() {
+            text.push('-');
+        }
+        text.push_str(&self.key);
+        text
+    }
+
+    fn label(&self, os: OperatingSystem) -> String {
+        let mac = os == OperatingSystem::Mac;
+        let mut parts = Vec::new();
+        if self.function {
+            parts.push(if mac {
+                "fn".to_string()
+            } else {
+                "Fn".to_string()
+            });
+        }
+        if self.control {
+            parts.push(if mac {
+                "⌃".to_string()
+            } else {
+                "Ctrl".to_string()
+            });
+        }
+        if self.alt {
+            parts.push(if mac {
+                "⌥".to_string()
+            } else {
+                "Alt".to_string()
+            });
+        }
+        // Apple's convention puts Command last (⌃⌥⇧⌘), while Windows
+        // convention puts the primary modifier first (Ctrl+Alt+Shift).
+        if mac && self.shift {
+            parts.push("⇧".to_string());
+        }
+        if self.secondary {
+            parts.push(if mac {
+                "⌘".to_string()
+            } else {
+                "Ctrl".to_string()
+            });
+        }
+        if !mac && self.shift {
+            parts.push("Shift".to_string());
+        }
+        parts.push(self.key_label());
+        if mac { parts.concat() } else { parts.join("+") }
+    }
+
+    fn key_label(&self) -> String {
+        match self.key.as_str() {
+            "escape" => "Esc".to_string(),
+            "enter" => "Enter".to_string(),
+            "tab" => "Tab".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "delete" => "Delete".to_string(),
+            "space" => "Space".to_string(),
+            "up" => "↑".to_string(),
+            "down" => "↓".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
+            "pageup" => "PageUp".to_string(),
+            "pagedown" => "PageDown".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
+            "insert" => "Insert".to_string(),
+            key if key.len() == 1 => key.to_ascii_uppercase(),
+            key if key.starts_with('f') && key[1..].chars().all(|ch| ch.is_ascii_digit()) => {
+                key.to_ascii_uppercase()
+            }
+            key => {
+                let mut chars = key.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
+fn reserved_shortcuts() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "cmd-q",
+            "cmd-h",
+            "cmd-alt-h",
+            "cmd-c",
+            "cmd-v",
+            "cmd-x",
+            "cmd-a",
+            "cmd-z",
+            "cmd-shift-z",
+            "cmd-y",
+            "cmd-r",
+            "cmd-shift-w",
+            "cmd-m",
+            "cmd-n",
+            "cmd-e",
+            "cmd-s",
+            "ctrl-r",
+            "ctrl-n",
+            "ctrl-e",
+            "ctrl-s",
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        &[
+            "ctrl-r",
+            "ctrl-n",
+            "ctrl-e",
+            "ctrl-s",
+            "ctrl-c",
+            "ctrl-v",
+            "ctrl-x",
+            "ctrl-a",
+            "ctrl-z",
+            "ctrl-shift-z",
+            "ctrl-y",
+        ]
+    }
+}
+
+fn shortcut_conflict(
+    action: ShortcutAction,
+    combo: &ShortcutCombo,
+    overrides: &BTreeMap<String, String>,
+    os: OperatingSystem,
+) -> Option<String> {
+    if reserved_shortcuts()
+        .iter()
+        .filter_map(|key| ShortcutCombo::from_config(key, os))
+        .any(|reserved| &reserved == combo)
+    {
+        return Some(
+            tr!(
+                "该组合键保留给系统或固定功能。",
+                "That shortcut is reserved for the system or a fixed action."
+            )
+            .to_string(),
+        );
+    }
+    for other in ShortcutAction::ALL {
+        if other == action {
+            continue;
+        }
+        if other
+            .effective_keys(overrides)
+            .iter()
+            .filter_map(|key| ShortcutCombo::from_config(key, os))
+            .any(|candidate| &candidate == combo)
+        {
+            return Some(tr!(
+                format!("该组合键已用于「{}」。", other.label()),
+                format!("That shortcut is already used by “{}”.", other.label())
+            ));
+        }
+    }
+    None
+}
+
+/// Rebuild the keymap from the bindings registered at startup, then layer the
+/// user's overrides on top. Rebuilding instead of only appending lets a reset
+/// remove old NoAction entries and keeps TextInput/editor bindings intact.
+fn apply_shortcut_bindings(
+    cx: &mut App,
+    base: &[KeyBinding],
+    overrides: &BTreeMap<String, String>,
+) {
+    cx.clear_key_bindings();
+    cx.bind_keys(base.iter().cloned());
+    let Ok(context) = KeyBindingContextPredicate::parse("OpenLiterature") else {
+        return;
+    };
+    let context = Rc::new(context);
+    let mut bindings = Vec::new();
+    for action in ShortcutAction::ALL {
+        let Some(custom) = overrides.get(action.id()) else {
+            continue;
+        };
+        let Ok(custom_binding) = KeyBinding::load(
+            custom,
+            action.action(),
+            Some(context.clone()),
+            false,
+            None,
+            cx,
+        ) else {
+            // A hand-edited invalid value should not disable the action.
+            continue;
+        };
+        for default in action.defaults() {
+            if *default == custom.as_str() {
+                continue;
+            }
+            if let Ok(disabled) = KeyBinding::load(
+                default,
+                Box::new(NoAction {}),
+                Some(context.clone()),
+                false,
+                None,
+                cx,
+            ) {
+                bindings.push(disabled);
+            }
+        }
+        bindings.push(custom_binding);
+    }
+    cx.bind_keys(bindings);
+    #[cfg(target_os = "macos")]
+    install_macos_menu(cx);
 }
 
 enum TabContent {
@@ -984,6 +1414,11 @@ struct OpenLiterature {
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
     settings_section: SettingsSection,
+    shortcuts: config::ShortcutConfig,
+    shortcut_recording: Option<ShortcutAction>,
+    shortcut_error: Option<String>,
+    shortcut_capture: Option<Subscription>,
+    base_key_bindings: Vec<KeyBinding>,
     sync_config: config::SyncConfig,
     sync_repo_input: Entity<TextInput>,
     sync_token_input: Entity<TextInput>,
@@ -1224,6 +1659,7 @@ impl OpenLiterature {
         loaded: Option<data::LoadedLibrary>,
         startup: StartupOptions,
         default_root: PathBuf,
+        base_key_bindings: Vec<KeyBinding>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1236,6 +1672,7 @@ impl OpenLiterature {
         let library_root = data_dir.clone();
         let initial_config = config::load();
         let ui = initial_config.ui.clone();
+        let shortcuts = initial_config.shortcuts.clone();
         let sync_config = initial_config.sync.clone();
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
@@ -1467,6 +1904,11 @@ impl OpenLiterature {
             settings_path_input,
             settings_path_error: None,
             settings_section: SettingsSection::General,
+            shortcuts,
+            shortcut_recording: None,
+            shortcut_error: None,
+            shortcut_capture: None,
+            base_key_bindings,
             sync_config,
             sync_repo_input,
             sync_token_input,
@@ -1495,6 +1937,7 @@ impl OpenLiterature {
         };
         app.spawn_sync_loop(cx);
         app.maybe_auto_sync(cx);
+        apply_shortcut_bindings(cx, &app.base_key_bindings, &app.shortcuts.bindings);
         app
     }
 
@@ -1953,6 +2396,9 @@ impl OpenLiterature {
         let tab = self.tabs.remove(index);
         if tab.kind == PageKind::Settings {
             self.settings_open = false;
+            self.shortcut_recording = None;
+            self.shortcut_error = None;
+            self.shortcut_capture = None;
         }
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
@@ -4472,6 +4918,9 @@ impl OpenLiterature {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.shortcut_recording = None;
+        self.shortcut_error = None;
+        self.shortcut_capture = None;
         if let Some(id) = self
             .tabs
             .iter()
@@ -4483,6 +4932,148 @@ impl OpenLiterature {
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    fn begin_shortcut_recording(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        self.shortcut_capture = None;
+        self.shortcut_recording = Some(action);
+        self.shortcut_error = None;
+        let view = cx.weak_entity();
+        self.shortcut_capture = Some(cx.intercept_keystrokes(move |event, _, cx| {
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let Some(action) = view.read(cx).shortcut_recording else {
+                return;
+            };
+            // Interceptors run before key bindings, so the shortcut being
+            // recorded cannot trigger its old action or any other action.
+            cx.stop_propagation();
+            view.update(cx, |this, cx| {
+                this.handle_shortcut_key(action, event.keystroke.clone(), cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_recording = None;
+        self.shortcut_error = None;
+        self.shortcut_capture = None;
+        cx.notify();
+    }
+
+    fn handle_shortcut_key(
+        &mut self,
+        action: ShortcutAction,
+        keystroke: Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        let os = cx.platform_info().os;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.cancel_shortcut_recording(cx);
+            return;
+        }
+        if keystroke.is_modifier_key() {
+            return;
+        }
+        let Some(combo) = ShortcutCombo::from_keystroke(&keystroke, os) else {
+            self.shortcut_error = Some(
+                tr!(
+                    "不支持该组合键；请使用 Ctrl/Cmd、Alt 或 Shift。",
+                    "That combination is not supported; use Ctrl/Cmd, Alt or Shift."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if !combo.modified() {
+            self.shortcut_error = Some(
+                tr!(
+                    "快捷键必须包含 Ctrl/Cmd、Alt 或 Shift。",
+                    "Shortcuts must include Ctrl/Cmd, Alt or Shift."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if !combo.has_command_modifier() {
+            self.shortcut_error = Some(
+                tr!(
+                    "快捷键需要 Ctrl/Cmd 或 Alt，不能只使用 Shift。",
+                    "Use Ctrl/Cmd or Alt as well; Shift alone is not enough."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(conflict) = shortcut_conflict(action, &combo, &self.shortcuts.bindings, os) {
+            self.shortcut_error = Some(conflict);
+            cx.notify();
+            return;
+        }
+
+        let mut shortcuts = self.shortcuts.clone();
+        shortcuts
+            .bindings
+            .insert(action.id().to_string(), combo.to_config());
+        if let Err(error) = config::save_shortcuts(&shortcuts) {
+            self.shortcut_error = Some(format!("{}: {error}", tr!("保存失败", "Save failed")));
+            cx.notify();
+            return;
+        }
+        apply_shortcut_bindings(cx, &self.base_key_bindings, &shortcuts.bindings);
+        self.shortcuts = shortcuts;
+        self.shortcut_recording = None;
+        self.shortcut_error = None;
+        self.shortcut_capture = None;
+        self.set_status(
+            format!(
+                "{}: {}",
+                tr!("快捷键已更新", "Shortcut updated"),
+                combo.label(os)
+            ),
+            cx,
+        );
+    }
+
+    fn reset_shortcut(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        if !self.shortcuts.bindings.contains_key(action.id()) {
+            return;
+        }
+        let mut shortcuts = self.shortcuts.clone();
+        shortcuts.bindings.remove(action.id());
+        if let Err(error) = config::save_shortcuts(&shortcuts) {
+            self.set_status(format!("{}: {error}", tr!("保存失败", "Save failed")), cx);
+            return;
+        }
+        apply_shortcut_bindings(cx, &self.base_key_bindings, &shortcuts.bindings);
+        self.shortcuts = shortcuts;
+        self.set_status(
+            format!(
+                "{}: {}",
+                tr!("已恢复默认快捷键", "Shortcut reset"),
+                action.label()
+            ),
+            cx,
+        );
+    }
+
+    fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if self.shortcuts.bindings.is_empty() {
+            return;
+        }
+        let shortcuts = config::ShortcutConfig::default();
+        if let Err(error) = config::save_shortcuts(&shortcuts) {
+            self.set_status(format!("{}: {error}", tr!("保存失败", "Save failed")), cx);
+            return;
+        }
+        apply_shortcut_bindings(cx, &self.base_key_bindings, &shortcuts.bindings);
+        self.shortcuts = shortcuts;
+        self.set_status(tr!("已恢复全部默认快捷键", "All shortcuts reset"), cx);
     }
 
     fn copy_citation(&mut self, cx: &mut Context<Self>) {
@@ -5312,11 +5903,26 @@ impl Render for OpenLiterature {
         if self.column_resize.is_some() {
             root = root.child(self.render_column_resize_overlay(cx));
         }
+        if self.shortcut_recording.is_some() {
+            root = root.child(self.render_shortcut_recorder(cx));
+        }
         root.into_any_element()
     }
 }
 
 impl OpenLiterature {
+    fn shortcut_label(&self, action: ShortcutAction, os: OperatingSystem) -> String {
+        let config = self
+            .shortcuts
+            .bindings
+            .get(action.id())
+            .cloned()
+            .unwrap_or_else(|| action.primary_default().to_string());
+        ShortcutCombo::from_config(&config, os)
+            .map(|combo| combo.label(os))
+            .unwrap_or(config)
+    }
+
     fn breadcrumb_segments(&self, title: &str) -> Vec<Div> {
         let mut segments = Vec::new();
         let names: Vec<String> = match &self.filter {
@@ -5346,6 +5952,8 @@ impl OpenLiterature {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let search_shortcut =
+            self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -5502,7 +6110,7 @@ impl OpenLiterature {
                             .min_w(px(0.))
                             .child(self.search_input.clone()),
                     )
-                    .child(ui::keycap("Ctrl F")),
+                    .child(ui::keycap(&search_shortcut)),
             )
             .child(
                 div()
@@ -10546,6 +11154,196 @@ impl OpenLiterature {
             .child(panel)
     }
 
+    fn render_shortcut_recorder(&self, cx: &mut Context<Self>) -> Div {
+        let Some(action) = self.shortcut_recording else {
+            return div();
+        };
+        let os = cx.platform_info().os;
+        let current = self.shortcut_label(action, os);
+        let error = self.shortcut_error.clone();
+        let cancel_button = div()
+            .id("shortcut-recorder-cancel")
+            .h(px(30.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().panel_alt))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_shortcut_recording(cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(tr!("取消", "Cancel")),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("shortcut-recorder-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_shortcut_recording(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("shortcut-recorder")
+                    .occlude()
+                    .w(px(430.))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(theme::colors().elevated))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(46.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(ui::icon("command", 14., theme::colors().accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("设置快捷键", "Set shortcut")),
+                            )
+                            .child(
+                                div()
+                                    .id("shortcut-recorder-close")
+                                    .size(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_shortcut_recording(cx);
+                                    }))
+                                    .child(ui::icon("x", 11., theme::colors().muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p(px(18.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!(
+                                        format!("为「{}」按下新的组合键", action.label()),
+                                        format!("Press a new combination for “{}”", action.label())
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h(px(92.))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(rgb(if error.is_some() {
+                                        theme::colors().red
+                                    } else {
+                                        theme::colors().accent
+                                    }))
+                                    .bg(rgb(theme::colors().bg))
+                                    .when_some(error.clone(), |panel, message| {
+                                        panel.child(
+                                            div()
+                                                .px(px(12.))
+                                                .text_center()
+                                                .text_size(px(10.5))
+                                                .line_height(px(16.))
+                                                .text_color(rgb(theme::colors().red))
+                                                .child(message),
+                                        )
+                                    })
+                                    .when(error.is_none(), |panel| {
+                                        panel
+                                            .child(ui::icon("command", 18., theme::colors().muted))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(tr!(
+                                                        "请按下新的组合键…",
+                                                        "Press a new combination…"
+                                                    )),
+                                            )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(tr!("当前", "Current")),
+                                    )
+                                    .child(ui::keycap(&current)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(15.))
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!(
+                                        "需包含 Ctrl/Cmd、Alt 或 Shift；Esc 取消。",
+                                        "Include Ctrl/Cmd, Alt or Shift. Esc cancels."
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .pt(px(2.))
+                                    .child(cancel_button),
+                            ),
+                    ),
+            )
+    }
+
     fn render_delete_confirm(&self, cx: &mut Context<Self>) -> Div {
         let Some(pending) = &self.pending_delete else {
             return div();
@@ -11846,6 +12644,106 @@ impl OpenLiterature {
                     );
             }
             SettingsSection::Shortcuts => {
+                let os = cx.platform_info().os;
+                let custom_count = self.shortcuts.bindings.len();
+                let mut rows = div().flex().flex_col();
+                for (index, action) in ShortcutAction::ALL.into_iter().enumerate() {
+                    if index > 0 {
+                        rows = rows.child(ui::divider());
+                    }
+                    let custom = self.shortcuts.bindings.get(action.id());
+                    let display = self.shortcut_label(action, os);
+                    let is_custom = custom.is_some();
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .py(px(9.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(action.label()),
+                            )
+                            .when(is_custom, |row| {
+                                row.child(ui::chip(tr!("自定义", "CUSTOM"), theme::colors().accent))
+                            })
+                            .child(
+                                div()
+                                    .h(px(25.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().bg))
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO)
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(if is_custom {
+                                                theme::colors().accent
+                                            } else {
+                                                theme::colors().text
+                                            }))
+                                            .child(display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("shortcut-edit-{}", action.id()).into(),
+                                    ))
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.begin_shortcut_recording(action, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("更改", "Change")),
+                                    ),
+                            )
+                            .when(is_custom, |row| {
+                                row.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("shortcut-reset-{}", action.id()).into(),
+                                        ))
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reset_shortcut(action, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().red))
+                                                .child(tr!("重置", "Reset")),
+                                        ),
+                                )
+                            }),
+                    );
+                }
                 content = content
                     .child(heading(
                         tr!("快捷键", "Shortcuts"),
@@ -11854,21 +12752,58 @@ impl OpenLiterature {
                             "These shortcuts work across the workspace."
                         ),
                     ))
-                    .child(ui::section_label(tr!("全局快捷键", "GLOBAL SHORTCUTS")))
-                    .child(shortcut("Ctrl+F", tr!("聚焦搜索", "Focus search")))
-                    .child(shortcut("Ctrl+P", tr!("快速打开文献", "Quick open")))
-                    .child(shortcut("Ctrl+Shift+P", tr!("命令面板", "Command palette")))
-                    .child(shortcut("Ctrl+B", tr!("显示/隐藏侧边栏", "Toggle sidebar")))
-                    .child(shortcut(
-                        "Ctrl+Alt+B",
-                        tr!("显示/隐藏 Agent 侧栏", "Toggle agent sidebar"),
-                    ))
-                    .child(shortcut("Ctrl+W", tr!("关闭当前标签", "Close current tab")))
-                    .child(shortcut("Ctrl+T", tr!("新建标签页", "New tab")))
-                    .child(shortcut("Ctrl+Shift+C", tr!("复制引用", "Copy citation")))
-                    .child(shortcut("Ctrl+Shift+T", tr!("切换主题", "Toggle theme")))
-                    .child(shortcut("Ctrl+Shift+L", tr!("切换语言", "Toggle language")))
-                    .child(shortcut("Ctrl+,", tr!("打开设置", "Open settings")));
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::section_label(tr!("全局快捷键", "GLOBAL SHORTCUTS")))
+                            .when(custom_count > 0, |row| {
+                                row.child(ui::chip(
+                                    &custom_count.to_string(),
+                                    theme::colors().faint,
+                                ))
+                            })
+                            .child(div().flex_1())
+                            .when(custom_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("shortcut-reset-all")
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_all_shortcuts(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().muted))
+                                                .child(tr!("全部恢复默认", "Reset all")),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .px(px(14.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(rows),
+                    )
+                    .child(hint(tr!(
+                        "点击“更改”后按下新的组合键，Esc 取消。自定义结果保存在当前书库的 config/config.json 中；跨设备同步时 Command 与 Ctrl 会自动对应。",
+                        "Click Change, then press a new combination. Esc cancels. Overrides are stored in the workspace config/config.json; Command and Ctrl map automatically across devices."
+                    )
+                    .to_string()));
             }
             SettingsSection::Appearance => {
                 content = content
@@ -13481,4 +14416,76 @@ fn format_count(count: usize) -> String {
         output.push(ch);
     }
     output
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_shortcuts_are_portable_and_display_natively() {
+        let mac = ShortcutCombo::from_config("secondary-shift-p", OperatingSystem::Mac).unwrap();
+        assert!(mac.secondary);
+        assert!(mac.shift);
+        assert!(!mac.control);
+        assert_eq!(mac.to_config(), "secondary-shift-p");
+        assert_eq!(mac.label(OperatingSystem::Mac), "⇧⌘P");
+
+        let windows =
+            ShortcutCombo::from_config("secondary-shift-p", OperatingSystem::Windows).unwrap();
+        assert!(windows.secondary);
+        assert!(windows.shift);
+        assert!(!windows.control);
+        assert_eq!(windows.to_config(), "secondary-shift-p");
+        assert_eq!(windows.label(OperatingSystem::Windows), "Ctrl+Shift+P");
+    }
+
+    #[test]
+    fn mac_control_and_command_remain_distinct() {
+        let control = ShortcutCombo::from_config("ctrl-f", OperatingSystem::Mac).unwrap();
+        assert!(control.control);
+        assert!(!control.secondary);
+        assert_eq!(control.to_config(), "ctrl-f");
+
+        let command = ShortcutCombo::from_config("cmd-f", OperatingSystem::Mac).unwrap();
+        assert!(!command.control);
+        assert!(command.secondary);
+        assert_eq!(command.to_config(), "secondary-f");
+    }
+
+    #[test]
+    fn conflicts_use_effective_bindings() {
+        let os = OperatingSystem::Mac;
+        let quick_open = ShortcutCombo::from_config("secondary-p", os).expect("valid shortcut");
+        assert!(
+            shortcut_conflict(
+                ShortcutAction::FocusSearch,
+                &quick_open,
+                &BTreeMap::new(),
+                os
+            )
+            .is_some()
+        );
+
+        let overrides = BTreeMap::from([(
+            ShortcutAction::OpenQuickOpen.id().to_string(),
+            "secondary-shift-p".to_string(),
+        )]);
+        assert!(
+            shortcut_conflict(ShortcutAction::FocusSearch, &quick_open, &overrides, os).is_none()
+        );
+    }
+
+    #[test]
+    fn reserved_and_unmodified_shortcuts_are_rejected() {
+        let os = OperatingSystem::Mac;
+        let save = ShortcutCombo::from_config("secondary-s", os).unwrap();
+        assert!(
+            shortcut_conflict(ShortcutAction::FocusSearch, &save, &BTreeMap::new(), os).is_some()
+        );
+
+        let plain = ShortcutCombo::from_config("f", os).unwrap();
+        assert!(!plain.modified());
+        assert!(!plain.has_command_modifier());
+    }
 }
