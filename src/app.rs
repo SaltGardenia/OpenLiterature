@@ -550,7 +550,7 @@ enum SettingsSection {
     Appearance,
     Library,
     Sync,
-    Agent,
+    Models,
     About,
 }
 
@@ -561,7 +561,7 @@ impl SettingsSection {
         Self::Appearance,
         Self::Library,
         Self::Sync,
-        Self::Agent,
+        Self::Models,
         Self::About,
     ];
 
@@ -572,7 +572,7 @@ impl SettingsSection {
             Self::Appearance => tr!("外观", "Appearance"),
             Self::Library => tr!("书库", "Library"),
             Self::Sync => tr!("同步", "Sync"),
-            Self::Agent => "Agent",
+            Self::Models => tr!("模型", "Models"),
             Self::About => tr!("关于", "About"),
         }
     }
@@ -584,7 +584,7 @@ impl SettingsSection {
             Self::Appearance => "sun",
             Self::Library => "library",
             Self::Sync => "refresh",
-            Self::Agent => "sparkles",
+            Self::Models => "sparkles",
             Self::About => "info",
         }
     }
@@ -1307,6 +1307,11 @@ impl OpenLiterature {
         cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
             AgentEvent::LibraryChanged => this.schedule_reload(cx),
             AgentEvent::OpenSettings => {
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::OpenModels => {
+                this.settings_section = SettingsSection::Models;
                 this.pending_open_settings = true;
                 cx.notify();
             }
@@ -12155,13 +12160,13 @@ impl OpenLiterature {
                     )
                     .to_string()));
             }
-            SettingsSection::Agent => {
+            SettingsSection::Models => {
                 content = content
                     .child(heading(
-                        tr!("Agent", "Agent"),
+                        tr!("模型", "Models"),
                         tr!(
-                            "右侧栏文献 agent 的供应商、模型与上下文管理。",
-                            "Providers, models and context management for the sidebar agent."
+                            "配置右侧栏 Agent 使用的供应商与模型；API Key 只保存在本机。",
+                            "Providers and models for the sidebar agent. API keys stay on this machine."
                         ),
                     ))
                     .child(
@@ -12212,8 +12217,8 @@ impl OpenLiterature {
                     )))
                     .child(
                         hint(tr!(
-                            "所有文献、笔记与 PDF 都保存在本机；设置与 Agent 供应商配置保存在应用配置目录。",
-                            "Papers, notes and PDFs stay on this machine; settings and agent providers live in the app config directory."
+                            "所有文献、笔记与 PDF 都保存在本机；设置与模型供应商配置保存在应用配置目录。",
+                            "Papers, notes and PDFs stay on this machine; settings and model providers live in the app config directory."
                         )
                         .to_string()),
                     )
