@@ -51,6 +51,26 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub enabled: bool,
+    /// HTTPS clone URL. Never contains a token.
+    pub repository: String,
+    /// Automatic sync interval while the app is open.
+    pub interval_minutes: u32,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repository: String::new(),
+            interval_minutes: 15,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -63,6 +83,7 @@ pub struct Config {
     pub workspace_id: String,
     pub overview_columns: Vec<ColumnPref>,
     pub agent: crate::agent::config::AgentConfig,
+    pub sync: SyncConfig,
     pub ui: UiConfig,
 }
 
@@ -77,6 +98,8 @@ struct Locator {
 struct SecretStore {
     version: u32,
     keys: BTreeMap<String, String>,
+    #[serde(default)]
+    sync_tokens: BTreeMap<String, String>,
 }
 
 static ACTIVE_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
@@ -100,11 +123,17 @@ fn set_active_root(root: &Path) {
 
 /// The machine-local locator. This file contains only the last workspace path;
 /// all settings and content live inside the workspace itself.
-pub fn locator_path() -> PathBuf {
+pub fn app_config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OPENLITERATURE_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(CONFIG_DIR)
-        .join(CONFIG_FILE)
+}
+
+pub fn locator_path() -> PathBuf {
+    app_config_dir().join(CONFIG_FILE)
 }
 
 /// Turn a user-entered folder into an absolute path. Relative paths and `~`
@@ -435,6 +464,7 @@ fn load_secret_store(path: &Path) -> Result<SecretStore> {
         return Ok(SecretStore {
             version: 1,
             keys: BTreeMap::new(),
+            sync_tokens: BTreeMap::new(),
         });
     }
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -579,6 +609,62 @@ fn strip_workspace_secrets(config_path: &Path, secret_path: &Path) -> Result<()>
         save_to(config_path, &config)?;
     }
     Ok(())
+}
+
+pub fn save_sync(sync: &SyncConfig) -> Result<()> {
+    let mut config = load();
+    config.sync = sync.clone();
+    save(&config)
+}
+
+fn set_sync_token_at(path: &Path, repository: &str, token: &str) -> Result<()> {
+    let repository = repository.trim();
+    if repository.is_empty() {
+        return Err(anyhow::anyhow!("选择同步仓库后才能保存 token"));
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(anyhow::anyhow!("token 不能为空"));
+    }
+    let mut store = load_secret_store(path)?;
+    store
+        .sync_tokens
+        .insert(repository.to_string(), token.to_string());
+    if store.version == 0 {
+        store.version = 1;
+    }
+    save_secret_store(path, &store)
+}
+
+fn get_sync_token_at(path: &Path, repository: &str) -> Result<Option<String>> {
+    let repository = repository.trim();
+    if repository.is_empty() {
+        return Ok(None);
+    }
+    let store = load_secret_store(path)?;
+    Ok(store.sync_tokens.get(repository).cloned())
+}
+
+fn clear_sync_token_at(path: &Path, repository: &str) -> Result<()> {
+    let mut store = load_secret_store(path)?;
+    store.sync_tokens.remove(repository.trim());
+    save_secret_store(path, &store)
+}
+
+pub fn save_sync_token(repository: &str, token: &str) -> Result<()> {
+    set_sync_token_at(&secrets_path(), repository, token)
+}
+
+pub fn sync_token(repository: &str) -> Result<Option<String>> {
+    get_sync_token_at(&secrets_path(), repository)
+}
+
+pub fn has_sync_token(repository: &str) -> bool {
+    sync_token(repository).ok().flatten().is_some()
+}
+
+pub fn clear_sync_token(repository: &str) -> Result<()> {
+    clear_sync_token_at(&secrets_path(), repository)
 }
 
 pub fn save_library_root(root: &Path) -> Result<()> {
@@ -758,6 +844,62 @@ mod tests {
         let provider = provider_with_key("provider-1", "");
         let value = serde_json::to_value(&provider).unwrap();
         assert!(value.get("api_key").is_none());
+    }
+
+    #[test]
+    fn sync_tokens_live_in_the_local_secret_store() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let config_path = sandbox.path().join("config.json");
+        let secrets_path = sandbox.path().join(SECRETS_FILE);
+        let repository = "https://github.com/example/library.git";
+        let config = Config {
+            sync: SyncConfig {
+                enabled: true,
+                repository: repository.to_string(),
+                interval_minutes: 5,
+            },
+            ..Default::default()
+        };
+        save_to(&config_path, &config).unwrap();
+        set_sync_token_at(&secrets_path, repository, "ghp-local-only").unwrap();
+
+        let stored = fs::read_to_string(&config_path).unwrap();
+        assert!(!stored.contains("ghp-local-only"));
+        assert!(!stored.contains("sync_tokens"));
+        assert_eq!(
+            get_sync_token_at(&secrets_path, repository)
+                .unwrap()
+                .as_deref(),
+            Some("ghp-local-only")
+        );
+
+        clear_sync_token_at(&secrets_path, repository).unwrap();
+        assert!(
+            get_sync_token_at(&secrets_path, repository)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sync_tokens_are_keyed_by_repository() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let secrets_path = sandbox.path().join(SECRETS_FILE);
+        let first = "https://github.com/example/first.git";
+        let second = "https://github.com/example/second.git";
+        set_sync_token_at(&secrets_path, first, "token-first").unwrap();
+        set_sync_token_at(&secrets_path, second, "token-second").unwrap();
+
+        assert_eq!(
+            get_sync_token_at(&secrets_path, first).unwrap().as_deref(),
+            Some("token-first")
+        );
+        clear_sync_token_at(&secrets_path, first).unwrap();
+        assert!(get_sync_token_at(&secrets_path, first).unwrap().is_none());
+        assert_eq!(
+            get_sync_token_at(&secrets_path, second).unwrap().as_deref(),
+            Some("token-second")
+        );
     }
 
     #[test]

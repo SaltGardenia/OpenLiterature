@@ -158,6 +158,50 @@ pub fn run() {
         std::process::exit(if outcome.is_error { 2 } else { 0 });
     }
 
+    if startup.sync {
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
+        if let Err(error) = library_db::ensure_library(&root) {
+            eprintln!("could not open library: {error:#}");
+            std::process::exit(1);
+        }
+        let config = config::load();
+        let repository = config.sync.repository.trim().to_string();
+        if repository.is_empty() {
+            eprintln!("sync repository is not configured");
+            std::process::exit(2);
+        }
+        let token = match config::sync_token(&repository) {
+            Ok(Some(token)) => token,
+            _ => {
+                eprintln!("sync token is not saved on this machine");
+                std::process::exit(2);
+            }
+        };
+        match crate::sync::sync_workspace(&root, &repository, &token) {
+            Ok(outcome) => {
+                if outcome.pulled {
+                    let _ = library_db::reconcile_folder_index(&root);
+                }
+                println!("{}", outcome.message);
+                println!(
+                    "pulled={} pushed={} committed={}",
+                    outcome.pulled, outcome.pushed, outcome.committed
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("sync failed: {error:#}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     let default_root = startup_root
         .clone()
         .unwrap_or_else(config::default_library_root);
@@ -367,6 +411,7 @@ struct StartupOptions {
     tool: Option<String>,
     tool_args: String,
     list_tools: bool,
+    sync: bool,
 }
 
 impl StartupOptions {
@@ -378,12 +423,14 @@ impl StartupOptions {
             tool: None,
             tool_args: "{}".to_string(),
             list_tools: false,
+            sync: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--dump" => options.dump = true,
                 "--list-tools" => options.list_tools = true,
+                "--sync" => options.sync = true,
                 "--tool" => {
                     if let Some(name) = args.next() {
                         options.tool = Some(name);
@@ -424,11 +471,12 @@ impl StartupOptions {
 fn print_help() {
     println!(
         "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
-         用法: openliterature [--library <路径>] [--add <标识>] [--dump] [--tool <名称> --args <JSON>] [--list-tools]\n\n\
+         用法: openliterature [--library <路径>] [--add <标识>] [--dump] [--sync] [--tool <名称> --args <JSON>] [--list-tools]\n\n\
          选项:\n  \
          --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
          --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
          --dump            在终端打印书库摘要后退出\n  \
+         --sync            执行一次 Git 同步后退出\n  \
          --list-tools      列出 agent 工具后退出\n  \
          --tool <名称>     直接执行一个 agent 工具后退出（结果以 JSON 打印）\n  \
          --args <JSON>     传给 --tool 的参数对象\n  \
@@ -501,16 +549,18 @@ enum SettingsSection {
     Shortcuts,
     Appearance,
     Library,
+    Sync,
     Agent,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Shortcuts,
         Self::Appearance,
         Self::Library,
+        Self::Sync,
         Self::Agent,
         Self::About,
     ];
@@ -521,6 +571,7 @@ impl SettingsSection {
             Self::Shortcuts => tr!("快捷键", "Shortcuts"),
             Self::Appearance => tr!("外观", "Appearance"),
             Self::Library => tr!("书库", "Library"),
+            Self::Sync => tr!("同步", "Sync"),
             Self::Agent => "Agent",
             Self::About => tr!("关于", "About"),
         }
@@ -532,6 +583,7 @@ impl SettingsSection {
             Self::Shortcuts => "command",
             Self::Appearance => "sun",
             Self::Library => "library",
+            Self::Sync => "refresh",
             Self::Agent => "sparkles",
             Self::About => "info",
         }
@@ -927,6 +979,16 @@ struct OpenLiterature {
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
     settings_section: SettingsSection,
+    sync_config: config::SyncConfig,
+    sync_repo_input: Entity<TextInput>,
+    sync_token_input: Entity<TextInput>,
+    sync_token_saved: bool,
+    sync_busy: bool,
+    sync_status: Option<String>,
+    sync_error: Option<String>,
+    sync_last_success: Option<u64>,
+    sync_last_attempt: u64,
+    sync_generation: u64,
     ui: config::UiConfig,
     pending_graph_note: Option<PathBuf>,
     columns: Vec<ColumnState>,
@@ -1166,7 +1228,9 @@ impl OpenLiterature {
         });
         let LibrarySource::Local { data_dir, .. } = &loaded.library.source;
         let library_root = data_dir.clone();
-        let ui = config::load().ui;
+        let initial_config = config::load();
+        let ui = initial_config.ui.clone();
+        let sync_config = initial_config.sync.clone();
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
         let query = String::new();
@@ -1195,6 +1259,27 @@ impl OpenLiterature {
                 library_root.display().to_string(),
                 cx,
             )
+        });
+        let sync_repo_input = cx.new(|cx| {
+            TextInput::with_content(
+                "https://github.com/user/repo.git",
+                sync_config.repository.clone(),
+                cx,
+            )
+        });
+        let sync_token_saved = config::has_sync_token(&sync_config.repository);
+        let sync_token_input = cx.new(|cx| {
+            let placeholder = if sync_token_saved {
+                tr!(
+                    "已保存（留空保持不变）",
+                    "Token saved (leave blank to keep)"
+                )
+            } else {
+                tr!("GitHub token", "GitHub token")
+            };
+            let mut input = TextInput::new(placeholder, cx);
+            input.set_masked(true, cx);
+            input
         });
         let selected_meta = selected.and_then(|id| {
             loaded
@@ -1313,7 +1398,7 @@ impl OpenLiterature {
             .detach();
         }
 
-        Self {
+        let mut app = Self {
             library: loaded.library,
             notice: loaded.notice,
             query,
@@ -1371,6 +1456,16 @@ impl OpenLiterature {
             settings_path_input,
             settings_path_error: None,
             settings_section: SettingsSection::General,
+            sync_config,
+            sync_repo_input,
+            sync_token_input,
+            sync_token_saved,
+            sync_busy: false,
+            sync_status: None,
+            sync_error: None,
+            sync_last_success: None,
+            sync_last_attempt: 0,
+            sync_generation: 0,
             ui,
             pending_graph_note: None,
             columns: load_columns(),
@@ -1385,7 +1480,10 @@ impl OpenLiterature {
             update: update::UpdateState::new(),
             update_generation: 0,
             update_auto_checked: false,
-        }
+        };
+        app.spawn_sync_loop(cx);
+        app.maybe_auto_sync(cx);
+        app
     }
 
     fn open_item_tab(&mut self, item_id: i64, cx: &mut Context<Self>) {
@@ -2022,9 +2120,320 @@ impl OpenLiterature {
     fn reload_workspace_preferences(&mut self, cx: &mut Context<Self>) {
         let config = config::load();
         self.ui = config.ui;
+        self.sync_config = config.sync;
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_busy = false;
+        self.sync_status = None;
+        self.sync_error = None;
+        self.sync_last_success = None;
+        self.sync_last_attempt = 0;
+        let repository = self.sync_config.repository.clone();
+        self.sync_repo_input.update(cx, |input, cx| {
+            input.replace_content(repository.clone(), cx)
+        });
+        self.sync_token_saved = config::has_sync_token(&repository);
+        let placeholder = if self.sync_token_saved {
+            tr!(
+                "已保存（留空保持不变）",
+                "Token saved (leave blank to keep)"
+            )
+        } else {
+            tr!("GitHub token", "GitHub token")
+        };
+        self.sync_token_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(placeholder);
+        });
         theme::apply_ui_config(&self.ui);
         self.columns = load_columns();
         cx.notify();
+        self.maybe_auto_sync(cx);
+    }
+
+    /// Start the periodic auto-sync loop. The loop only starts a sync when one
+    /// is not already running and the configured interval has elapsed.
+    fn spawn_sync_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.maybe_auto_sync(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn maybe_auto_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.sync_config.enabled
+            || self.sync_busy
+            || self.sync_config.repository.trim().is_empty()
+            || !config::has_sync_token(&self.sync_config.repository)
+        {
+            return;
+        }
+        let interval = u64::from(self.sync_config.interval_minutes.max(1)) * 60;
+        let now = unix_now();
+        if self.sync_last_attempt != 0 && now.saturating_sub(self.sync_last_attempt) < interval {
+            return;
+        }
+        self.start_sync(false, cx);
+    }
+
+    fn save_sync_settings(&mut self, enable: Option<bool>, sync_now: bool, cx: &mut Context<Self>) {
+        let raw = self.sync_repo_input.read(cx).content().trim().to_string();
+        let repository = match crate::sync::validate_repository(&raw) {
+            Ok(repository) => repository,
+            Err(error) => {
+                self.sync_error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let token = self.sync_token_input.read(cx).content().trim().to_string();
+        if token.is_empty() && !config::has_sync_token(&repository) {
+            self.sync_error =
+                Some(tr!("请输入 GitHub token。", "Enter a GitHub token.").to_string());
+            cx.notify();
+            return;
+        }
+        if !token.is_empty()
+            && let Err(error) = config::save_sync_token(&repository, &token)
+        {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+
+        let mut settings = self.sync_config.clone();
+        settings.repository = repository.clone();
+        if let Some(enable) = enable {
+            settings.enabled = enable;
+        }
+        if settings.interval_minutes == 0 {
+            settings.interval_minutes = 15;
+        }
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+
+        self.sync_config = settings;
+        self.sync_repo_input
+            .update(cx, |input, cx| input.replace_content(repository, cx));
+        self.sync_token_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(tr!(
+                "已保存（留空保持不变）",
+                "Token saved (leave blank to keep)"
+            ));
+        });
+        self.sync_token_saved = true;
+        self.sync_error = None;
+        if sync_now {
+            self.start_sync(true, cx);
+        } else {
+            self.sync_status = Some(
+                if self.sync_config.enabled {
+                    tr!("自动同步已开启", "Automatic sync is on")
+                } else {
+                    tr!("设置已保存", "Settings saved")
+                }
+                .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn toggle_sync_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            if self.sync_config.repository.trim().is_empty() {
+                self.sync_error = Some(
+                    tr!(
+                        "请先填写仓库链接和 token，再开启自动同步。",
+                        "Enter a repository and token before enabling automatic sync."
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if !config::has_sync_token(&self.sync_config.repository) {
+                self.sync_error =
+                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
+                cx.notify();
+                return;
+            }
+        }
+        let mut settings = self.sync_config.clone();
+        settings.enabled = enabled;
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_config = settings;
+        self.sync_error = None;
+        if enabled {
+            self.start_sync(false, cx);
+        } else {
+            self.sync_status = Some(tr!("自动同步已关闭", "Automatic sync is off").to_string());
+            cx.notify();
+        }
+    }
+
+    fn set_sync_interval(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        let mut settings = self.sync_config.clone();
+        settings.interval_minutes = minutes.max(1);
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_config = settings;
+        self.sync_error = None;
+        cx.notify();
+    }
+
+    fn clear_sync_token(&mut self, cx: &mut Context<Self>) {
+        let repository = self.sync_config.repository.clone();
+        if let Err(error) = config::clear_sync_token(&repository) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_token_saved = false;
+        self.sync_token_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(tr!("GitHub token", "GitHub token"));
+        });
+        let mut settings = self.sync_config.clone();
+        settings.enabled = false;
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_config = settings;
+        self.sync_error = None;
+        self.sync_status = Some(
+            tr!(
+                "已清除 token，自动同步已关闭",
+                "Token cleared; automatic sync is off"
+            )
+            .to_string(),
+        );
+        cx.notify();
+    }
+
+    fn start_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.sync_busy {
+            if manual {
+                self.set_status(tr!("同步正在进行…", "Sync is already running…"), cx);
+            }
+            return;
+        }
+        let repository = self.sync_config.repository.clone();
+        if repository.trim().is_empty() {
+            self.sync_error = Some(
+                tr!(
+                    "请先填写 GitHub 仓库链接。",
+                    "Enter a GitHub repository URL."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let token = match config::sync_token(&repository) {
+            Ok(Some(token)) if !token.trim().is_empty() => token,
+            Ok(_) => {
+                self.sync_error =
+                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.sync_error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let root = self.library_root.clone();
+        self.sync_busy = true;
+        self.sync_error = None;
+        self.sync_status = Some(tr!("正在同步…", "Syncing…").to_string());
+        self.sync_last_attempt = unix_now();
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        let generation = self.sync_generation;
+        if manual {
+            self.set_status(tr!("正在同步…", "Syncing…"), cx);
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::sync::sync_workspace(&root, &repository, &token) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sync_generation != generation {
+                    return;
+                }
+                this.sync_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        this.sync_error = None;
+                        this.sync_last_success = Some(unix_now());
+                        this.sync_status = Some(outcome.message.clone());
+                        if outcome.pulled {
+                            if let Err(error) =
+                                library_db::reconcile_folder_index(&this.library_root)
+                            {
+                                this.notice = Some(data::Notice::new(
+                                    format!("同步后重建条目索引失败：{error}"),
+                                    format!(
+                                        "Could not rebuild the entry index after sync: {error}"
+                                    ),
+                                ));
+                            }
+                            this.reload_silent(cx);
+                        }
+                        if manual {
+                            this.set_status(
+                                format!(
+                                    "{}{}",
+                                    tr!("同步完成：", "Sync finished: "),
+                                    outcome.message
+                                ),
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        this.sync_error = Some(message.clone());
+                        this.sync_status = None;
+                        if manual {
+                            this.set_status(
+                                format!("{}{}", tr!("同步失败：", "Sync failed: "), message),
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn create_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -11389,6 +11798,363 @@ impl OpenLiterature {
                         .to_string()),
                     );
             }
+            SettingsSection::Sync => {
+                let enabled = self.sync_config.enabled;
+                let busy = self.sync_busy;
+                let token_saved = self.sync_token_saved;
+                let input_box = |element: gpui::Div| {
+                    element
+                        .h(px(34.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::colors().bg))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                };
+                let button = |id: &'static str, label: &'static str, primary: bool| {
+                    div()
+                        .id(id)
+                        .h(px(34.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(rgb(if primary {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().panel_alt
+                        }))
+                        .border_1()
+                        .border_color(rgb(if primary {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(if primary {
+                                    theme::colors().bg
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(label),
+                        )
+                };
+
+                content = content
+                    .child(heading(
+                        tr!("同步", "Sync"),
+                        tr!(
+                            "用 GitHub 仓库在多台设备之间同步整个书库文件夹。",
+                            "Sync the whole library folder across devices with a GitHub repository."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("GITHUB 仓库", "GITHUB REPOSITORY")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("network", 14., theme::colors().muted))
+                            .child(
+                                input_box(div())
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.save_sync_settings(Some(true), true, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.sync_repo_input.clone()),
+                            )
+                            .child(
+                                button("sync-save", tr!("保存并同步", "Save and sync"), true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_sync_settings(Some(true), true, cx);
+                                    })),
+                            )
+                            .child(
+                                button("sync-now", tr!("立即同步", "Sync now"), false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_sync_settings(None, true, cx);
+                                    })),
+                            ),
+                    )
+                    .child(hint(tr!(
+                        "使用 HTTPS 链接，例如 https://github.com/user/library.git；空仓库或有内容的仓库都可以。",
+                        "Use an HTTPS URL such as https://github.com/user/library.git; empty and existing repositories both work."
+                    )
+                    .to_string()))
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("访问令牌", "ACCESS TOKEN")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("database", 14., theme::colors().muted))
+                            .child(
+                                input_box(div())
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.save_sync_settings(Some(true), true, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.sync_token_input.clone()),
+                            )
+                            .when(token_saved, |element| {
+                                element
+                                    .child(ui::chip(
+                                        tr!("已保存", "SAVED"),
+                                        theme::colors().green,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("sync-clear-token")
+                                            .h(px(34.))
+                                            .px(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_sync_token(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(theme::colors().red))
+                                                    .child(tr!("清除", "Clear")),
+                                            ),
+                                    )
+                            }),
+                    )
+                    .child(hint(tr!(
+                        "token 只保存在本机应用配置目录，不会写进书库或 Git 远程地址。",
+                        "The token is stored only in the local app config directory, never in the library or the Git remote URL."
+                    )
+                    .to_string()))
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("自动同步", "AUTOMATIC SYNC")))
+                    .child(
+                        div()
+                            .id("sync-toggle-row")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_sync_enabled(!enabled, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(tr!(
+                                                "应用打开时自动同步",
+                                                "Sync automatically while the app is open"
+                                            )),
+                                    )
+                                    .child(hint(tr!(
+                                        "启动时和间隔到期后，自动提交本地修改、拉取并推送。",
+                                        "On launch and when the interval elapses, commit local changes, pull and push."
+                                    )
+                                    .to_string())),
+                            )
+                            .child(
+                                div()
+                                    .id("sync-toggle")
+                                    .w(px(36.))
+                                    .h(px(20.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(if enabled {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .mt(px(3.))
+                                            .ml(px(if enabled { 19. } else { 3. }))
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::colors().bg)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!("同步间隔", "Interval")),
+                            )
+                            .children([5u32, 15, 30, 60].into_iter().map(|minutes| {
+                                let active = self.sync_config.interval_minutes == minutes;
+                                let id = match minutes {
+                                    5 => "sync-interval-5",
+                                    15 => "sync-interval-15",
+                                    30 => "sync-interval-30",
+                                    _ => "sync-interval-60",
+                                };
+                                div()
+                                    .id(id)
+                                    .h(px(26.))
+                                    .min_w(px(50.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if active {
+                                        theme::colors().selection
+                                    } else {
+                                        theme::colors().panel_alt
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_sync_interval(minutes, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(if active {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().muted
+                                            }))
+                                            .child(if minutes == 60 {
+                                                tr!("1 小时", "1 hour").to_string()
+                                            } else {
+                                                format!("{minutes} {}", tr!("分钟", "min"))
+                                            }),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .when(busy || self.sync_status.is_some() || self.sync_error.is_some(), |element| {
+                                element.child(ui::divider())
+                            })
+                            .when_some(self.sync_error.clone(), |element, error| {
+                                element.child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::colors().panel_alt))
+                                        .border_1()
+                                        .border_color(rgb(theme::colors().red))
+                                        .child(ui::icon("info", 13., theme::colors().red))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_size(px(9.5))
+                                                .line_height(px(15.))
+                                                .text_color(rgb(theme::colors().red))
+                                                .child(error),
+                                        ),
+                                )
+                            })
+                            .when(self.sync_error.is_none(), |element| {
+                                element.when_some(self.sync_status.clone(), |element, status| {
+                                    element.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px(px(10.))
+                                            .py(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(theme::colors().panel_alt))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().border))
+                                            .child(ui::icon(
+                                                if busy { "refresh" } else { "check" },
+                                                13.,
+                                                if busy {
+                                                    theme::colors().accent
+                                                } else {
+                                                    theme::colors().green
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(9.5))
+                                                    .line_height(px(15.))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(status),
+                                            ),
+                                    )
+                                })
+                            }),
+                    )
+                    .when_some(self.sync_last_success, |element, timestamp| {
+                        element.child(hint(format!(
+                            "{} {}",
+                            tr!("上次成功同步：", "Last successful sync:"),
+                            relative_time(timestamp)
+                        )))
+                    })
+                    .child(ui::divider())
+                    .child(hint(tr!(
+                        "同步以整个书库文件夹为单位；同一时间只应在一台设备上编辑。多台设备同时改动同一份数据库时，同步会停止并提示冲突，不会静默覆盖。",
+                        "Sync covers the whole library folder. Edit on one device at a time. If two devices change the same database concurrently, sync stops and reports the conflict instead of overwriting silently."
+                    )
+                    .to_string()));
+            }
             SettingsSection::Agent => {
                 content = content
                     .child(heading(
@@ -12426,6 +13192,42 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn relative_time(timestamp: u64) -> String {
+    let seconds = unix_now().saturating_sub(timestamp);
+    if seconds < 60 {
+        return tr!("刚刚", "just now").to_string();
+    }
+    if seconds < 3600 {
+        let minutes = seconds / 60;
+        return if i18n::is_zh() {
+            format!("{minutes} 分钟前")
+        } else {
+            format!("{minutes} min ago")
+        };
+    }
+    if seconds < 86_400 {
+        let hours = seconds / 3600;
+        return if i18n::is_zh() {
+            format!("{hours} 小时前")
+        } else {
+            format!("{hours} h ago")
+        };
+    }
+    let days = seconds / 86_400;
+    if i18n::is_zh() {
+        format!("{days} 天前")
+    } else {
+        format!("{days} d ago")
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn format_count(count: usize) -> String {

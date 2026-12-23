@@ -883,6 +883,13 @@ pub struct NewItemRecord {
     pub pdf_relative_path: Option<String>,
 }
 
+/// Add index rows for entry folders that were created outside this device
+/// (for example by a sync pull) but are missing from the local database. Rows
+/// are only added, never removed, so existing metadata is preserved.
+pub fn reconcile_folder_index(root: &Path) -> Result<()> {
+    rebuild_index_from_folders(root)
+}
+
 /// Create the folder layout and an empty SQLite index if needed.
 pub fn ensure_library(root: &Path) -> Result<Library> {
     fs::create_dir_all(root.join("items"))
@@ -3060,6 +3067,29 @@ Hello **world**",
             .find(|item| item.key == "group/Recovered-Paper")
             .expect("nested entry is rebuilt from its metadata file");
         assert_eq!(item.folder, root.join("items/group/Recovered-Paper"));
+    }
+
+    #[test]
+    fn reconciles_folders_added_after_the_database_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        ensure_library(&source).unwrap();
+        ensure_library(&target).unwrap();
+        let (key, folder) =
+            create_manual_item_in(&source, &source.join("items"), "Synced Paper").unwrap();
+        fs::rename(&folder, target.join("items").join("Synced-Paper")).unwrap();
+
+        assert!(
+            load(&target.join(LIBRARY_DB))
+                .unwrap()
+                .items
+                .iter()
+                .all(|item| item.key != key)
+        );
+        reconcile_folder_index(&target).unwrap();
+        let library = load(&target.join(LIBRARY_DB)).unwrap();
+        assert!(library.items.iter().any(|item| item.key == "Synced-Paper"));
     }
 
     #[test]

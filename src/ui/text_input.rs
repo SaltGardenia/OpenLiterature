@@ -61,6 +61,7 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    masked: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -77,6 +78,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder: placeholder.into(),
+            masked: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -117,6 +119,24 @@ impl TextInput {
 
     pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
         self.placeholder = placeholder.into();
+    }
+
+    /// Render the content as bullets while keeping the real value available to
+    /// callers. Used for tokens and other secrets.
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        self.masked = masked;
+        self.last_layout = None;
+        cx.notify();
+    }
+
+    fn display_content(&self) -> SharedString {
+        if self.masked && !self.content.is_empty() {
+            // Keep one mask byte per content byte so cursor and selection
+            // offsets still line up with the stored value.
+            SharedString::from("*".repeat(self.content.len()))
+        } else {
+            self.content.clone()
+        }
     }
 
     pub fn replace_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -492,7 +512,7 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<gpui::Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_content() {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
@@ -528,7 +548,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_content() {
             return None;
         }
         let utf8_index = last_layout.closest_index_for_x(line_point.x);
@@ -581,7 +601,7 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
+        let content = input.display_content();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
