@@ -14,6 +14,20 @@ pub fn specs() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "skill",
+                "description": "Load one skill's full instructions. Call it before a task that names a skill or clearly matches an entry in the available skills list.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "The exact skill name from the available skills list."}
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "skill_list",
                 "description": "List local skills available on this machine. Skills are Markdown playbooks under the library's skills/ folder or the app config skills/ folder.",
                 "parameters": {"type": "object", "properties": {}}
@@ -41,8 +55,8 @@ pub fn execute(
     args: &Value,
 ) -> Option<Result<ToolOutcome>> {
     let result = match name {
+        "skill" | "skill_read" => skill_read(root, args),
         "skill_list" => skill_list(root),
-        "skill_read" => skill_read(root, args),
         _ => return None,
     };
     Some(result)
