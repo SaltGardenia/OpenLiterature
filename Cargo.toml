@@ -13,7 +13,9 @@ env_logger = "0.11"
 hayro = "0.10"
 gpui = "0.3.0"
 gpui-component = "1.1.0"
-gpui_platform = "0.3.0"
+# `font-kit` enables the CoreText text shaper on macOS. Without it the macOS
+# backend falls back to `NoopTextSystem` and renders no text at all.
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 raw-window-handle = "0.6"
 roxmltree = "0.21"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
