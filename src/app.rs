@@ -36,6 +36,7 @@ use crate::{
         note_workspace::{NoteEvent, NoteWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
         text_input::TextInput,
+        web_page::WebPage,
     },
     update,
 };
@@ -550,6 +551,7 @@ enum PageKind {
     Graph,
     Templates,
     Prompts,
+    Ccfddl,
     Settings,
     Item(i64),
     Note { item_id: i64, path: PathBuf },
@@ -1394,6 +1396,8 @@ struct OpenLiterature {
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
     next_tab_id: u64,
+    ccfddl_page: Option<WebPage>,
+    ccfddl_error: Option<String>,
     search_menu_open: bool,
     expanded_dirs: HashSet<PathBuf>,
     selected_dir: PathBuf,
@@ -1894,6 +1898,8 @@ impl OpenLiterature {
             tabs,
             active_tab: Some(1),
             next_tab_id: 2,
+            ccfddl_page: None,
+            ccfddl_error: None,
             search_menu_open: false,
             expanded_dirs,
             selected_dir,
@@ -2126,6 +2132,62 @@ impl OpenLiterature {
         self.active_tab = Some(id);
         self.search_menu_open = false;
         cx.notify();
+    }
+
+    fn open_ccfddl_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The web view keeps its state while the tab is closed, so it is only
+        // created once. A failed creation can be retried from the page.
+        if self.ccfddl_page.is_none() && ui::web_page::SUPPORTED {
+            match WebPage::new(window, cx, ui::web_page::CCFDDL_URL) {
+                Ok(page) => {
+                    self.ccfddl_page = Some(page);
+                    self.ccfddl_error = None;
+                }
+                Err(error) => self.ccfddl_error = Some(error.to_string()),
+            }
+        }
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Ccfddl) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Ccfddl,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn retry_ccfddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !ui::web_page::SUPPORTED {
+            self.open_ccfddl_externally(cx);
+            return;
+        }
+        match WebPage::new(window, cx, ui::web_page::CCFDDL_URL) {
+            Ok(page) => {
+                self.ccfddl_page = Some(page);
+                self.ccfddl_error = None;
+            }
+            Err(error) => self.ccfddl_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn open_ccfddl_externally(&mut self, cx: &mut Context<Self>) {
+        cx.open_url(ui::web_page::CCFDDL_URL);
+        self.set_status(
+            tr!(
+                "已在默认浏览器中打开 ccfddl",
+                "Opened ccfddl in the default browser"
+            ),
+            cx,
+        );
     }
 
     fn open_template(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -2482,6 +2544,7 @@ impl OpenLiterature {
             PageKind::Graph => tr!("关系图", "Graph").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
+            PageKind::Ccfddl => "ccfddl".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Item(item_id) => self
                 .library
@@ -2531,6 +2594,7 @@ impl OpenLiterature {
             PageKind::Graph => "network",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
+            PageKind::Ccfddl => "globe",
             PageKind::Settings => "settings",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
@@ -6025,6 +6089,11 @@ impl OpenLiterature {
             .is_focused(window);
         let search_shortcut =
             self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
+        let ccfddl_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::Ccfddl)
+        });
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -6129,7 +6198,52 @@ impl OpenLiterature {
                         }),
                         cx,
                         |this, _, _, cx| this.open_prompts_tab(cx),
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .id("open-ccfddl")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(if ccfddl_active {
+                                rgb(theme::colors().active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!(
+                                "打开 ccfddl 会议截止日期",
+                                "Open ccfddl conference deadlines"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_ccfddl_tab(window, cx);
+                            }))
+                            .child(ui::icon(
+                                "globe",
+                                12.,
+                                if ccfddl_active {
+                                    theme::colors().text_strong
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_family(theme::MONO)
+                                    .font_weight(theme::medium())
+                                    .text_color(rgb(if ccfddl_active {
+                                        theme::colors().text_strong
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child("ccfddl"),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -7686,6 +7800,24 @@ impl OpenLiterature {
         .into_any_element()
     }
 
+    fn has_modal_overlay(&self) -> bool {
+        // The Windows child web view is a native window painted above GPUI, so
+        // it has to step aside while a menu or dialog is on screen.
+        self.palette.is_some()
+            || self.import_open
+            || self.new_item_open
+            || self.fs_dialog.is_some()
+            || self.metadata_fetch.is_some()
+            || self.pending_delete.is_some()
+            || self.tree_menu.is_some()
+            || self.columns_menu.is_some()
+            || self.tag_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.shortcut_recording.is_some()
+            || self.panel_resize.is_some()
+            || self.search_menu_open
+    }
+
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
@@ -7712,6 +7844,11 @@ impl OpenLiterature {
             .h_full()
             .bg(rgb(theme::colors().bg));
         workspace = workspace.child(self.render_tab_bar(cx));
+        let ccfddl_visible = matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _)))
+            && !self.has_modal_overlay();
+        if let Some(page) = &self.ccfddl_page {
+            page.set_visible(ccfddl_visible);
+        }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
             Some((PageKind::Library, _, _, _)) => {
@@ -7732,6 +7869,9 @@ impl OpenLiterature {
             Some((PageKind::Prompts, _, _, _)) => {
                 self.render_prompts_page(window, cx).into_any_element()
             }
+            Some((PageKind::Ccfddl, _, _, _)) => self
+                .render_ccfddl_page(cx, ccfddl_visible)
+                .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
@@ -8891,6 +9031,157 @@ impl OpenLiterature {
             .child(div().h(px(14.)))
             .child(cards)
             .into_any_element()
+    }
+
+    fn render_ccfddl_page(&self, cx: &mut Context<Self>, visible: bool) -> AnyElement {
+        let page = div()
+            .id("ccfddl-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .bg(rgb(theme::colors().bg));
+
+        if let Some(web_page) = &self.ccfddl_page {
+            return page.child(web_page.element(visible)).into_any_element();
+        }
+
+        let (title, detail) = if ui::web_page::SUPPORTED {
+            match &self.ccfddl_error {
+                Some(error) => (
+                    tr!("无法加载 ccfddl", "Could not load ccfddl").to_string(),
+                    format!(
+                        "{}\n{}",
+                        tr!(
+                            "内嵌浏览器启动失败，请在默认浏览器中打开。",
+                            "The embedded browser could not start. Open the site in your default browser instead."
+                        ),
+                        error
+                    ),
+                ),
+                None => (
+                    tr!("正在打开 ccfddl", "Opening ccfddl").to_string(),
+                    tr!(
+                        "会议截止日期页面正在加载。",
+                        "The conference deadline page is loading."
+                    )
+                    .to_string(),
+                ),
+            }
+        } else {
+            (
+                tr!(
+                    "当前平台不支持内嵌网页",
+                    "Embedded web pages are unavailable"
+                )
+                .to_string(),
+                tr!(
+                    "请在默认浏览器中打开 ccfddl。",
+                    "Open ccfddl in your default browser instead."
+                )
+                .to_string(),
+            )
+        };
+
+        let mut actions = div().flex().items_center().gap_2();
+        if ui::web_page::SUPPORTED {
+            actions = actions.child(
+                div()
+                    .id("ccfddl-retry")
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| this.retry_ccfddl(window, cx)))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("重试", "Retry")),
+                    ),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id("ccfddl-open-browser")
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .bg(rgb(theme::colors().panel_alt))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| this.open_ccfddl_externally(cx)))
+                .child(ui::icon("external-link", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("在浏览器中打开", "Open in browser")),
+                ),
+        );
+
+        page.child(
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(52.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(14.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .child(ui::icon("globe", 24., theme::colors().accent)),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child("ccfddl"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::colors().text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.))
+                        .text_center()
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(detail),
+                )
+                .child(actions)
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .child(ui::web_page::CCFDDL_URL),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_image_page(&self, path: &Path) -> AnyElement {
