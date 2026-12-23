@@ -1240,7 +1240,7 @@ fn field_or_insert_connection(
 }
 
 /// Editable metadata for an existing item.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemFields {
     pub item_type: String,
     pub title: String,
