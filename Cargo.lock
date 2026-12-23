@@ -4185,6 +4185,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64",
  "dirs",
  "env_logger",
  "gpui",
