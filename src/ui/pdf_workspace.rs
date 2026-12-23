@@ -19,7 +19,7 @@ use gpui::{
 use crate::{
     data::model::Item,
     i18n::tr,
-    pdf::{self, Annotation, AnnotationKind, AnnotationStyle, TextWord},
+    pdf::{self, Annotation, AnnotationKind, AnnotationRect, AnnotationStyle, TextWord},
     pdf_ocr, theme, ui,
 };
 
@@ -57,16 +57,136 @@ enum TextSource {
     Ocr,
 }
 
+/// One character of a page's on-screen text layer, normalized to the page.
+#[derive(Clone, Copy, Debug)]
+struct CharBox {
+    word: usize,
+    text: char,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// A character-level text selection. Offsets address the gaps between
+/// characters, so both ends can be 0..=chars.len(), like a DOM Range.
+#[derive(Clone, Copy, Debug)]
+struct TextSelection {
+    page: usize,
+    anchor: usize,
+    focus: usize,
+}
+
 struct PageView {
     width: f32,
     height: f32,
     image: Option<PathBuf>,
     pixels: (u32, u32),
     words: Vec<TextWord>,
+    chars: Vec<CharBox>,
     text_source: TextSource,
     rendered: bool,
     rendering: bool,
     error: Option<String>,
+}
+
+impl PageView {
+    fn set_words(&mut self, words: Vec<TextWord>) {
+        self.words = words;
+        self.rebuild_chars();
+    }
+
+    /// Flatten word boxes into character boxes for hit-testing and selection.
+    /// Text-layer words already carry real glyph boxes; OCR and legacy words
+    /// get evenly divided boxes from their word rectangle.
+    ///
+    /// Extraction may merge a whole line into one `TextWord`, so word ids for
+    /// double-click selection are rebuilt here from actual spaces and gaps.
+    fn rebuild_chars(&mut self) {
+        self.chars.clear();
+        let mut cursor = WordCursor::default();
+        for word in &self.words {
+            if word.chars.is_empty() {
+                let count = word.text.chars().count();
+                if count == 0 {
+                    continue;
+                }
+                let width = word.w / count as f32;
+                for (offset, character) in word.text.chars().enumerate() {
+                    cursor.push(
+                        &mut self.chars,
+                        character,
+                        word.x + width * offset as f32,
+                        word.y,
+                        width,
+                        word.h,
+                    );
+                }
+                cursor.next_word();
+                continue;
+            }
+            for character in &word.chars {
+                let count = character.text.chars().count().max(1);
+                let width = character.w / count as f32;
+                for (offset, text) in character.text.chars().enumerate() {
+                    if text == '\0' {
+                        continue;
+                    }
+                    cursor.push(
+                        &mut self.chars,
+                        text,
+                        character.x + width * offset as f32,
+                        character.y,
+                        width,
+                        character.h,
+                    );
+                }
+            }
+            cursor.next_word();
+        }
+    }
+}
+
+/// Assigns word ids while flattening glyphs into characters. A new word starts
+/// at whitespace or at a visual gap that would be rendered as a space.
+#[derive(Default)]
+struct WordCursor {
+    group: usize,
+    previous: Option<(char, f32, f32)>,
+    after_space: bool,
+}
+
+impl WordCursor {
+    fn push(&mut self, chars: &mut Vec<CharBox>, text: char, x: f32, y: f32, w: f32, h: f32) {
+        if text.is_whitespace() {
+            self.after_space = true;
+        } else {
+            let starts_word = self.after_space
+                || self.previous.is_some_and(|(previous, end, height)| {
+                    let gap = x - end;
+                    gap > height.max(h) * 0.14 && pdf::space_between(previous, text)
+                });
+            if starts_word && !chars.is_empty() {
+                self.group += 1;
+            }
+            self.after_space = false;
+            self.previous = Some((text, x + w, h));
+        }
+        chars.push(CharBox {
+            word: self.group,
+            text,
+            x,
+            y,
+            w,
+            h,
+        });
+    }
+
+    fn next_word(&mut self) {
+        self.group += 1;
+        self.previous = None;
+        self.after_space = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,16 +197,7 @@ struct PageBounds {
     height: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DragSelection {
-    page: usize,
-    start: (f32, f32),
-    current: (f32, f32),
-}
-
 struct SelectedText {
-    page: usize,
-    words: Vec<TextWord>,
     text: String,
 }
 
@@ -102,7 +213,7 @@ pub struct PdfWorkspace {
     color: u32,
     style: AnnotationStyle,
     annotations: Vec<Annotation>,
-    selection: Option<DragSelection>,
+    selection: Option<TextSelection>,
     selected_text: Option<SelectedText>,
     page_bounds: Rc<RefCell<HashMap<usize, PageBounds>>>,
     scroll_handle: gpui::ScrollHandle,
@@ -129,6 +240,7 @@ impl PdfWorkspace {
                 image: None,
                 pixels: (0, 0),
                 words: Vec::new(),
+                chars: Vec::new(),
                 text_source: TextSource::Unknown,
                 rendered: false,
                 rendering: false,
@@ -255,7 +367,7 @@ impl PdfWorkspace {
                                 } else {
                                     TextSource::TextLayer
                                 };
-                                view.words = words;
+                                view.set_words(words);
                                 view.rendered = true;
                                 view.error = None;
                             }
@@ -349,26 +461,37 @@ impl PdfWorkspace {
             return;
         };
         if self.tool == Tool::Eraser {
-            let index = self.annotations.iter().position(|annotation| {
-                annotation.page == page
-                    && x >= annotation.x - 0.004
-                    && x <= annotation.x + annotation.w + 0.004
-                    && y >= annotation.y - 0.004
-                    && y <= annotation.y + annotation.h + 0.004
-            });
-            if let Some(index) = index {
-                self.annotations.remove(index);
-                self.save_annotations();
-                cx.notify();
-            }
+            self.erase_annotation_at(page, x, y);
+            cx.notify();
             return;
         }
-        self.selection = Some(DragSelection {
+        let Some(view) = self.pages.get(page) else {
+            return;
+        };
+        let offset = caret_offset(&view.chars, x, y);
+        let (anchor, focus) = if event.click_count >= 3 {
+            line_range(&view.chars, offset)
+        } else if event.click_count == 2 {
+            word_range(&view.chars, offset)
+        } else if event.modifiers.shift {
+            match self.selection.filter(|selection| selection.page == page) {
+                Some(selection) => (selection.anchor, offset),
+                None => (offset, offset),
+            }
+        } else {
+            (offset, offset)
+        };
+        let selection = TextSelection {
             page,
-            start: (x, y),
-            current: (x, y),
-        });
-        self.selected_text = None;
+            anchor,
+            focus,
+        };
+        self.selection = Some(selection);
+        self.selected_text = if self.tool == Tool::Select {
+            self.build_selection_text(selection)
+        } else {
+            None
+        };
         cx.notify();
     }
 
@@ -379,69 +502,123 @@ impl PdfWorkspace {
         if !event.dragging() {
             return;
         }
-        if let Some((x, y)) = self.local_point(page, event.position) {
-            if let Some(selection) = self.selection.as_mut() {
-                selection.current = (x, y);
+        let Some((x, y)) = self.local_point(page, event.position) else {
+            return;
+        };
+        let Some(offset) = self
+            .pages
+            .get(page)
+            .map(|view| caret_offset(&view.chars, x, y))
+        else {
+            return;
+        };
+        if let Some(selection) = self.selection.as_mut() {
+            // Keep a word/line selection from collapsing on the small pointer
+            // movement that often follows a double or triple click.
+            let (start, end) = selection_range(*selection);
+            if offset < start || offset > end {
+                selection.focus = offset;
             }
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = self.selection.take() else {
+        let Some(selection) = self.selection else {
             return;
         };
-        let (x, y, w, h) = normalized_rect(selection.start, selection.current);
-        if w < 0.002 || h < 0.002 {
-            return;
-        }
+        let (start, end) = selection_range(selection);
         match self.tool {
             Tool::Select => {
-                let words = self.pages[selection.page].words.clone();
-                let matched = words
-                    .into_iter()
-                    .filter(|word| overlaps(word, x, y, w, h))
-                    .collect::<Vec<_>>();
-                let text = join_words(&matched);
-                self.selected_text = Some(SelectedText {
-                    page: selection.page,
-                    words: matched,
-                    text,
-                });
+                self.selected_text = self.build_selection_text(selection);
             }
-            Tool::Highlight => {
-                self.push_annotation(selection.page, AnnotationKind::Highlight, x, y, w, h);
-            }
-            Tool::Underline | Tool::Wavy => {
-                let line_height = 12.0 / self.page_size(selection.page).1.max(1.0);
-                let kind = if self.tool == Tool::Underline {
-                    AnnotationKind::Underline
-                } else {
-                    AnnotationKind::Wavy
+            Tool::Highlight | Tool::Underline | Tool::Wavy => {
+                if start >= end {
+                    self.selection = None;
+                    cx.notify();
+                    return;
+                }
+                let Some(view) = self.pages.get(selection.page) else {
+                    return;
                 };
-                self.push_annotation(
-                    selection.page,
-                    kind,
-                    x,
-                    (y + h - line_height).max(0.0),
-                    w,
-                    line_height,
-                );
+                let mut rects = selection_rects(&view.chars, start, end);
+                if rects.is_empty() {
+                    self.selection = None;
+                    cx.notify();
+                    return;
+                }
+                let text = selection_text(&view.chars, start, end);
+                let kind = match self.tool {
+                    Tool::Underline => AnnotationKind::Underline,
+                    Tool::Wavy => AnnotationKind::Wavy,
+                    _ => AnnotationKind::Highlight,
+                };
+                if kind != AnnotationKind::Highlight {
+                    let line_height = (12.0 / self.page_size(selection.page).1.max(1.0)).max(0.001);
+                    for rect in &mut rects {
+                        let height = line_height.min(rect.h.max(0.001));
+                        rect.y = (rect.y + rect.h - height).clamp(0.0, 1.0);
+                        rect.h = height;
+                    }
+                }
+                self.push_annotation(selection.page, kind, rects, text);
+                self.selection = None;
+                self.selected_text = None;
             }
             Tool::Eraser => {}
         }
         cx.notify();
     }
 
+    fn build_selection_text(&self, selection: TextSelection) -> Option<SelectedText> {
+        let view = self.pages.get(selection.page)?;
+        let (start, end) = selection_range(selection);
+        if start >= end {
+            return None;
+        }
+        let text = selection_text(&view.chars, start, end);
+        if text.is_empty() {
+            return None;
+        }
+        Some(SelectedText { text })
+    }
+
+    fn erase_annotation_at(&mut self, page: usize, x: f32, y: f32) {
+        let index = self.annotations.iter().position(|annotation| {
+            annotation.page == page
+                && pdf::annotation_rects(annotation).iter().any(|rect| {
+                    x >= rect.x - 0.004
+                        && x <= rect.x + rect.w + 0.004
+                        && y >= rect.y - 0.004
+                        && y <= rect.y + rect.h + 0.004
+                })
+        });
+        if let Some(index) = index {
+            self.annotations.remove(index);
+            self.save_annotations();
+        }
+    }
+
     fn push_annotation(
         &mut self,
         page: usize,
         kind: AnnotationKind,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        rects: Vec<AnnotationRect>,
+        text: String,
     ) {
+        let Some(first) = rects.first() else {
+            return;
+        };
+        let mut x = first.x;
+        let mut y = first.y;
+        let mut right = first.x + first.w;
+        let mut bottom = first.y + first.h;
+        for rect in rects.iter().skip(1) {
+            x = x.min(rect.x);
+            y = y.min(rect.y);
+            right = right.max(rect.x + rect.w);
+            bottom = bottom.max(rect.y + rect.h);
+        }
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
@@ -462,9 +639,10 @@ impl PdfWorkspace {
             color: self.color,
             x,
             y,
-            w,
-            h,
-            text: String::new(),
+            w: (right - x).clamp(0.0, 1.0),
+            h: (bottom - y).clamp(0.0, 1.0),
+            rects,
+            text,
             comment: String::new(),
             created: String::new(),
         });
@@ -508,20 +686,23 @@ impl PdfWorkspace {
                 if let Some(view) = this.pages.get_mut(page) {
                     match result {
                         Ok(words) if !words.is_empty() => {
-                            view.words = words
-                                .into_iter()
-                                .map(|word| TextWord {
-                                    text: word.text,
-                                    x: word.x,
-                                    y: word.y,
-                                    w: word.w,
-                                    h: word.h,
-                                })
-                                .collect();
+                            view.set_words(
+                                words
+                                    .into_iter()
+                                    .map(|word| {
+                                        TextWord::from_box(
+                                            word.text, word.x, word.y, word.w, word.h,
+                                        )
+                                    })
+                                    .collect(),
+                            );
                             view.text_source = TextSource::Ocr;
                             this.notice = Some(
-                                tr!("OCR 识别完成，拖选即可复制", "OCR finished — drag to copy")
-                                    .to_string(),
+                                tr!(
+                                    "OCR 识别完成，拖动光标选字即可复制",
+                                    "OCR finished — drag across text to copy"
+                                )
+                                .to_string(),
                             );
                         }
                         Ok(_) => {
@@ -1008,7 +1189,13 @@ impl PdfWorkspace {
         bar.into_any_element()
     }
 
-    fn annotation_view(&self, annotation: &Annotation, cx: &mut Context<Self>) -> AnyElement {
+    fn annotation_view(
+        &self,
+        annotation: &Annotation,
+        rect: AnnotationRect,
+        rect_index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let kind = annotation.kind;
         let color = annotation.color;
         let style = annotation.style;
@@ -1019,12 +1206,15 @@ impl PdfWorkspace {
             AnnotationStyle::Thick => 4.0,
         };
         let mut layer = div()
-            .id(("pdf-annotation", annotation.id))
+            .id(gpui::ElementId::named_usize(
+                format!("pdf-annotation-{}", annotation.id),
+                rect_index,
+            ))
             .absolute()
-            .left(relative(annotation.x))
-            .top(relative(annotation.y))
-            .w(relative(annotation.w))
-            .h(relative(annotation.h));
+            .left(relative(rect.x))
+            .top(relative(rect.y))
+            .w(relative(rect.w))
+            .h(relative(rect.h));
         match kind {
             AnnotationKind::Highlight => {
                 layer = layer.rounded(px(2.)).bg(rgba((color << 8) | 0x66));
@@ -1103,9 +1293,8 @@ impl PdfWorkspace {
             .bg(rgb(theme::colors().panel))
             .shadow_lg()
             .cursor(match self.tool {
-                Tool::Select => gpui::CursorStyle::IBeam,
                 Tool::Eraser => gpui::CursorStyle::PointingHand,
-                _ => gpui::CursorStyle::Crosshair,
+                _ => gpui::CursorStyle::IBeam,
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1136,37 +1325,35 @@ impl PdfWorkspace {
             .iter()
             .filter(|annotation| annotation.page == index)
         {
-            page = page.child(self.annotation_view(annotation, cx));
+            for (rect_index, rect) in pdf::annotation_rects(annotation).into_iter().enumerate() {
+                page = page.child(self.annotation_view(annotation, rect, rect_index, cx));
+            }
         }
         if let Some(selection) = self.selection
             && selection.page == index
         {
-            let (x, y, w, h) = normalized_rect(selection.start, selection.current);
-            page = page.child(
-                div()
-                    .absolute()
-                    .left(relative(x))
-                    .top(relative(y))
-                    .w(relative(w))
-                    .h(relative(h))
-                    .bg(rgba((theme::colors().accent << 8) | 0x24))
-                    .border_1()
-                    .border_color(rgb(theme::colors().accent)),
-            );
-        }
-        if let Some(selected) = &self.selected_text
-            && selected.page == index
-        {
-            for word in &selected.words {
+            let (start, end) = selection_range(selection);
+            for rect in selection_rects(&view.chars, start, end) {
                 page = page.child(
                     div()
                         .absolute()
-                        .left(relative(word.x))
-                        .top(relative(word.y))
-                        .w(relative(word.w))
-                        .h(relative(word.h))
+                        .left(relative(rect.x))
+                        .top(relative(rect.y))
+                        .w(relative(rect.w))
+                        .h(relative(rect.h))
                         .rounded(px(1.))
                         .bg(rgba((theme::colors().accent << 8) | 0x44)),
+                );
+            }
+            if let Some(caret) = caret_rect(&view.chars, selection.focus) {
+                page = page.child(
+                    div()
+                        .absolute()
+                        .left(relative(caret.x))
+                        .top(relative(caret.y))
+                        .w(px(1.5))
+                        .h(relative(caret.h))
+                        .bg(rgb(theme::colors().accent)),
                 );
             }
         }
@@ -1243,6 +1430,7 @@ impl PdfWorkspace {
             .left(px(0.))
             .right(px(0.))
             .bottom(px(14.))
+            .occlude()
             .flex()
             .justify_center()
             .child(
@@ -1299,6 +1487,7 @@ impl PdfWorkspace {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.selection = None;
                                 this.selected_text = None;
                                 cx.notify();
                             }))
@@ -1317,6 +1506,7 @@ impl PdfWorkspace {
             .left(px(0.))
             .right(px(0.))
             .bottom(px(58.))
+            .occlude()
             .flex()
             .justify_center()
             .child(
@@ -1364,57 +1554,281 @@ impl Render for PdfWorkspace {
     }
 }
 
-fn normalized_rect(start: (f32, f32), current: (f32, f32)) -> (f32, f32, f32, f32) {
-    let x = start.0.min(current.0);
-    let y = start.1.min(current.1);
-    let w = (start.0 - current.0).abs();
-    let h = (start.1 - current.1).abs();
-    (x, y, w, h)
-}
-
-fn overlaps(word: &TextWord, x: f32, y: f32, w: f32, h: f32) -> bool {
-    let left = word.x.max(x);
-    let top = word.y.max(y);
-    let right = (word.x + word.w).min(x + w);
-    let bottom = (word.y + word.h).min(y + h);
-    if right <= left || bottom <= top {
-        return false;
+fn selection_range(selection: TextSelection) -> (usize, usize) {
+    if selection.anchor <= selection.focus {
+        (selection.anchor, selection.focus)
+    } else {
+        (selection.focus, selection.anchor)
     }
-    let overlap = (right - left) * (bottom - top);
-    let area = word.w.max(1e-5) * word.h.max(1e-5);
-    let center_inside = word.x + word.w / 2.0 >= x
-        && word.x + word.w / 2.0 <= x + w
-        && word.y + word.h / 2.0 >= y
-        && word.y + word.h / 2.0 <= y + h;
-    overlap / area > 0.35 || center_inside
 }
 
-fn join_words(words: &[TextWord]) -> String {
-    let mut sorted = words.to_vec();
-    sorted.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
-    });
+/// A line break in the character stream is a change of baseline. The tolerance
+/// keeps superscripts, subscripts and mixed font sizes on the same line.
+fn is_line_break(previous: &CharBox, next: &CharBox) -> bool {
+    (next.y - previous.y).abs() > previous.h.max(next.h) * 0.5
+}
+
+/// Nearest character to a page point, following Zotero's selection model: the
+/// caret goes after the character when the pointer is past its midpoint.
+fn caret_offset(chars: &[CharBox], x: f32, y: f32) -> usize {
+    if chars.is_empty() {
+        return 0;
+    }
+    let mut nearest = 0;
+    let mut best = f32::INFINITY;
+    for (index, character) in chars.iter().enumerate() {
+        let dx = if x < character.x {
+            character.x - x
+        } else if x > character.x + character.w {
+            x - (character.x + character.w)
+        } else {
+            0.0
+        };
+        let dy = if y < character.y {
+            character.y - y
+        } else if y > character.y + character.h {
+            y - (character.y + character.h)
+        } else {
+            0.0
+        };
+        let distance = dx * dx + dy * dy;
+        if distance < best {
+            best = distance;
+            nearest = index;
+        }
+    }
+    let character = &chars[nearest];
+    if x > character.x + character.w / 2.0 {
+        nearest + 1
+    } else {
+        nearest
+    }
+}
+
+fn trim_whitespace_range(chars: &[CharBox], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && chars[start].text.is_whitespace() {
+        start += 1;
+    }
+    while end > start && chars[end - 1].text.is_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Double-click selection: all characters belonging to the nearest word.
+fn word_range(chars: &[CharBox], offset: usize) -> (usize, usize) {
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let index = offset.min(chars.len() - 1);
+    let word = chars[index].word;
+    let mut start = index;
+    while start > 0 && chars[start - 1].word == word {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < chars.len() && chars[end].word == word {
+        end += 1;
+    }
+    trim_whitespace_range(chars, start, end)
+}
+
+/// Triple-click selection: the visual line around the caret.
+fn line_range(chars: &[CharBox], offset: usize) -> (usize, usize) {
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let index = offset.min(chars.len() - 1);
+    let mut start = index;
+    while start > 0 && !is_line_break(&chars[start - 1], &chars[start]) {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < chars.len() && !is_line_break(&chars[end - 1], &chars[end]) {
+        end += 1;
+    }
+    trim_whitespace_range(chars, start, end)
+}
+
+/// One rectangle per visual line covered by the selection, like the
+/// `getRectsFromChars` line grouping in Zotero's reader.
+fn selection_rects(chars: &[CharBox], start: usize, end: usize) -> Vec<AnnotationRect> {
+    let end = end.min(chars.len());
+    let start = start.min(end);
+    let mut rects = Vec::new();
+    let mut current: Option<AnnotationRect> = None;
+    let mut previous: Option<&CharBox> = None;
+    for character in &chars[start..end] {
+        if previous.is_some_and(|previous| is_line_break(previous, character))
+            && let Some(rect) = current.take()
+        {
+            rects.push(rect);
+        }
+        current = Some(match current {
+            Some(rect) => {
+                let left = rect.x.min(character.x);
+                let top = rect.y.min(character.y);
+                let right = (rect.x + rect.w).max(character.x + character.w);
+                let bottom = (rect.y + rect.h).max(character.y + character.h);
+                AnnotationRect {
+                    x: left,
+                    y: top,
+                    w: right - left,
+                    h: bottom - top,
+                }
+            }
+            None => AnnotationRect {
+                x: character.x,
+                y: character.y,
+                w: character.w,
+                h: character.h,
+            },
+        });
+        previous = Some(character);
+    }
+    if let Some(rect) = current {
+        rects.push(rect);
+    }
+    rects
+}
+
+fn caret_rect(chars: &[CharBox], offset: usize) -> Option<AnnotationRect> {
+    let at_end = offset >= chars.len();
+    let character = if at_end {
+        chars.last()?
+    } else {
+        &chars[offset]
+    };
+    Some(AnnotationRect {
+        x: if at_end {
+            character.x + character.w
+        } else {
+            character.x
+        },
+        y: character.y,
+        w: 0.0,
+        h: character.h,
+    })
+}
+
+/// Copy the selected character flow. Spaces are synthesized for visual gaps
+/// between characters/words, and line changes become newlines.
+fn selection_text(chars: &[CharBox], start: usize, end: usize) -> String {
+    let end = end.min(chars.len());
+    let start = start.min(end);
     let mut text = String::new();
-    let mut last: Option<&TextWord> = None;
-    for word in &sorted {
-        if let Some(previous) = last {
-            let line_changed = (word.y - previous.y).abs() > previous.h * 0.6;
-            if line_changed {
+    let mut previous: Option<&CharBox> = None;
+    for character in &chars[start..end] {
+        if let Some(previous) = previous {
+            if is_line_break(previous, character) {
                 text.push('\n');
-            } else {
-                let left = previous.text.chars().last().unwrap_or(' ');
-                let right = word.text.chars().next().unwrap_or(' ');
-                if word.x - (previous.x + previous.w) > previous.h * 0.08
-                    && pdf::space_between(left, right)
-                {
+            } else if !previous.text.is_whitespace() && !character.text.is_whitespace() {
+                let gap = character.x - (previous.x + previous.w);
+                let threshold = previous.h.max(character.h) * 0.14;
+                if gap > threshold && pdf::space_between(previous.text, character.text) {
                     text.push(' ');
                 }
             }
         }
-        text.push_str(&word.text);
-        last = Some(word);
+        text.push(character.text);
+        previous = Some(character);
     }
-    text.trim().to_string()
+    text.trim()
+        .split('\n')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn character(word: usize, text: char, x: f32, y: f32, w: f32) -> CharBox {
+        CharBox {
+            word,
+            text,
+            x,
+            y,
+            w,
+            h: 0.05,
+        }
+    }
+
+    fn sample() -> Vec<CharBox> {
+        vec![
+            character(0, 'H', 0.10, 0.10, 0.02),
+            character(0, 'i', 0.12, 0.10, 0.01),
+            character(1, 'a', 0.14, 0.10, 0.02),
+            character(2, 'n', 0.10, 0.16, 0.02),
+            character(2, 'o', 0.12, 0.16, 0.02),
+        ]
+    }
+
+    #[test]
+    fn word_cursor_splits_spaces_and_visual_gaps() {
+        let mut chars = Vec::new();
+        let mut cursor = WordCursor::default();
+        for (text, x, w) in [
+            ('H', 0.10, 0.02),
+            ('i', 0.12, 0.01),
+            (' ', 0.13, 0.01),
+            ('a', 0.14, 0.02),
+            ('b', 0.16, 0.01),
+            ('c', 0.22, 0.02),
+        ] {
+            cursor.push(&mut chars, text, x, 0.1, w, 0.05);
+        }
+        assert_eq!(word_range(&chars, 0), (0, 2));
+        assert_eq!(word_range(&chars, 3), (3, 5));
+        assert_eq!(word_range(&chars, 5), (5, 6));
+    }
+
+    #[test]
+    fn caret_uses_character_midpoints() {
+        let chars = sample();
+        assert_eq!(caret_offset(&chars, 0.105, 0.12), 0);
+        assert_eq!(caret_offset(&chars, 0.155, 0.12), 3);
+        assert_eq!(caret_offset(&chars, 0.19, 0.12), 3);
+        assert_eq!(caret_offset(&chars, 0.30, 0.90), 5);
+        assert_eq!(caret_offset(&[], 0.5, 0.5), 0);
+    }
+
+    #[test]
+    fn word_and_line_ranges_follow_the_character_flow() {
+        let chars = sample();
+        assert_eq!(word_range(&chars, 1), (0, 2));
+        assert_eq!(word_range(&chars, 2), (2, 3));
+        assert_eq!(line_range(&chars, 1), (0, 3));
+        assert_eq!(line_range(&chars, 4), (3, 5));
+    }
+
+    #[test]
+    fn selection_text_keeps_word_spaces_and_line_breaks() {
+        let chars = sample();
+        assert_eq!(selection_text(&chars, 0, 2), "Hi");
+        assert_eq!(selection_text(&chars, 1, 4), "i a\nn");
+        assert_eq!(selection_text(&chars, 0, 5), "Hi a\nno");
+    }
+
+    #[test]
+    fn selection_rects_split_per_line() {
+        let chars = sample();
+        let rects = selection_rects(&chars, 1, 5);
+        assert_eq!(rects.len(), 2);
+        assert!((rects[0].x - 0.12).abs() < 1e-6);
+        assert!((rects[0].w - 0.04).abs() < 1e-6);
+        assert!((rects[1].x - 0.10).abs() < 1e-6);
+        assert!((rects[1].w - 0.04).abs() < 1e-6);
+    }
+
+    #[test]
+    fn caret_rect_tracks_both_ends_of_the_flow() {
+        let chars = sample();
+        let start = caret_rect(&chars, 0).unwrap();
+        assert!((start.x - 0.10).abs() < 1e-6);
+        let end = caret_rect(&chars, chars.len()).unwrap();
+        assert!((end.x - 0.14).abs() < 1e-6);
+        assert!((end.y - 0.16).abs() < 1e-6);
+    }
 }
