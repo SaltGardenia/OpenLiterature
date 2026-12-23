@@ -2,6 +2,7 @@ pub mod coolpaper;
 pub mod graph_view;
 pub mod huggingface;
 pub mod note_workspace;
+pub mod papers_with_code;
 pub mod pdf_workspace;
 pub mod text_input;
 pub mod web_page;

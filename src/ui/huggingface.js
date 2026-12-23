@@ -37,6 +37,51 @@
     }
   };
 
+  var linkIndex = {};
+  var safeLink = function (value) {
+    if (typeof value !== "string") return "";
+    value = value.trim();
+    return /^https?:\/\//i.test(value) ? value : "";
+  };
+
+  // Hugging Face renders the daily/trending rows into the DailyPapers
+  // component's data-props. It is the only place the card markup exposes the
+  // repo and project links, so keep an id -> links index for import clicks.
+  var indexLinks = function () {
+    var node = document.querySelector('[data-target="DailyPapers"]');
+    if (!node) return;
+    var raw = node.getAttribute("data-props");
+    if (!raw) return;
+    if (raw.indexOf("&quot;") !== -1) {
+      raw = raw.replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+    }
+    var props;
+    try {
+      props = JSON.parse(raw);
+    } catch (e) {
+      return;
+    }
+    var rows = props.dailyPapers || [];
+    for (var i = 0; i < rows.length; i++) {
+      var paper = rows[i] && rows[i].paper ? rows[i].paper : rows[i];
+      if (!paper || !paper.id) continue;
+      linkIndex[paper.id] = {
+        codeUrl: safeLink(paper.githubRepo),
+        projectUrl: safeLink(paper.projectPage),
+      };
+    }
+  };
+
+  var articleCodeUrl = function (article) {
+    if (!article) return "";
+    var links = article.querySelectorAll('a[href*="github.com/"]');
+    for (var i = 0; i < links.length; i++) {
+      var url = safeLink(links[i].getAttribute("href"));
+      if (url) return url;
+    }
+    return "";
+  };
+
   var style = document.createElement("style");
   style.textContent =
     ".openlit-hf-actions{margin:-4px 0 8px;display:flex;align-items:center;gap:8px;}" +
@@ -59,32 +104,41 @@
   };
 
   var decorate = function (article) {
-    if (!article || article.querySelector(".openlit-hf-actions")) return;
-    var titleLink = null;
-    var id = null;
-    var links = article.querySelectorAll("h3 a[href]");
-    for (var i = 0; i < links.length; i++) {
-      id = paperId(links[i].getAttribute("href"));
-      if (id) {
-        titleLink = links[i];
-        break;
+    if (!article) return;
+    // The trending layout renders a desktop and a mobile title, one of which is
+    // hidden by CSS. Decorate every heading so the visible variant always has a
+    // button, even after a responsive layout switch.
+    var headings = article.querySelectorAll("h3");
+    for (var h = 0; h < headings.length; h++) {
+      var heading = headings[h];
+      var next = heading.nextElementSibling;
+      if (next && next.classList && next.classList.contains("openlit-hf-actions")) {
+        continue;
       }
-    }
-    if (!titleLink || !id) return;
+      var titleLink = null;
+      var id = null;
+      var links = heading.querySelectorAll("a[href]");
+      for (var i = 0; i < links.length; i++) {
+        id = paperId(links[i].getAttribute("href"));
+        if (id) {
+          titleLink = links[i];
+          break;
+        }
+      }
+      if (!titleLink || !id) continue;
 
-    var actions = document.createElement("div");
-    actions.className = "openlit-hf-actions";
-    var button = document.createElement("button");
-    button.type = "button";
-    button.className = "openlit-import notranslate";
-    button.textContent = "[导入]";
-    button.title = "导入到 OpenLiterature";
-    button.setAttribute("data-paper-id", id);
-    button.setAttribute("data-url", "https://arxiv.org/abs/" + id);
-    actions.appendChild(button);
-    var heading = titleLink.closest("h3");
-    if (!heading) return;
-    heading.insertAdjacentElement("afterend", actions);
+      var actions = document.createElement("div");
+      actions.className = "openlit-hf-actions";
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "openlit-import notranslate";
+      button.textContent = "[导入]";
+      button.title = "导入到 OpenLiterature";
+      button.setAttribute("data-paper-id", id);
+      button.setAttribute("data-url", "https://arxiv.org/abs/" + id);
+      actions.appendChild(button);
+      heading.insertAdjacentElement("afterend", actions);
+    }
   };
 
   var decorateAll = function () {
@@ -92,29 +146,42 @@
     for (var i = 0; i < articles.length; i++) decorate(articles[i]);
   };
 
+  var lastHref = location.href;
   var scheduled = false;
   var schedule = function () {
     if (scheduled) return;
     scheduled = true;
     window.requestAnimationFrame(function () {
       scheduled = false;
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        indexLinks();
+      }
       decorateAll();
     });
   };
 
   var start = function () {
+    indexLinks();
     decorateAll();
     if (window.MutationObserver) {
-      new MutationObserver(schedule).observe(document.body, {
+      new MutationObserver(schedule).observe(document.documentElement, {
         childList: true,
         subtree: true,
       });
     }
     // Nuxt hydrates after the document-end script, replacing the server-rendered
-    // cards. Re-decorate after hydration settles.
-    window.setTimeout(decorateAll, 500);
-    window.setTimeout(decorateAll, 1500);
-    window.setTimeout(decorateAll, 3000);
+    // cards. Re-decorate for a while after load so a slow hydration still gets
+    // buttons, including after a paperswithcode.com redirect.
+    var attempts = 0;
+    var retry = function () {
+      indexLinks();
+      decorateAll();
+      attempts += 1;
+      if (attempts < 15) window.setTimeout(retry, 1500);
+    };
+    window.setTimeout(retry, 500);
+    window.addEventListener("load", retry);
   };
 
   if (document.readyState === "loading") {
@@ -138,12 +205,16 @@
       button.setAttribute("data-state", "pending");
       button.textContent = "[导入中…]";
       button.disabled = true;
+      var id = button.getAttribute("data-paper-id");
+      var links = linkIndex[id] || {};
       post({
         type: "import",
-        id: button.getAttribute("data-paper-id"),
+        id: id,
         branch: "arxiv",
         url: button.getAttribute("data-url"),
         title: null,
+        codeUrl: links.codeUrl || articleCodeUrl(button.closest("article")),
+        projectUrl: links.projectUrl || "",
       });
     },
     true

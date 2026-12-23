@@ -554,6 +554,7 @@ enum PageKind {
     Ccfddl,
     Coolpaper,
     HuggingFace,
+    PapersWithCode,
     Settings,
     Item(i64),
     Note { item_id: i64, path: PathBuf },
@@ -568,6 +569,7 @@ enum WebPageKind {
     Ccfddl,
     Coolpaper,
     HuggingFace,
+    PapersWithCode,
 }
 
 impl WebPageKind {
@@ -576,6 +578,7 @@ impl WebPageKind {
             Self::Ccfddl => "ccfddl",
             Self::Coolpaper => "coolpaper",
             Self::HuggingFace => "Hugging Face",
+            Self::PapersWithCode => "paper with code",
         }
     }
 
@@ -584,6 +587,7 @@ impl WebPageKind {
             Self::Ccfddl => "globe",
             Self::Coolpaper => "newspaper",
             Self::HuggingFace => "smile",
+            Self::PapersWithCode => "code",
         }
     }
 
@@ -592,6 +596,7 @@ impl WebPageKind {
             Self::Ccfddl => ui::web_page::CCFDDL_URL,
             Self::Coolpaper => ui::coolpaper::URL,
             Self::HuggingFace => ui::huggingface::URL,
+            Self::PapersWithCode => ui::papers_with_code::URL,
         }
     }
 }
@@ -1438,6 +1443,8 @@ struct OpenLiterature {
     coolpaper_error: Option<String>,
     huggingface_page: Option<WebPage>,
     huggingface_error: Option<String>,
+    papers_with_code_page: Option<WebPage>,
+    papers_with_code_error: Option<String>,
     search_menu_open: bool,
     expanded_dirs: HashSet<PathBuf>,
     selected_dir: PathBuf,
@@ -1944,6 +1951,8 @@ impl OpenLiterature {
             coolpaper_error: None,
             huggingface_page: None,
             huggingface_error: None,
+            papers_with_code_page: None,
+            papers_with_code_error: None,
             search_menu_open: false,
             expanded_dirs,
             selected_dir,
@@ -2183,6 +2192,7 @@ impl OpenLiterature {
             WebPageKind::Ccfddl => self.ccfddl_page.as_ref(),
             WebPageKind::Coolpaper => self.coolpaper_page.as_ref(),
             WebPageKind::HuggingFace => self.huggingface_page.as_ref(),
+            WebPageKind::PapersWithCode => self.papers_with_code_page.as_ref(),
         }
     }
 
@@ -2191,6 +2201,7 @@ impl OpenLiterature {
             WebPageKind::Ccfddl => self.ccfddl_error.as_ref(),
             WebPageKind::Coolpaper => self.coolpaper_error.as_ref(),
             WebPageKind::HuggingFace => self.huggingface_error.as_ref(),
+            WebPageKind::PapersWithCode => self.papers_with_code_error.as_ref(),
         }
     }
 
@@ -2208,6 +2219,7 @@ impl OpenLiterature {
             WebPageKind::Ccfddl => None,
             WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
             WebPageKind::HuggingFace => Some(ui::huggingface::SCRIPT),
+            WebPageKind::PapersWithCode => Some(ui::papers_with_code::SCRIPT),
         };
         match WebPage::new(window, cx, kind.url(), script) {
             Ok(page) => {
@@ -2225,6 +2237,10 @@ impl OpenLiterature {
                         self.huggingface_page = Some(page);
                         self.huggingface_error = None;
                     }
+                    WebPageKind::PapersWithCode => {
+                        self.papers_with_code_page = Some(page);
+                        self.papers_with_code_error = None;
+                    }
                 }
                 if let Some(messages) = messages {
                     self.listen_to_page(kind, messages, cx);
@@ -2234,6 +2250,9 @@ impl OpenLiterature {
                 WebPageKind::Ccfddl => self.ccfddl_error = Some(error.to_string()),
                 WebPageKind::Coolpaper => self.coolpaper_error = Some(error.to_string()),
                 WebPageKind::HuggingFace => self.huggingface_error = Some(error.to_string()),
+                WebPageKind::PapersWithCode => {
+                    self.papers_with_code_error = Some(error.to_string())
+                }
             },
         }
     }
@@ -2249,6 +2268,7 @@ impl OpenLiterature {
             WebPageKind::Ccfddl => PageKind::Ccfddl,
             WebPageKind::Coolpaper => PageKind::Coolpaper,
             WebPageKind::HuggingFace => PageKind::HuggingFace,
+            WebPageKind::PapersWithCode => PageKind::PapersWithCode,
         };
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
@@ -2302,8 +2322,13 @@ impl OpenLiterature {
                 };
                 let _ = this.update(cx, |this, cx| match message {
                     ui::web_page::PageMessage::Import {
-                        id, branch, url, ..
-                    } => this.start_page_import(kind, id, branch, url, cx),
+                        id,
+                        branch,
+                        url,
+                        code_url,
+                        project_url,
+                        ..
+                    } => this.start_page_import(kind, id, branch, url, code_url, project_url, cx),
                     ui::web_page::PageMessage::OpenExternal { url } => {
                         if ui::web_page::is_web_url(&url) {
                             cx.open_url(&url);
@@ -2321,6 +2346,8 @@ impl OpenLiterature {
         id: String,
         branch: String,
         url: String,
+        code_url: String,
+        project_url: String,
         cx: &mut Context<Self>,
     ) {
         let root = self.library_root.clone();
@@ -2328,9 +2355,16 @@ impl OpenLiterature {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { data::import::import_coolpaper(&root, &branch, &task_id, &url) },
-                )
+                .spawn(async move {
+                    data::import::import_coolpaper(
+                        &root,
+                        &branch,
+                        &task_id,
+                        &url,
+                        &code_url,
+                        &project_url,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let (ok, message) = match result {
@@ -2738,6 +2772,7 @@ impl OpenLiterature {
             PageKind::Ccfddl => "ccfddl".to_string(),
             PageKind::Coolpaper => "coolpaper".to_string(),
             PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
+            PageKind::PapersWithCode => "paper with code".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Item(item_id) => self
                 .library
@@ -2790,6 +2825,7 @@ impl OpenLiterature {
             PageKind::Ccfddl => "globe",
             PageKind::Coolpaper => "newspaper",
             PageKind::HuggingFace => "smile",
+            PageKind::PapersWithCode => "code",
             PageKind::Settings => "settings",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
@@ -6299,6 +6335,14 @@ impl OpenLiterature {
                 .iter()
                 .any(|tab| tab.id == id && tab.kind == PageKind::HuggingFace)
         });
+        let papers_with_code_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::PapersWithCode)
+        });
+        // Four labelled site buttons plus the fixed-width search only fit the
+        // default window. Below that, keep the icons and full tooltips.
+        let compact_site_buttons = window.viewport_size().width < px(1340.);
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -6436,18 +6480,20 @@ impl OpenLiterature {
                                     theme::colors().muted
                                 },
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_family(theme::MONO)
-                                    .font_weight(theme::medium())
-                                    .text_color(rgb(if ccfddl_active {
-                                        theme::colors().text_strong
-                                    } else {
-                                        theme::colors().muted
-                                    }))
-                                    .child("ccfddl"),
-                            ),
+                            .when(!compact_site_buttons, |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_family(theme::MONO)
+                                        .font_weight(theme::medium())
+                                        .text_color(rgb(if ccfddl_active {
+                                            theme::colors().text_strong
+                                        } else {
+                                            theme::colors().muted
+                                        }))
+                                        .child("ccfddl"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -6481,18 +6527,20 @@ impl OpenLiterature {
                                     theme::colors().muted
                                 },
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_family(theme::MONO)
-                                    .font_weight(theme::medium())
-                                    .text_color(rgb(if coolpaper_active {
-                                        theme::colors().text_strong
-                                    } else {
-                                        theme::colors().muted
-                                    }))
-                                    .child("coolpaper"),
-                            ),
+                            .when(!compact_site_buttons, |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_family(theme::MONO)
+                                        .font_weight(theme::medium())
+                                        .text_color(rgb(if coolpaper_active {
+                                            theme::colors().text_strong
+                                        } else {
+                                            theme::colors().muted
+                                        }))
+                                        .child("coolpaper"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -6526,18 +6574,67 @@ impl OpenLiterature {
                                     theme::colors().muted
                                 },
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_family(theme::MONO)
-                                    .font_weight(theme::medium())
-                                    .text_color(rgb(if huggingface_active {
-                                        theme::colors().text_strong
-                                    } else {
-                                        theme::colors().muted
-                                    }))
-                                    .child("Hugging Face daily paper"),
-                            ),
+                            .when(!compact_site_buttons, |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_family(theme::MONO)
+                                        .font_weight(theme::medium())
+                                        .text_color(rgb(if huggingface_active {
+                                            theme::colors().text_strong
+                                        } else {
+                                            theme::colors().muted
+                                        }))
+                                        .child("Hugging Face daily paper"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("open-papers-with-code")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(if papers_with_code_active {
+                                rgb(theme::colors().active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!(
+                                "打开 Papers with Code",
+                                "Open Papers with Code"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
+                            }))
+                            .child(ui::icon(
+                                "code",
+                                12.,
+                                if papers_with_code_active {
+                                    theme::colors().text_strong
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .when(!compact_site_buttons, |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_family(theme::MONO)
+                                        .font_weight(theme::medium())
+                                        .text_color(rgb(if papers_with_code_active {
+                                            theme::colors().text_strong
+                                        } else {
+                                            theme::colors().muted
+                                        }))
+                                        .child("paper with code"),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -6555,7 +6652,7 @@ impl OpenLiterature {
             .child(
                 div()
                     .id("search-box")
-                    .w(px(470.))
+                    .w(px(410.))
                     .h(px(30.))
                     .flex()
                     .items_center()
@@ -8146,6 +8243,8 @@ impl OpenLiterature {
             matches!(active.as_ref(), Some((PageKind::Coolpaper, _, _, _))) && !overlays;
         let huggingface_visible =
             matches!(active.as_ref(), Some((PageKind::HuggingFace, _, _, _))) && !overlays;
+        let papers_with_code_visible =
+            matches!(active.as_ref(), Some((PageKind::PapersWithCode, _, _, _))) && !overlays;
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
@@ -8154,6 +8253,9 @@ impl OpenLiterature {
         }
         if let Some(page) = &self.huggingface_page {
             page.set_visible(huggingface_visible);
+        }
+        if let Some(page) = &self.papers_with_code_page {
+            page.set_visible(papers_with_code_visible);
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -8183,6 +8285,9 @@ impl OpenLiterature {
                 .into_any_element(),
             Some((PageKind::HuggingFace, _, _, _)) => self
                 .render_web_page(cx, huggingface_visible, WebPageKind::HuggingFace)
+                .into_any_element(),
+            Some((PageKind::PapersWithCode, _, _, _)) => self
+                .render_web_page(cx, papers_with_code_visible, WebPageKind::PapersWithCode)
                 .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _)) => self
                 .render_item_page(item_id, window, cx)
@@ -9402,6 +9507,11 @@ impl OpenLiterature {
                         WebPageKind::HuggingFace => tr!(
                             "每日论文页面正在加载，每篇论文旁会显示「导入」按钮。",
                             "Daily papers are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::PapersWithCode => tr!(
+                            "论文列表正在加载，每篇论文旁会显示「导入」按钮。",
+                            "Papers are loading. Each paper will get an Import button."
                         )
                         .to_string(),
                     },
