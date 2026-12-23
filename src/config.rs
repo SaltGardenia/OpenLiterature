@@ -71,6 +71,22 @@ impl Default for SyncConfig {
     }
 }
 
+/// Keyboard shortcut overrides keyed by a stable action id. Values are
+/// portable keystrokes such as `secondary-shift-p`, so the same setting maps
+/// to Command on macOS and Control on Windows/Linux.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
+}
+
+impl ShortcutConfig {
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -85,6 +101,8 @@ pub struct Config {
     pub agent: crate::agent::config::AgentConfig,
     pub sync: SyncConfig,
     pub ui: UiConfig,
+    #[serde(default, skip_serializing_if = "ShortcutConfig::is_empty")]
+    pub shortcuts: ShortcutConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -700,6 +718,12 @@ pub fn save_ui(ui: &UiConfig) -> Result<()> {
     save(&config)
 }
 
+pub fn save_shortcuts(shortcuts: &ShortcutConfig) -> Result<()> {
+    let mut config = load();
+    config.shortcuts = shortcuts.clone();
+    save(&config)
+}
+
 fn save(config: &Config) -> Result<()> {
     save_to(&config_path(), config)
 }
@@ -752,6 +776,41 @@ mod tests {
             workspace_conversations_path(&root),
             root.join("config").join("agent_conversations.json")
         );
+    }
+
+    #[test]
+    fn shortcut_overrides_round_trip_in_the_workspace_config() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = sandbox.path().join("config.json");
+        let shortcuts = ShortcutConfig {
+            bindings: BTreeMap::from([("focus_search".to_string(), "secondary-j".to_string())]),
+        };
+        let config = Config {
+            shortcuts: shortcuts.clone(),
+            ..Default::default()
+        };
+        save_to(&path, &config).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(
+            loaded
+                .shortcuts
+                .bindings
+                .get("focus_search")
+                .map(String::as_str),
+            Some("secondary-j")
+        );
+
+        let default_path = sandbox.path().join("default.json");
+        save_to(
+            &default_path,
+            &Config {
+                shortcuts: ShortcutConfig::default(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stored = fs::read_to_string(&default_path).unwrap();
+        assert!(!stored.contains("shortcuts"));
     }
 
     #[test]
