@@ -364,7 +364,9 @@ impl AgentPanel {
         let mut changed = false;
         if self.root != root {
             self.root = root.to_path_buf();
-            self.reset_conversation(cx);
+            self.config = config::load_agent();
+            self.history = load_conversations();
+            self.clear_conversation(cx);
             changed = true;
         }
         let (selected_id, selected_title) = match selected {
@@ -437,6 +439,13 @@ impl AgentPanel {
 
     fn reset_conversation(&mut self, cx: &mut Context<Self>) {
         self.persist_conversation();
+        self.clear_conversation(cx);
+    }
+
+    /// Clear the in-memory conversation without writing it to the active
+    /// workspace. Used when switching to another workspace, whose transcript
+    /// must not receive the previous workspace's conversation.
+    fn clear_conversation(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         self.stop.store(true, Ordering::Relaxed);
         self.running = false;
@@ -4072,7 +4081,10 @@ fn compaction_prompt(transcript: &str) -> String {
 }
 
 fn conversations_path() -> PathBuf {
-    crate::config::config_path().with_file_name("agent_conversations.json")
+    match crate::config::active_root() {
+        Some(root) => crate::config::workspace_conversations_path(&root),
+        None => crate::config::config_path().with_file_name("agent_conversations.json"),
+    }
 }
 
 fn load_conversations() -> Vec<StoredConversation> {
@@ -4100,6 +4112,10 @@ fn save_conversations(conversations: &[StoredConversation]) -> std::io::Result<(
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, data)?;
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
     fs::rename(temporary, path)
 }
 

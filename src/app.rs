@@ -93,8 +93,15 @@ actions!(
 
 pub fn run() {
     let startup = StartupOptions::parse();
+    let startup_root = resolve_library_root(&startup);
     if let Some(identifier) = startup.add.clone() {
-        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         match data::import::import(&root, &identifier) {
             Ok(summary) => {
                 println!("imported={} title={}", summary.key, summary.title);
@@ -111,6 +118,12 @@ pub fn run() {
         return;
     }
     if startup.dump {
+        if let Some(root) = &startup_root
+            && let Err(error) = config::prepare_workspace(root)
+        {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         print_dump(&startup);
         return;
     }
@@ -124,7 +137,13 @@ pub fn run() {
         return;
     }
     if let Some(name) = startup.tool.clone() {
-        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         if let Err(error) = library_db::ensure_library(&root) {
             eprintln!("could not open library: {error:#}");
             std::process::exit(1);
@@ -139,6 +158,17 @@ pub fn run() {
         std::process::exit(if outcome.is_error { 2 } else { 0 });
     }
 
+    let default_root = startup_root
+        .clone()
+        .unwrap_or_else(config::default_library_root);
+    let prepared = if startup_root.is_some() {
+        config::prepare_workspace(&default_root)
+    } else {
+        config::prepare_draft_workspace(&default_root)
+    };
+    if let Err(error) = prepared {
+        eprintln!("could not prepare workspace: {error:#}");
+    }
     crate::agent::mcp::ensure_started();
     application().with_assets(assets::Assets).run(move |cx| {
         if let Err(error) = assets::load_fonts(cx) {
@@ -154,7 +184,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         install_macos_menu(cx);
 
-        let root = resolve_library_root(&startup);
+        let root = startup_root.clone();
         let loaded_data = root.as_ref().map(|root| data::load(root));
         let default_root = root.clone().unwrap_or_else(config::default_library_root);
         let view_startup = startup.clone();
@@ -407,15 +437,18 @@ fn print_help() {
 }
 
 fn resolve_library_root(startup: &StartupOptions) -> Option<PathBuf> {
-    startup
-        .library
-        .clone()
-        .or_else(|| {
-            std::env::var("OPENLITERATURE_LIBRARY")
-                .ok()
-                .map(PathBuf::from)
-        })
-        .or_else(|| config::load().library_root)
+    if let Some(path) = startup.library.as_deref() {
+        return Some(config::normalize_library_root(path));
+    }
+    if let Ok(path) = std::env::var("OPENLITERATURE_LIBRARY") {
+        return Some(config::normalize_library_root(&PathBuf::from(path)));
+    }
+    // A remembered library that is no longer on disk may live on an unmounted
+    // drive. Do not silently recreate it as an empty library; let the user pick
+    // the folder again instead.
+    config::locate_library_root()
+        .map(|path| config::normalize_library_root(&path))
+        .filter(|path| path.is_dir())
 }
 
 fn print_dump(startup: &StartupOptions) {
@@ -1986,6 +2019,17 @@ impl OpenLiterature {
         }
     }
 
+    /// Reload settings that live in the selected workspace. Called whenever the
+    /// active library changes, so fonts, columns and agent providers follow the
+    /// folder instead of leaking from the previous library.
+    fn reload_workspace_preferences(&mut self, cx: &mut Context<Self>) {
+        let config = config::load();
+        self.ui = config.ui;
+        theme::apply_ui_config(&self.ui);
+        self.columns = load_columns();
+        cx.notify();
+    }
+
     fn create_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.onboarding_input.read(cx).content().trim().to_string();
         if raw.is_empty() {
@@ -1999,7 +2043,7 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let root = PathBuf::from(raw);
+        let root = config::normalize_library_root(&PathBuf::from(raw));
         match crate::data::library_db::ensure_library(&root) {
             Ok(library) => {
                 if let Err(error) = config::save_library_root(&root) {
@@ -2013,6 +2057,8 @@ impl OpenLiterature {
                 self.notice = None;
                 self.library = library;
                 self.library_root = root;
+                ensure_default_templates(&self.library_root);
+                self.reload_workspace_preferences(cx);
                 self.template_rename = None;
                 self.prompt_edit = None;
                 self.tree_dirty = true;
@@ -2020,6 +2066,13 @@ impl OpenLiterature {
                 self.onboarding_error = None;
                 self.query.clear();
                 self.filter = ViewFilter::All;
+                self.expanded_dirs.clear();
+                self.expanded_dirs.insert(self.library_root.clone());
+                let items = self.library_root.join("items");
+                if items.is_dir() {
+                    self.expanded_dirs.insert(items.clone());
+                }
+                self.selected_dir = items;
                 self.refilter(cx);
                 let handle = self.search_input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
@@ -3812,7 +3865,7 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let path = PathBuf::from(raw);
+        let path = config::normalize_library_root(&PathBuf::from(raw));
         if let Err(error) = fs::create_dir_all(&path) {
             self.settings_path_error = Some(format!("{error}"));
             cx.notify();
@@ -3825,17 +3878,20 @@ impl OpenLiterature {
             return;
         }
 
-        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
-        for id in ids {
-            self.close_tab_inner(id, cx);
-        }
-        if let Err(error) = config::save_library_root(&path) {
+        if let Err(error) = config::prepare_workspace(&path) {
             self.settings_path_error = Some(format!("{error:#}"));
             cx.notify();
             return;
         }
+
+        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
         self.library_root = path.clone();
         self.library = loaded.library;
+        ensure_default_templates(&self.library_root);
+        self.reload_workspace_preferences(cx);
         self.notice = loaded.notice;
         self.template_rename = None;
         self.prompt_edit = None;
@@ -5689,12 +5745,7 @@ impl OpenLiterature {
             );
         header = header.child(actions);
 
-        let items_dir = self.library_root.join("items");
-        let tree_root = if items_dir.is_dir() {
-            items_dir
-        } else {
-            self.library_root.clone()
-        };
+        let tree_root = self.library_root.join("items");
         let mut tree = div()
             .id("sidebar-tree-scroll")
             .flex()
@@ -5930,7 +5981,11 @@ impl OpenLiterature {
 
     fn visible_tree_entries(&self) -> Vec<PathBuf> {
         let mut entries = Vec::new();
-        collect_visible_entries(&self.library_root, &self.expanded_dirs, &mut entries);
+        collect_visible_entries(
+            &self.library_root.join("items"),
+            &self.expanded_dirs,
+            &mut entries,
+        );
         entries
     }
 
@@ -5996,12 +6051,7 @@ impl OpenLiterature {
     }
 
     fn rebuild_tree_rows(&mut self) {
-        let items_dir = self.library_root.join("items");
-        let tree_root = if items_dir.is_dir() {
-            items_dir
-        } else {
-            self.library_root.clone()
-        };
+        let tree_root = self.library_root.join("items");
         let item_map = self
             .library
             .items
@@ -6016,7 +6066,7 @@ impl OpenLiterature {
         {
             rows.push(TreeRow::InlineCreate { depth: 0 });
         }
-        self.collect_tree_rows(&self.library_root, 0, &item_map, &mut rows);
+        self.collect_tree_rows(&tree_root, 0, &item_map, &mut rows);
         self.tree_rows = rows;
         self.tree_dirty = false;
     }
@@ -6071,23 +6121,6 @@ impl OpenLiterature {
         });
 
         for child in children {
-            if dir == self.library_root
-                && child.is_dir()
-                && child
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("items"))
-            {
-                self.collect_tree_rows(&child, depth, item_map, rows);
-                continue;
-            }
-            if dir == self.library_root
-                && child.is_dir()
-                && child.file_name().is_some_and(|name| {
-                    name.eq_ignore_ascii_case("templates") || name.eq_ignore_ascii_case("prompts")
-                })
-            {
-                continue;
-            }
             let is_dir = child.is_dir();
             let is_item = is_dir && child.join("metadata.json").is_file();
             let item = item_map
