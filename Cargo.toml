@@ -31,8 +31,9 @@ rust_xlsxwriter = "0.90"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# The ccfddl page embeds a WKWebView in the workspace through GPUI's native view.
+# Embedded workspace pages use a WKWebView through GPUI's native view.
 objc2 = "0.6"
+block2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSString",

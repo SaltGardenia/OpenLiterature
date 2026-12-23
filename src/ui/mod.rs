@@ -1,3 +1,4 @@
+pub mod coolpaper;
 pub mod graph_view;
 pub mod note_workspace;
 pub mod pdf_workspace;
