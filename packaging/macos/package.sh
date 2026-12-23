@@ -5,9 +5,10 @@ VERSION="${1:?version required}"
 ARCH="${2:?arch required}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APP="$ROOT/dist/OpenLiterature.app"
+STAGE="$ROOT/dist/dmg-stage"
 DMG="$ROOT/dist/OpenLiterature-macos-${ARCH}.dmg"
 
-rm -rf "$APP" "$DMG"
+rm -rf "$APP" "$STAGE" "$DMG"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ROOT/dist"
 cp "$ROOT/target/release/openliterature" "$APP/Contents/MacOS/OpenLiterature"
 chmod +x "$APP/Contents/MacOS/OpenLiterature"
@@ -34,5 +35,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
-hdiutil create -volname "OpenLiterature" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
+
+# A DMG made from the .app bundle alone has no drag target. Stage the app with
+# an /Applications symlink so the mounted image matches the standard macOS
+# drag-to-install layout.
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE"
+ditto "$APP" "$STAGE/OpenLiterature.app"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname "OpenLiterature" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 echo "built $DMG"
