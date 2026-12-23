@@ -552,12 +552,43 @@ enum PageKind {
     Templates,
     Prompts,
     Ccfddl,
+    Coolpaper,
     Settings,
     Item(i64),
     Note { item_id: i64, path: PathBuf },
     Template(PathBuf),
     Pdf { item_id: i64, path: PathBuf },
     Image(PathBuf),
+}
+
+/// An embedded website shown in a workspace tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebPageKind {
+    Ccfddl,
+    Coolpaper,
+}
+
+impl WebPageKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "ccfddl",
+            Self::Coolpaper => "coolpaper",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "globe",
+            Self::Coolpaper => "newspaper",
+        }
+    }
+
+    fn url(self) -> &'static str {
+        match self {
+            Self::Ccfddl => ui::web_page::CCFDDL_URL,
+            Self::Coolpaper => ui::coolpaper::URL,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1398,6 +1429,8 @@ struct OpenLiterature {
     next_tab_id: u64,
     ccfddl_page: Option<WebPage>,
     ccfddl_error: Option<String>,
+    coolpaper_page: Option<WebPage>,
+    coolpaper_error: Option<String>,
     search_menu_open: bool,
     expanded_dirs: HashSet<PathBuf>,
     selected_dir: PathBuf,
@@ -1900,6 +1933,8 @@ impl OpenLiterature {
             next_tab_id: 2,
             ccfddl_page: None,
             ccfddl_error: None,
+            coolpaper_page: None,
+            coolpaper_error: None,
             search_menu_open: false,
             expanded_dirs,
             selected_dir,
@@ -2134,19 +2169,70 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn open_ccfddl_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The web view keeps its state while the tab is closed, so it is only
-        // created once. A failed creation can be retried from the page.
-        if self.ccfddl_page.is_none() && ui::web_page::SUPPORTED {
-            match WebPage::new(window, cx, ui::web_page::CCFDDL_URL) {
-                Ok(page) => {
-                    self.ccfddl_page = Some(page);
-                    self.ccfddl_error = None;
-                }
-                Err(error) => self.ccfddl_error = Some(error.to_string()),
-            }
+    fn web_page(&self, kind: WebPageKind) -> Option<&WebPage> {
+        match kind {
+            WebPageKind::Ccfddl => self.ccfddl_page.as_ref(),
+            WebPageKind::Coolpaper => self.coolpaper_page.as_ref(),
         }
-        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Ccfddl) {
+    }
+
+    fn web_page_error(&self, kind: WebPageKind) -> Option<&String> {
+        match kind {
+            WebPageKind::Ccfddl => self.ccfddl_error.as_ref(),
+            WebPageKind::Coolpaper => self.coolpaper_error.as_ref(),
+        }
+    }
+
+    /// Creates the page and its message listener the first time it is opened.
+    /// The web view then keeps its state while the tab is closed.
+    fn ensure_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.web_page(kind).is_some() || !ui::web_page::SUPPORTED {
+            return;
+        }
+        self.create_web_page(kind, window, cx);
+    }
+
+    fn create_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
+        let script = match kind {
+            WebPageKind::Ccfddl => None,
+            WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
+        };
+        match WebPage::new(window, cx, kind.url(), script) {
+            Ok(page) => {
+                let messages = (kind == WebPageKind::Coolpaper).then(|| page.messages());
+                match kind {
+                    WebPageKind::Ccfddl => {
+                        self.ccfddl_page = Some(page);
+                        self.ccfddl_error = None;
+                    }
+                    WebPageKind::Coolpaper => {
+                        self.coolpaper_page = Some(page);
+                        self.coolpaper_error = None;
+                    }
+                }
+                if let Some(messages) = messages {
+                    self.listen_to_coolpaper(messages, cx);
+                }
+            }
+            Err(error) => match kind {
+                WebPageKind::Ccfddl => self.ccfddl_error = Some(error.to_string()),
+                WebPageKind::Coolpaper => self.coolpaper_error = Some(error.to_string()),
+            },
+        }
+    }
+
+    fn open_web_page_tab(
+        &mut self,
+        kind: WebPageKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_web_page(kind, window, cx);
+        let page_kind = match kind {
+            WebPageKind::Ccfddl => PageKind::Ccfddl,
+            WebPageKind::Coolpaper => PageKind::Coolpaper,
+        };
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
             self.search_menu_open = false;
             cx.notify();
@@ -2156,7 +2242,7 @@ impl OpenLiterature {
         self.next_tab_id += 1;
         self.tabs.push(Tab {
             id,
-            kind: PageKind::Ccfddl,
+            kind: page_kind,
             content: None,
         });
         self.active_tab = Some(id);
@@ -2164,30 +2250,115 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn retry_ccfddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn retry_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
         if !ui::web_page::SUPPORTED {
-            self.open_ccfddl_externally(cx);
+            self.open_web_page_externally(kind, cx);
             return;
         }
-        match WebPage::new(window, cx, ui::web_page::CCFDDL_URL) {
-            Ok(page) => {
-                self.ccfddl_page = Some(page);
-                self.ccfddl_error = None;
-            }
-            Err(error) => self.ccfddl_error = Some(error.to_string()),
-        }
+        self.create_web_page(kind, window, cx);
         cx.notify();
     }
 
-    fn open_ccfddl_externally(&mut self, cx: &mut Context<Self>) {
-        cx.open_url(ui::web_page::CCFDDL_URL);
-        self.set_status(
-            tr!(
-                "已在默认浏览器中打开 ccfddl",
-                "Opened ccfddl in the default browser"
-            ),
-            cx,
-        );
+    fn open_web_page_externally(&mut self, kind: WebPageKind, cx: &mut Context<Self>) {
+        cx.open_url(kind.url());
+        let message = if i18n::is_zh() {
+            format!("已在默认浏览器中打开 {}", kind.name())
+        } else {
+            format!("Opened {} in the default browser", kind.name())
+        };
+        self.set_status(message, cx);
+    }
+
+    /// Handles messages posted by the papers.cool script. Imports run on the
+    /// background executor so a slow PDF download never blocks the UI.
+    fn listen_to_coolpaper(
+        &self,
+        messages: async_channel::Receiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(raw) = messages.recv().await {
+                let Some(event) = ui::coolpaper::Event::parse(&raw) else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| match event {
+                    ui::coolpaper::Event::Import {
+                        id, branch, url, ..
+                    } => this.start_coolpaper_import(id, branch, url, cx),
+                    ui::coolpaper::Event::OpenExternal { url } => {
+                        if ui::coolpaper::is_web_url(&url) {
+                            cx.open_url(&url);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_coolpaper_import(
+        &mut self,
+        id: String,
+        branch: String,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.library_root.clone();
+        let task_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { data::import::import_coolpaper(&root, &branch, &task_id, &url) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (ok, message) = match result {
+                    Ok(data::import::CoolPaperImport::Imported(summary)) => {
+                        this.schedule_reload(cx);
+                        let message = if i18n::is_zh() {
+                            match &summary.pdf_error {
+                                Some(error) => {
+                                    format!("已导入《{}》（PDF 未下载：{error}）", summary.title)
+                                }
+                                None => format!("已导入《{}》", summary.title),
+                            }
+                        } else {
+                            match &summary.pdf_error {
+                                Some(error) => format!(
+                                    "Imported “{}” (PDF not downloaded: {error})",
+                                    summary.title
+                                ),
+                                None => format!("Imported “{}”", summary.title),
+                            }
+                        };
+                        (true, message)
+                    }
+                    Ok(data::import::CoolPaperImport::AlreadyInLibrary { title }) => {
+                        let message = if i18n::is_zh() {
+                            format!("《{title}》已在书库中")
+                        } else {
+                            format!("“{title}” is already in the library")
+                        };
+                        (true, message)
+                    }
+                    Err(error) => {
+                        let message = if i18n::is_zh() {
+                            format!("导入失败：{error:#}")
+                        } else {
+                            format!("Import failed: {error:#}")
+                        };
+                        (false, message)
+                    }
+                };
+                this.set_status(message.clone(), cx);
+                if let Some(page) = &this.coolpaper_page {
+                    page.evaluate_script(&ui::coolpaper::import_result_script(&id, ok, &message));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_template(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -2545,6 +2716,7 @@ impl OpenLiterature {
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Ccfddl => "ccfddl".to_string(),
+            PageKind::Coolpaper => "coolpaper".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Item(item_id) => self
                 .library
@@ -2595,6 +2767,7 @@ impl OpenLiterature {
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Ccfddl => "globe",
+            PageKind::Coolpaper => "newspaper",
             PageKind::Settings => "settings",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
@@ -6094,6 +6267,11 @@ impl OpenLiterature {
                 .iter()
                 .any(|tab| tab.id == id && tab.kind == PageKind::Ccfddl)
         });
+        let coolpaper_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::Coolpaper)
+        });
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -6220,7 +6398,7 @@ impl OpenLiterature {
                                 "Open ccfddl conference deadlines"
                             )))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_ccfddl_tab(window, cx);
+                                this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
                             }))
                             .child(ui::icon(
                                 "globe",
@@ -6242,6 +6420,51 @@ impl OpenLiterature {
                                         theme::colors().muted
                                     }))
                                     .child("ccfddl"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("open-coolpaper")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(if coolpaper_active {
+                                rgb(theme::colors().active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!(
+                                "打开 papers.cool 论文推荐",
+                                "Open papers.cool paper recommendations"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
+                            }))
+                            .child(ui::icon(
+                                "newspaper",
+                                12.,
+                                if coolpaper_active {
+                                    theme::colors().text_strong
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_family(theme::MONO)
+                                    .font_weight(theme::medium())
+                                    .text_color(rgb(if coolpaper_active {
+                                        theme::colors().text_strong
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child("coolpaper"),
                             ),
                     ),
             )
@@ -7844,10 +8067,16 @@ impl OpenLiterature {
             .h_full()
             .bg(rgb(theme::colors().bg));
         workspace = workspace.child(self.render_tab_bar(cx));
-        let ccfddl_visible = matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _)))
-            && !self.has_modal_overlay();
+        let overlays = self.has_modal_overlay();
+        let ccfddl_visible =
+            matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _))) && !overlays;
+        let coolpaper_visible =
+            matches!(active.as_ref(), Some((PageKind::Coolpaper, _, _, _))) && !overlays;
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
+        }
+        if let Some(page) = &self.coolpaper_page {
+            page.set_visible(coolpaper_visible);
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -7870,7 +8099,10 @@ impl OpenLiterature {
                 self.render_prompts_page(window, cx).into_any_element()
             }
             Some((PageKind::Ccfddl, _, _, _)) => self
-                .render_ccfddl_page(cx, ccfddl_visible)
+                .render_web_page(cx, ccfddl_visible, WebPageKind::Ccfddl)
+                .into_any_element(),
+            Some((PageKind::Coolpaper, _, _, _)) => self
+                .render_web_page(cx, coolpaper_visible, WebPageKind::Coolpaper)
                 .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _)) => self
                 .render_item_page(item_id, window, cx)
@@ -9033,9 +9265,15 @@ impl OpenLiterature {
             .into_any_element()
     }
 
-    fn render_ccfddl_page(&self, cx: &mut Context<Self>, visible: bool) -> AnyElement {
+    fn render_web_page(
+        &self,
+        cx: &mut Context<Self>,
+        visible: bool,
+        kind: WebPageKind,
+    ) -> AnyElement {
+        let name = kind.name();
         let page = div()
-            .id("ccfddl-page")
+            .id(ElementId::Name(format!("{name}-page").into()))
             .flex()
             .flex_col()
             .flex_1()
@@ -9043,14 +9281,18 @@ impl OpenLiterature {
             .h_full()
             .bg(rgb(theme::colors().bg));
 
-        if let Some(web_page) = &self.ccfddl_page {
+        if let Some(web_page) = self.web_page(kind) {
             return page.child(web_page.element(visible)).into_any_element();
         }
 
         let (title, detail) = if ui::web_page::SUPPORTED {
-            match &self.ccfddl_error {
+            match self.web_page_error(kind) {
                 Some(error) => (
-                    tr!("无法加载 ccfddl", "Could not load ccfddl").to_string(),
+                    if i18n::is_zh() {
+                        format!("无法加载 {name}")
+                    } else {
+                        format!("Could not load {name}")
+                    },
                     format!(
                         "{}\n{}",
                         tr!(
@@ -9061,12 +9303,23 @@ impl OpenLiterature {
                     ),
                 ),
                 None => (
-                    tr!("正在打开 ccfddl", "Opening ccfddl").to_string(),
-                    tr!(
-                        "会议截止日期页面正在加载。",
-                        "The conference deadline page is loading."
-                    )
-                    .to_string(),
+                    if i18n::is_zh() {
+                        format!("正在打开 {name}")
+                    } else {
+                        format!("Opening {name}")
+                    },
+                    match kind {
+                        WebPageKind::Ccfddl => tr!(
+                            "会议截止日期页面正在加载。",
+                            "The conference deadline page is loading."
+                        )
+                        .to_string(),
+                        WebPageKind::Coolpaper => tr!(
+                            "论文推荐页面正在加载，每篇论文旁会显示「导入」按钮。",
+                            "Paper recommendations are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                    },
                 ),
             }
         } else {
@@ -9076,11 +9329,11 @@ impl OpenLiterature {
                     "Embedded web pages are unavailable"
                 )
                 .to_string(),
-                tr!(
-                    "请在默认浏览器中打开 ccfddl。",
-                    "Open ccfddl in your default browser instead."
-                )
-                .to_string(),
+                if i18n::is_zh() {
+                    format!("请在默认浏览器中打开 {name}。")
+                } else {
+                    format!("Open {name} in your default browser instead.")
+                },
             )
         };
 
@@ -9088,7 +9341,7 @@ impl OpenLiterature {
         if ui::web_page::SUPPORTED {
             actions = actions.child(
                 div()
-                    .id("ccfddl-retry")
+                    .id(ElementId::Name(format!("{name}-retry").into()))
                     .h(px(30.))
                     .px(px(12.))
                     .flex()
@@ -9097,7 +9350,9 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().accent))
                     .cursor_pointer()
                     .hover(|style| style.opacity(0.9))
-                    .on_click(cx.listener(|this, _, window, cx| this.retry_ccfddl(window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.retry_web_page(kind, window, cx);
+                    }))
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -9108,7 +9363,7 @@ impl OpenLiterature {
         }
         actions = actions.child(
             div()
-                .id("ccfddl-open-browser")
+                .id(ElementId::Name(format!("{name}-open-browser").into()))
                 .h(px(30.))
                 .px(px(12.))
                 .flex()
@@ -9120,7 +9375,9 @@ impl OpenLiterature {
                 .border_color(rgb(theme::colors().border))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .on_click(cx.listener(|this, _, _, cx| this.open_ccfddl_externally(cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_web_page_externally(kind, cx);
+                }))
                 .child(ui::icon("external-link", 11., theme::colors().muted))
                 .child(
                     div()
@@ -9148,14 +9405,14 @@ impl OpenLiterature {
                         .bg(rgb(theme::colors().panel_alt))
                         .border_1()
                         .border_color(rgb(theme::colors().border))
-                        .child(ui::icon("globe", 24., theme::colors().accent)),
+                        .child(ui::icon(kind.icon(), 24., theme::colors().accent)),
                 )
                 .child(
                     div()
                         .text_size(px(16.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
-                        .child("ccfddl"),
+                        .child(name),
                 )
                 .child(
                     div()
@@ -9178,7 +9435,7 @@ impl OpenLiterature {
                         .text_size(px(9.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
-                        .child(ui::web_page::CCFDDL_URL),
+                        .child(kind.url()),
                 ),
         )
         .into_any_element()

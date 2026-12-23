@@ -3,6 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -76,34 +77,287 @@ pub fn import_with_pdf(
         paper.pdf_url = url.to_string();
     }
 
-    let existing = library_db::load(&config_db_path(root))?;
-    if existing.items.iter().any(|item| {
-        (!paper.doi.is_empty() && item.doi.eq_ignore_ascii_case(&paper.doi))
-            || (!paper.url.is_empty() && item.url.eq_ignore_ascii_case(&paper.url))
-    }) {
-        bail!("这篇文献已在书库中：{}", paper.title);
+    if let Some(title) = existing_title(root, &paper)? {
+        bail!("这篇文献已在书库中：{title}");
+    }
+    let (pdf_bytes, pdf_error) = prepare_pdf(&agent, &paper.pdf_url);
+    commit_paper(root, paper, pdf_bytes, pdf_error)
+}
+
+/// Result of importing one papers.cool row.
+pub enum CoolPaperImport {
+    Imported(ImportSummary),
+    AlreadyInLibrary { title: String },
+}
+
+/// SQLite has a short busy timeout, so serialize papers.cool imports rather
+/// than letting a burst of clicks race each other in the database.
+static COOLPAPER_IMPORT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Import one row from a papers.cool list. arXiv rows use the native arXiv
+/// metadata path; every other branch is read from the row's own page, whose
+/// Highwire `citation_*` tags carry the title, authors, abstract and PDF URL.
+pub fn import_coolpaper(
+    root: &Path,
+    branch: &str,
+    id: &str,
+    upstream_url: &str,
+) -> Result<CoolPaperImport> {
+    let _guard = COOLPAPER_IMPORT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let branch = branch.trim();
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("papers.cool 条目缺少标识");
+    }
+    if !id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-'))
+    {
+        bail!("无效的 papers.cool 标识");
     }
 
-    let mut pdf_error = None;
-    let pdf_bytes = if paper.pdf_url.is_empty() || paper.pdf_url.contains("doi.org/") {
-        None
-    } else {
-        match download(&agent, &paper.pdf_url) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                pdf_error = Some(format!("{error:#}"));
-                None
-            }
-        }
+    let agent = http_agent();
+    let paper = match branch {
+        "arxiv" => fetch_arxiv(&agent, id)?,
+        "venue" => fetch_coolpaper_page(&agent, id, upstream_url)?,
+        _ => bail!("不支持的 papers.cool 分类：{branch}"),
     };
-    let pdf_bytes = match pdf_bytes {
-        Some(bytes) if !bytes.starts_with(b"%PDF") => {
-            pdf_error = Some(format!("下载到的文件不是 PDF：{}", paper.pdf_url));
-            None
+    if let Some(title) = existing_title(root, &paper)? {
+        return Ok(CoolPaperImport::AlreadyInLibrary { title });
+    }
+    let (pdf_bytes, pdf_error) = prepare_pdf(&agent, &paper.pdf_url);
+    let summary = commit_paper(root, paper, pdf_bytes, pdf_error)?;
+    Ok(CoolPaperImport::Imported(summary))
+}
+
+fn fetch_coolpaper_page(agent: &ureq::Agent, id: &str, upstream_url: &str) -> Result<Paper> {
+    let url = format!("https://papers.cool/venue/{id}");
+    let html = fetch_text(agent, &url)?;
+    parse_coolpaper_page(&html, id, upstream_url)
+}
+
+fn parse_coolpaper_page(html: &str, id: &str, upstream_url: &str) -> Result<Paper> {
+    let title = meta_content(html, "citation_title")
+        .map(|text| clean_meta_text(&text))
+        .unwrap_or_default();
+    if title.is_empty() {
+        bail!("papers.cool 页面没有文献元数据");
+    }
+    let authors = meta_content(html, "citation_authors")
+        .map(|raw| {
+            raw.split(';')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(split_name)
+                .collect()
+        })
+        .unwrap_or_default();
+    let abstract_note = meta_content(html, "citation_abstract")
+        .map(|text| clean_meta_text(&text))
+        .unwrap_or_default();
+    let pdf_url = meta_content(html, "citation_pdf_url")
+        .map(|url| url.split("||").next().unwrap_or(&url).trim().to_string())
+        .filter(|url| is_http_url(url))
+        .unwrap_or_default();
+    let public_url = meta_content(html, "citation_public_url").filter(|url| is_http_url(url));
+    let publisher = meta_content(html, "citation_publisher");
+    let doi = meta_content(html, "citation_doi").unwrap_or_default();
+    let date = meta_content(html, "citation_date")
+        .or_else(|| meta_content(html, "citation_year"))
+        .map(|date| date.trim().to_string())
+        .unwrap_or_default();
+    let url = {
+        let upstream = upstream_url.trim();
+        if is_http_url(upstream) {
+            upstream.to_string()
+        } else {
+            public_url.unwrap_or_else(|| format!("https://papers.cool/venue/{id}"))
         }
-        bytes => bytes,
     };
 
+    Ok(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date,
+        publication: publisher.clone().unwrap_or_default(),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi,
+        url,
+        publisher: publisher.unwrap_or_default(),
+        abstract_note,
+        item_type: "conferencePaper".to_string(),
+        tags: Vec::new(),
+        pdf_url,
+    })
+}
+
+fn meta_content(html: &str, name: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(start) = rest.find("<meta") {
+        let after = &rest[start + 5..];
+        let end = after.find('>')?;
+        let tag = &after[..end];
+        rest = &after[end + 1..];
+        let attributes = tag_attributes(tag);
+        let matches_name = attributes.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("name") && value.eq_ignore_ascii_case(name)
+        });
+        if !matches_name {
+            continue;
+        }
+        if let Some((_, content)) = attributes
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("content"))
+        {
+            let content = content.trim();
+            if !content.is_empty() {
+                return Some(content.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn tag_attributes(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let mut attributes = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        let key_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && bytes[index] != b'='
+            && bytes[index] != b'/'
+        {
+            index += 1;
+        }
+        if key_start == index {
+            index += 1;
+            continue;
+        }
+        let key = tag[key_start..index].to_string();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            attributes.push((key, String::new()));
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let quote = bytes[index];
+        if quote == b'"' || quote == b'\'' {
+            index += 1;
+            let value_start = index;
+            while index < bytes.len() && bytes[index] != quote {
+                index += 1;
+            }
+            attributes.push((key, tag[value_start..index].to_string()));
+            if index < bytes.len() {
+                index += 1;
+            }
+        } else {
+            let value_start = index;
+            while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            attributes.push((key, tag[value_start..index].to_string()));
+        }
+    }
+    attributes
+}
+
+fn clean_meta_text(text: &str) -> String {
+    normalize_ws(&decode_entities(&strip_html(text)))
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find(';').filter(|end| *end < 12) else {
+            output.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            "nbsp" => Some(' '),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(decoded) = decoded {
+            output.push(decoded);
+        } else {
+            output.push_str(&after[..=end]);
+        }
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn is_http_url(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+fn existing_title(root: &Path, paper: &Paper) -> Result<Option<String>> {
+    let existing = library_db::load(&config_db_path(root))?;
+    Ok(existing
+        .items
+        .iter()
+        .find(|item| {
+            (!paper.doi.is_empty() && item.doi.eq_ignore_ascii_case(&paper.doi))
+                || (!paper.url.is_empty() && item.url.eq_ignore_ascii_case(&paper.url))
+        })
+        .map(|item| item.title.clone()))
+}
+
+fn prepare_pdf(agent: &ureq::Agent, pdf_url: &str) -> (Option<Vec<u8>>, Option<String>) {
+    if pdf_url.is_empty() || pdf_url.contains("doi.org/") {
+        return (None, None);
+    }
+    match download(agent, pdf_url) {
+        Ok(bytes) if bytes.starts_with(b"%PDF") => (Some(bytes), None),
+        Ok(_) => (None, Some(format!("下载到的文件不是 PDF：{pdf_url}"))),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    }
+}
+
+fn commit_paper(
+    root: &Path,
+    paper: Paper,
+    pdf_bytes: Option<Vec<u8>>,
+    pdf_error: Option<String>,
+) -> Result<ImportSummary> {
     let key = unique_key(root, &paper)?;
     let folder = root.join("items").join(&key);
     let images = folder.join("images");
@@ -845,5 +1099,47 @@ mod tests {
         );
         assert_eq!(slugify("中文标题"), "");
         assert_eq!(truncate("a-b-c-d", 4), "a-b");
+    }
+
+    const COOLPAPER_PAGE: &str = r#"<!DOCTYPE html><html><head>
+<meta name="citation_title" content="Learning &amp; Storing&#039; Representations">
+<meta name='citation_authors' content='Ben Cao; Plato'>
+<meta name="citation_abstract" content="Students&#039; care &amp; rigor.">
+<meta name="citation_pdf_url" content="https://example.org/paper.pdf||md5=abc">
+<meta name="citation_public_url" content="https://papers.cool/venue/1@AAAI">
+<meta name="citation_publisher" content="AAAI.2026">
+<meta name="citation_year" content="2026">
+</head><body id="venue"></body></html>"#;
+
+    #[test]
+    fn parses_coolpaper_highwire_metadata() {
+        let paper =
+            parse_coolpaper_page(COOLPAPER_PAGE, "1@AAAI", "https://ojs.example.org/view/1")
+                .unwrap();
+        assert_eq!(paper.title, "Learning & Storing' Representations");
+        assert_eq!(
+            paper.authors,
+            vec![
+                ("Ben".to_string(), "Cao".to_string()),
+                (String::new(), "Plato".to_string()),
+            ]
+        );
+        assert_eq!(paper.abstract_note, "Students' care & rigor.");
+        assert_eq!(paper.pdf_url, "https://example.org/paper.pdf");
+        assert_eq!(paper.publication, "AAAI.2026");
+        assert_eq!(paper.date, "2026");
+        assert_eq!(paper.url, "https://ojs.example.org/view/1");
+        assert_eq!(paper.item_type, "conferencePaper");
+    }
+
+    #[test]
+    fn coolpaper_url_falls_back_to_the_public_page() {
+        let paper = parse_coolpaper_page(COOLPAPER_PAGE, "1@AAAI", "").unwrap();
+        assert_eq!(paper.url, "https://papers.cool/venue/1@AAAI");
+    }
+
+    #[test]
+    fn rejects_pages_without_citation_metadata() {
+        assert!(parse_coolpaper_page("<html></html>", "1@AAAI", "").is_err());
     }
 }
