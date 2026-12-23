@@ -68,33 +68,12 @@ pub fn quick_open_placeholder() -> &'static str {
     tr!("搜索书库…", "Search the library…")
 }
 
-pub fn source_label(demo: bool) -> &'static str {
-    match (demo, is_zh()) {
-        (true, true) => "示例书库",
-        (true, false) => "Sample library",
-        (false, true) => "本地书库",
-        (false, false) => "Local library",
-    }
-}
-
-pub fn source_detail(demo: bool) -> &'static str {
-    if demo {
-        tr!("内置示例数据", "Bundled sample data")
-    } else {
-        tr!("本地数据库", "Local database")
-    }
-}
-
-pub fn demo_badge() -> &'static str {
-    tr!("示例数据", "SAMPLE DATA")
+pub fn source_label() -> &'static str {
+    tr!("本地书库", "Local library")
 }
 
 pub fn local_badge() -> &'static str {
     tr!("本地", "LOCAL")
-}
-
-pub fn demo_tag() -> &'static str {
-    tr!("示例", "DEMO")
 }
 
 pub fn unknown_author() -> &'static str {

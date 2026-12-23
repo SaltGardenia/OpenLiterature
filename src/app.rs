@@ -129,11 +129,7 @@ pub fn run() {
         install_macos_menu(cx);
 
         let root = resolve_library_root(&startup);
-        let loaded_data = if startup.demo {
-            Some(data::load(None, true))
-        } else {
-            root.as_ref().map(|root| data::load(Some(root), false))
-        };
+        let loaded_data = root.as_ref().map(|root| data::load(root));
         let default_root = root.clone().unwrap_or_else(config::default_library_root);
         let view_startup = startup.clone();
         let bounds = Bounds {
@@ -310,7 +306,6 @@ fn install_macos_menu(cx: &mut App) {
 #[derive(Clone)]
 struct StartupOptions {
     library: Option<PathBuf>,
-    demo: bool,
     dump: bool,
     add: Option<String>,
 }
@@ -319,14 +314,12 @@ impl StartupOptions {
     fn parse() -> Self {
         let mut options = Self {
             library: None,
-            demo: false,
             dump: false,
             add: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--demo" => options.demo = true,
                 "--dump" => options.dump = true,
                 "--add" => {
                     if let Some(identifier) = args.next() {
@@ -358,11 +351,10 @@ impl StartupOptions {
 fn print_help() {
     println!(
         "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
-         用法: openliterature [--library <路径>] [--add <标识>] [--demo] [--dump]\n\n\
+         用法: openliterature [--library <路径>] [--add <标识>] [--dump]\n\n\
          选项:\n  \
          --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
          --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
-         --demo            使用内置示例书库\n  \
          --dump            在终端打印书库摘要后退出\n  \
          --help            显示此帮助"
     );
@@ -381,8 +373,11 @@ fn resolve_library_root(startup: &StartupOptions) -> Option<PathBuf> {
 }
 
 fn print_dump(startup: &StartupOptions) {
-    let root = resolve_library_root(startup);
-    let loaded = data::load(root.as_deref(), startup.demo);
+    let Some(root) = resolve_library_root(startup) else {
+        println!("source=unconfigured items=0 collections=0 tags=0 with_pdf=0");
+        return;
+    };
+    let loaded = data::load(&root);
     let library = loaded.library;
     println!(
         "source={:?} items={} collections={} tags={} with_pdf={}",
@@ -1093,10 +1088,8 @@ impl OpenLiterature {
             library: data::empty_library(&default_root),
             notice: None,
         });
-        let library_root = match &loaded.library.source {
-            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
-            LibrarySource::Demo => default_root.clone(),
-        };
+        let LibrarySource::Local { data_dir, .. } = &loaded.library.source;
+        let library_root = data_dir.clone();
         let ui = config::load().ui;
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
@@ -1873,7 +1866,7 @@ impl OpenLiterature {
                 this.import_busy = false;
                 match result {
                     Ok(summary) => {
-                        let loaded = data::load(Some(&this.library_root), false);
+                        let loaded = data::load(&this.library_root);
                         this.library = loaded.library;
                         this.notice = loaded.notice;
                         this.query.clear();
@@ -2349,7 +2342,7 @@ impl OpenLiterature {
         let result = data::library_db::create_manual_item(&root, &title);
         match result {
             Ok((key, _folder)) => {
-                let loaded = data::load(Some(&self.library_root), false);
+                let loaded = data::load(&self.library_root);
                 self.library = loaded.library;
                 self.notice = loaded.notice;
                 self.new_item_open = false;
@@ -2550,11 +2543,7 @@ impl OpenLiterature {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let loaded = if self.startup.demo {
-            data::load(None, true)
-        } else {
-            data::load(Some(&self.library_root), false)
-        };
+        let loaded = data::load(&self.library_root);
         self.library = loaded.library;
         self.notice = loaded.notice;
         self.tree_dirty = true;
@@ -2599,11 +2588,7 @@ impl OpenLiterature {
     /// Refresh the in-memory library after an agent mutation without replacing
     /// the status line the agent is using for progress.
     fn reload_silent(&mut self, cx: &mut Context<Self>) {
-        let loaded = if self.startup.demo {
-            data::load(None, true)
-        } else {
-            data::load(Some(&self.library_root), false)
-        };
+        let loaded = data::load(&self.library_root);
         self.library = loaded.library;
         self.notice = loaded.notice;
         self.tree_dirty = true;
@@ -3754,15 +3739,9 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let loaded = data::load(Some(&path), false);
-        if !matches!(loaded.library.source, LibrarySource::Local { .. }) {
-            self.settings_path_error = Some(
-                tr!(
-                    "无法打开该文件夹作为书库。",
-                    "This folder could not be opened as a library."
-                )
-                .to_string(),
-            );
+        let loaded = data::load(&path);
+        if let Some(notice) = &loaded.notice {
+            self.settings_path_error = Some(notice.text().to_string());
             cx.notify();
             return;
         }
@@ -3782,7 +3761,6 @@ impl OpenLiterature {
         self.template_rename = None;
         self.prompt_edit = None;
         self.tree_dirty = true;
-        self.startup.demo = false;
         self.startup.library = None;
         self.startup.add = None;
         self.query.clear();
@@ -3917,14 +3895,8 @@ impl OpenLiterature {
     }
 
     fn open_data_folder(&mut self, cx: &mut Context<Self>) {
-        let path = match &self.library.source {
-            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
-            LibrarySource::Demo => {
-                let path = std::env::temp_dir().join("openliterature-demo");
-                let _ = std::fs::create_dir_all(&path);
-                path
-            }
-        };
+        let LibrarySource::Local { data_dir, .. } = &self.library.source;
+        let path = data_dir.clone();
         cx.open_with_system(&path);
         self.set_status(
             if i18n::is_zh() {
@@ -6553,7 +6525,6 @@ impl OpenLiterature {
 
     fn render_library_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let title = tr!("总览", "Overview").to_string();
-        let demo = self.library.source.is_demo();
         let shown = self.filtered.len();
         let total = self.library.stats.items;
 
@@ -6585,24 +6556,6 @@ impl OpenLiterature {
                         format_count(total)
                     )),
             );
-
-        if demo {
-            head = head.child(
-                div()
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .px(px(6.))
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().warning_bg))
-                    .border_1()
-                    .border_color(rgb(theme::colors().warning_border))
-                    .text_size(px(8.5))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().yellow))
-                    .child(i18n::demo_tag()),
-            );
-        }
 
         head = head.child(div().flex_1());
 
@@ -6737,7 +6690,7 @@ impl OpenLiterature {
         if let Some(notice) = &self.notice {
             results = results.child(
                 div()
-                    .id("demo-notice")
+                    .id("library-notice")
                     .min_h(px(30.))
                     .flex()
                     .items_center()

@@ -3,31 +3,17 @@ use std::{
     path::PathBuf,
 };
 
-use serde::Deserialize;
-
 #[derive(Clone, Debug)]
 pub enum LibrarySource {
     Local {
         data_dir: PathBuf,
         database: PathBuf,
     },
-    Demo,
 }
 
 impl LibrarySource {
-    pub fn is_demo(&self) -> bool {
-        matches!(self, LibrarySource::Demo)
-    }
-
     pub fn label(&self) -> &'static str {
-        crate::i18n::source_label(self.is_demo())
-    }
-
-    pub fn detail(&self) -> String {
-        match self {
-            LibrarySource::Local { database, .. } => database.display().to_string(),
-            LibrarySource::Demo => crate::i18n::source_detail(true).to_string(),
-        }
+        crate::i18n::source_label()
     }
 }
 
@@ -69,66 +55,6 @@ pub struct CollectionRow {
     pub id: i64,
     pub depth: usize,
     pub count: usize,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DemoLibraryFile {
-    pub collections: Vec<String>,
-    pub items: Vec<DemoItem>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DemoItem {
-    pub key: String,
-    #[serde(rename = "type")]
-    pub item_type: String,
-    pub title: String,
-    pub creators: Vec<DemoCreator>,
-    pub date: String,
-    pub publication: String,
-    #[serde(default)]
-    pub volume: String,
-    #[serde(default)]
-    pub issue: String,
-    #[serde(default)]
-    pub pages: String,
-    #[serde(default)]
-    pub doi: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub isbn: String,
-    #[serde(default)]
-    pub issn: String,
-    #[serde(default)]
-    pub publisher: String,
-    #[serde(default)]
-    pub language: String,
-    #[serde(default)]
-    pub extra: Vec<(String, String)>,
-    #[serde(default)]
-    pub abstract_note: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub collections: Vec<String>,
-    #[serde(default)]
-    pub added: String,
-    #[serde(default)]
-    pub modified: String,
-    #[serde(default)]
-    pub attachments: Vec<String>,
-    #[serde(default)]
-    pub notes: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DemoCreator {
-    pub first: String,
-    pub last: String,
 }
 
 #[derive(Clone, Debug)]
@@ -880,9 +806,67 @@ mod tests {
         );
     }
 
+    fn test_item(id: i64, title: &str, tags: &[&str], collection_ids: &[i64]) -> Item {
+        Item {
+            id,
+            key: format!("item-{id}"),
+            item_type: "journalArticle".to_string(),
+            title: title.to_string(),
+            creators: Vec::new(),
+            date: String::new(),
+            year: None,
+            publication: String::new(),
+            abstract_note: String::new(),
+            volume: String::new(),
+            issue: String::new(),
+            pages: String::new(),
+            doi: String::new(),
+            url: String::new(),
+            isbn: String::new(),
+            issn: String::new(),
+            publisher: String::new(),
+            language: String::new(),
+            metadata: BTreeMap::new(),
+            extra: Vec::new(),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            collection_ids: collection_ids.to_vec(),
+            attachments: Vec::new(),
+            notes: Vec::new(),
+            date_added: String::new(),
+            date_modified: String::new(),
+            search_blob: title.to_lowercase(),
+            folder: PathBuf::new(),
+            note_path: None,
+        }
+    }
+
+    fn test_library(items: Vec<Item>, collections: Vec<Collection>) -> Library {
+        Library {
+            items,
+            collections,
+            tags: Vec::new(),
+            source: LibrarySource::Local {
+                data_dir: PathBuf::new(),
+                database: PathBuf::new(),
+            },
+            stats: Stats::default(),
+        }
+    }
+
     #[test]
-    fn demo_library_search_finds_lora() {
-        let library = crate::data::demo::load();
+    fn library_search_finds_lora() {
+        let library = test_library(
+            vec![
+                test_item(
+                    1,
+                    "LoRA: Low-Rank Adaptation of Large Language Models",
+                    &[],
+                    &[],
+                ),
+                test_item(2, "Attention Is All You Need", &[], &[]),
+            ],
+            Vec::new(),
+        );
         let matches = library.filtered_indices(&ViewFilter::All, "lora", SortMode::Title);
         let titles: Vec<&str> = matches
             .iter()
@@ -893,19 +877,33 @@ mod tests {
     }
 
     #[test]
-    fn demo_library_filters_by_collection_and_tag() {
-        let library = crate::data::demo::load();
-        let collection = library
-            .collections
-            .iter()
-            .find(|collection| collection.name == "Attention & Transformers")
-            .expect("collection");
-        let matches =
-            library.filtered_indices(&ViewFilter::Collection(collection.id), "", SortMode::Title);
-        assert_eq!(matches.len(), 5);
+    fn library_filters_by_collection_and_tag() {
+        let library = test_library(
+            vec![
+                test_item(1, "Paper One", &["to-read"], &[1]),
+                test_item(2, "Paper Two", &[], &[2]),
+                test_item(3, "Paper Three", &["to-read"], &[2]),
+            ],
+            vec![
+                Collection {
+                    id: 1,
+                    name: "Attention & Transformers".to_string(),
+                    parent: None,
+                    key: String::new(),
+                },
+                Collection {
+                    id: 2,
+                    name: "Other".to_string(),
+                    parent: None,
+                    key: String::new(),
+                },
+            ],
+        );
+        let matches = library.filtered_indices(&ViewFilter::Collection(1), "", SortMode::Title);
+        assert_eq!(matches.len(), 1);
 
         let tagged =
             library.filtered_indices(&ViewFilter::Tag("to-read".to_string()), "", SortMode::Title);
-        assert!(!tagged.is_empty());
+        assert_eq!(tagged.len(), 2);
     }
 }

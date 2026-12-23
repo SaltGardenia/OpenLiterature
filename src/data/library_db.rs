@@ -49,13 +49,11 @@ pub fn load(database: &Path) -> Result<Library> {
             let copied = temp.path().join(file_name);
             load_once(&copied, data_dir)
                 .map(|mut library| {
-                    if let LibrarySource::Local {
+                    let LibrarySource::Local {
                         database: source_database,
                         ..
-                    } = &mut library.source
-                    {
-                        *source_database = database.to_path_buf();
-                    }
+                    } = &mut library.source;
+                    *source_database = database.to_path_buf();
                     library
                 })
                 .map_err(|second_error| {
@@ -1298,9 +1296,7 @@ pub fn remove_file_record(root: &Path, key: &str, relative: &str) -> Result<()> 
 
 /// Attach on-disk notes and arbitrary files from each item's folder.
 pub fn attach_item_folders(library: &mut Library) {
-    let LibrarySource::Local { data_dir, .. } = &library.source else {
-        return;
-    };
+    let LibrarySource::Local { data_dir, .. } = &library.source;
     let root = data_dir.clone();
     for item in &mut library.items {
         item.folder = root.join("items").join(&item.key);
