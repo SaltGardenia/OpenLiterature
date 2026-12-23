@@ -12,6 +12,7 @@ use gpui::{
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
     WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
+use gpui_component::InteractiveElementExt as _;
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_platform::application;
 
@@ -75,6 +76,20 @@ actions!(
     ]
 );
 
+// Menu-only actions; macOS installs them into the native menu bar. Keeping
+// them platform-scoped leaves the Windows/Linux action set untouched.
+#[cfg(target_os = "macos")]
+actions!(
+    openliterature,
+    [
+        OpenAbout,
+        OpenShortcuts,
+        MinimizeWindow,
+        ZoomWindow,
+        CloseWindow
+    ]
+);
+
 pub fn run() {
     let startup = StartupOptions::parse();
     if let Some(identifier) = startup.add.clone() {
@@ -110,6 +125,8 @@ pub fn run() {
         });
         crate::ui::text_input::bind_keys(cx);
         bind_app_keys(cx);
+        #[cfg(target_os = "macos")]
+        install_macos_menu(cx);
 
         let root = resolve_library_root(&startup);
         let loaded_data = if startup.demo {
@@ -147,6 +164,10 @@ pub fn run() {
                     let height = (visible.size.height.as_f32() - 80.0).clamp(540.0, 860.0);
                     window.resize(size(px(width), px(height)));
                 }
+                // Center the native traffic lights in the 46px titlebar
+                // instead of leaving them at AppKit's default titlebar height.
+                #[cfg(target_os = "macos")]
+                window.set_traffic_light_position(gpui::point(px(8.), px(15.)));
                 apply_windows_titlebar_theme(window);
                 let view = cx.new(|cx| {
                     OpenLiterature::new(loaded_data, view_startup, default_root, window, cx)
@@ -162,6 +183,29 @@ pub fn run() {
 }
 
 fn bind_app_keys(cx: &mut App) {
+    // macOS follows the Command-key convention. These are registered before
+    // the Ctrl bindings below so the native menu bar shows ⌘ shortcuts, while
+    // the Ctrl shortcuts keep working alongside them.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, Some("OpenLiterature")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("OpenLiterature")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("OpenLiterature")),
+        KeyBinding::new("cmd-r", ReloadLibrary, Some("OpenLiterature")),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some("OpenLiterature")),
+        KeyBinding::new("cmd-alt-b", ToggleDetails, Some("OpenLiterature")),
+        KeyBinding::new("cmd-shift-p", OpenCommandPalette, Some("OpenLiterature")),
+        KeyBinding::new("cmd-p", OpenQuickOpen, Some("OpenLiterature")),
+        KeyBinding::new("cmd-w", CloseTab, Some("OpenLiterature")),
+        KeyBinding::new("cmd-shift-w", CloseWindow, Some("OpenLiterature")),
+        KeyBinding::new("cmd-m", MinimizeWindow, Some("OpenLiterature")),
+        KeyBinding::new("cmd-n", NewItem, Some("OpenLiterature")),
+        KeyBinding::new("cmd-e", OpenNote, Some("OpenLiterature")),
+        KeyBinding::new("cmd-s", SaveNote, Some("OpenLiterature")),
+        KeyBinding::new("cmd-shift-c", CopyCitation, Some("OpenLiterature")),
+        KeyBinding::new("cmd-shift-t", ToggleTheme, Some("OpenLiterature")),
+        KeyBinding::new("cmd-shift-l", ToggleLanguage, Some("OpenLiterature")),
+    ]);
     cx.bind_keys([
         KeyBinding::new("down", SelectNext, Some("OpenLiterature")),
         KeyBinding::new("up", SelectPrev, Some("OpenLiterature")),
@@ -195,6 +239,72 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("enter", PaletteConfirm, Some("Palette")),
         KeyBinding::new("escape", PaletteDismiss, Some("Palette")),
     ]);
+}
+
+/// macOS always shows the focused application's menu bar. Without a native
+/// menu that bar is empty, so install a conventional one. Other platforms keep
+/// their in-window interface unchanged.
+#[cfg(target_os = "macos")]
+fn install_macos_menu(cx: &mut App) {
+    use crate::ui::text_input;
+    use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
+
+    let menus = vec![
+        Menu::new("OpenLiterature").items([
+            MenuItem::action(
+                tr!("关于 OpenLiterature", "About OpenLiterature"),
+                OpenAbout,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(tr!("设置…", "Settings…"), OpenSettings),
+            MenuItem::os_submenu(tr!("服务", "Services"), SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(tr!("退出 OpenLiterature", "Quit OpenLiterature"), Quit),
+        ]),
+        Menu::new(tr!("文件", "File")).items([
+            MenuItem::action(tr!("新建文献…", "New Item…"), NewItem),
+            MenuItem::action(tr!("导入文献…", "Import…"), OpenImport),
+            MenuItem::separator(),
+            MenuItem::action(tr!("打开笔记", "Open Notes"), OpenNote),
+            MenuItem::action(tr!("保存笔记", "Save Notes"), SaveNote),
+            MenuItem::separator(),
+            MenuItem::action(tr!("关闭标签页", "Close Tab"), CloseTab),
+        ]),
+        Menu::new(tr!("编辑", "Edit")).items([
+            MenuItem::os_action(tr!("剪切", "Cut"), text_input::Cut, OsAction::Cut),
+            MenuItem::os_action(tr!("复制", "Copy"), text_input::Copy, OsAction::Copy),
+            MenuItem::os_action(tr!("粘贴", "Paste"), text_input::Paste, OsAction::Paste),
+            MenuItem::os_action(
+                tr!("全选", "Select All"),
+                text_input::SelectAll,
+                OsAction::SelectAll,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(tr!("复制引用", "Copy Citation"), CopyCitation),
+        ]),
+        Menu::new(tr!("显示", "View")).items([
+            MenuItem::action(tr!("切换侧栏", "Toggle Sidebar"), ToggleSidebar),
+            MenuItem::action(tr!("切换详情", "Toggle Details"), ToggleDetails),
+            MenuItem::separator(),
+            MenuItem::action(tr!("切换主题", "Toggle Theme"), ToggleTheme),
+            MenuItem::action(tr!("切换语言", "Toggle Language"), ToggleLanguage),
+            MenuItem::separator(),
+            MenuItem::action(tr!("搜索", "Search"), FocusSearch),
+            MenuItem::action(tr!("快速打开", "Quick Open"), OpenQuickOpen),
+            MenuItem::action(tr!("命令面板", "Command Palette"), OpenCommandPalette),
+        ]),
+        Menu::new(tr!("窗口", "Window")).items([
+            MenuItem::action(tr!("最小化", "Minimize"), MinimizeWindow),
+            MenuItem::action(tr!("缩放", "Zoom"), ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action(tr!("关闭窗口", "Close Window"), CloseWindow),
+        ]),
+        Menu::new(tr!("帮助", "Help")).items([
+            MenuItem::action(tr!("键盘快捷键", "Keyboard Shortcuts"), OpenShortcuts),
+            MenuItem::action(tr!("打开数据文件夹", "Open Data Folder"), OpenDataFolder),
+        ]),
+    ];
+    cx.set_menus(menus);
 }
 
 #[derive(Clone)]
@@ -1089,6 +1199,17 @@ impl OpenLiterature {
             cx.notify();
         })
         .detach();
+
+        // On macOS the native close path (red traffic light, ⌘W, ⌘Q) doesn't go
+        // through `close_window`, so flush drafts here.
+        #[cfg(target_os = "macos")]
+        {
+            let entity = cx.entity();
+            window.on_window_should_close(cx, move |_window, cx| {
+                let _ = entity.update(cx, |this, cx| this.persist_open_notes(cx));
+                true
+            });
+        }
 
         Self {
             library: loaded.library,
@@ -2539,6 +2660,8 @@ impl OpenLiterature {
 
     fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
         i18n::set_lang(lang);
+        #[cfg(target_os = "macos")]
+        install_macos_menu(cx);
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(i18n::search_placeholder());
             cx.notify();
@@ -4078,6 +4201,49 @@ impl OpenLiterature {
         workspace.update(cx, |workspace, cx| workspace.save(cx));
     }
 
+    #[cfg(target_os = "macos")]
+    fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_section = SettingsSection::About;
+        self.open_settings(window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_shortcuts_action(
+        &mut self,
+        _: &OpenShortcuts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = SettingsSection::Shortcuts;
+        self.open_settings(window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn minimize_window_action(
+        &mut self,
+        _: &MinimizeWindow,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        window.minimize_window();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn zoom_window_action(&mut self, _: &ZoomWindow, window: &mut Window, _cx: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn close_window_action(
+        &mut self,
+        _: &CloseWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_open_notes(cx);
+        window.remove_window();
+    }
+
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
         if self.inline_edit.is_some() {
             self.commit_inline_edit(cx);
@@ -4194,6 +4360,8 @@ impl OpenLiterature {
     }
 
     fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.persist_open_notes(cx);
         cx.quit();
     }
 
@@ -4269,6 +4437,7 @@ impl OpenLiterature {
             ))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn window_control_button(
         &self,
         id: &'static str,
@@ -4307,6 +4476,7 @@ impl OpenLiterature {
             .child(ui::icon(icon_name, 12., theme::colors().muted))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn toggle_maximize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         #[cfg(target_os = "windows")]
         {
@@ -4337,7 +4507,10 @@ impl OpenLiterature {
         }
     }
 
-    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Flush every open note tab. Native close requests and the in-app close
+    /// button both go through this so nothing typed in the last autosave window
+    /// is lost.
+    fn persist_open_notes(&mut self, cx: &mut Context<Self>) {
         let workspaces: Vec<_> = self
             .tabs
             .iter()
@@ -4349,6 +4522,11 @@ impl OpenLiterature {
         for workspace in workspaces {
             workspace.update(cx, |workspace, cx| workspace.save(cx));
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.persist_open_notes(cx);
         window.remove_window();
     }
 }
@@ -4455,6 +4633,16 @@ impl Render for OpenLiterature {
             .child(self.render_top_bar(window, cx))
             .child(body);
 
+        #[cfg(target_os = "macos")]
+        {
+            root = root
+                .on_action(cx.listener(Self::open_about_action))
+                .on_action(cx.listener(Self::open_shortcuts_action))
+                .on_action(cx.listener(Self::minimize_window_action))
+                .on_action(cx.listener(Self::zoom_window_action))
+                .on_action(cx.listener(Self::close_window_action));
+        }
+
         if self.panel_resize.is_some() {
             root = root.child(self.render_panel_resize_overlay(cx));
         }
@@ -4522,8 +4710,15 @@ impl OpenLiterature {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let maximized = window.is_maximized();
-        div()
+        // macOS keeps its native traffic lights in the top-left corner: leave
+        // room for them and let the system own minimize/maximize/close. Windows
+        // and Linux keep the fully custom titlebar with caption buttons.
+        let brand_padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(80.)
+        } else {
+            px(14.)
+        };
+        let top_bar = div()
             .h(theme::TOP_BAR_H)
             .flex()
             .items_center()
@@ -4538,7 +4733,7 @@ impl OpenLiterature {
                     .items_center()
                     .gap_2()
                     .h_full()
-                    .pl(px(14.))
+                    .pl(brand_padding)
                     .pr(px(14.))
                     .child(
                         gpui::img("branding/icon-256.png".to_string())
@@ -4613,7 +4808,12 @@ impl OpenLiterature {
                     .id("titlebar-drag-left")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    // macOS fills the screen on a titlebar double-click
+                    // instead of entering the green button's fullscreen space.
+                    .when(cfg!(target_os = "macos"), |this| {
+                        this.on_double_click(|_, window, _| window.zoom_window())
+                    }),
             )
             .child(
                 div()
@@ -4673,7 +4873,10 @@ impl OpenLiterature {
                     .id("titlebar-drag-right")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |this| {
+                        this.on_double_click(|_, window, _| window.zoom_window())
+                    }),
             )
             .child(
                 div()
@@ -4710,39 +4913,47 @@ impl OpenLiterature {
                             cx.notify();
                         },
                     )),
-            )
-            .child(
-                div()
-                    .h(px(18.))
-                    .w(px(1.))
-                    .flex_shrink_0()
-                    .bg(rgb(theme::colors().border)),
-            )
-            .child(self.window_control_button(
-                "caption-minimize",
-                "window-minimize",
-                false,
-                cx,
-                |_, _, window, _| window.minimize_window(),
-            ))
-            .child(self.window_control_button(
-                "caption-maximize",
-                if maximized {
-                    "window-restore"
-                } else {
-                    "window-maximize"
-                },
-                false,
-                cx,
-                |this, _, window, cx| this.toggle_maximize(window, cx),
-            ))
-            .child(self.window_control_button(
-                "caption-close",
-                "x",
-                true,
-                cx,
-                |this, _, window, cx| this.close_window(window, cx),
-            ))
+            );
+
+        #[cfg(not(target_os = "macos"))]
+        let top_bar = {
+            let maximized = window.is_maximized();
+            top_bar
+                .child(
+                    div()
+                        .h(px(18.))
+                        .w(px(1.))
+                        .flex_shrink_0()
+                        .bg(rgb(theme::colors().border)),
+                )
+                .child(self.window_control_button(
+                    "caption-minimize",
+                    "window-minimize",
+                    false,
+                    cx,
+                    |_, _, window, _| window.minimize_window(),
+                ))
+                .child(self.window_control_button(
+                    "caption-maximize",
+                    if maximized {
+                        "window-restore"
+                    } else {
+                        "window-maximize"
+                    },
+                    false,
+                    cx,
+                    |this, _, window, cx| this.toggle_maximize(window, cx),
+                ))
+                .child(self.window_control_button(
+                    "caption-close",
+                    "x",
+                    true,
+                    cx,
+                    |this, _, window, cx| this.close_window(window, cx),
+                ))
+        };
+
+        top_bar
     }
 
     fn run_tree_action(
