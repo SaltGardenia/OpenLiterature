@@ -1,8 +1,9 @@
 //! Provider and model configuration for the literature agent.
 //!
-//! Providers are stored in the application config next to the library path.
-//! On first launch we also import OpenAI-compatible providers that ZCode keeps
-//! in `~/.zcode/v2/provider_config.json`, which is how the `mavis` model route
+//! Providers are stored in the portable workspace config, while API keys live
+//! in a machine-local secret store next to the workspace locator. On first
+//! launch we also import OpenAI-compatible providers that ZCode keeps in
+//! `~/.zcode/v2/provider_config.json`, which is how the `mavis` model route
 //! becomes available without copying secrets into the source tree.
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -41,6 +42,9 @@ pub struct ProviderConfig {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    /// Loaded from the machine-local secret store, never serialized into the
+    /// synced workspace config.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
     pub models: Vec<String>,
     /// Optional per-model context window in tokens. Values below 1k are
@@ -448,7 +452,12 @@ pub fn import_zcode_into(config: &mut AgentConfig) -> Result<usize, String> {
 }
 
 pub fn load_agent() -> AgentConfig {
-    let mut agent = crate::config::load().agent;
+    let mut config = crate::config::load();
+    let workspace_id = config.workspace_id.clone();
+    let mut agent = config.agent;
+    // Hydrate before any save path (including the one-time ZCode import), so a
+    // keyless workspace config does not erase keys that already live locally.
+    crate::config::hydrate_agent_keys(&workspace_id, &mut agent);
     if !agent.zcode_import_done {
         let _ = import_zcode_into(&mut agent);
         let _ = crate::config::save_agent(&agent);
