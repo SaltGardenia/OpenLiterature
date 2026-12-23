@@ -93,8 +93,15 @@ actions!(
 
 pub fn run() {
     let startup = StartupOptions::parse();
+    let startup_root = resolve_library_root(&startup);
     if let Some(identifier) = startup.add.clone() {
-        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         match data::import::import(&root, &identifier) {
             Ok(summary) => {
                 println!("imported={} title={}", summary.key, summary.title);
@@ -111,6 +118,12 @@ pub fn run() {
         return;
     }
     if startup.dump {
+        if let Some(root) = &startup_root
+            && let Err(error) = config::prepare_workspace(root)
+        {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         print_dump(&startup);
         return;
     }
@@ -124,7 +137,13 @@ pub fn run() {
         return;
     }
     if let Some(name) = startup.tool.clone() {
-        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         if let Err(error) = library_db::ensure_library(&root) {
             eprintln!("could not open library: {error:#}");
             std::process::exit(1);
@@ -139,6 +158,17 @@ pub fn run() {
         std::process::exit(if outcome.is_error { 2 } else { 0 });
     }
 
+    let default_root = startup_root
+        .clone()
+        .unwrap_or_else(config::default_library_root);
+    let prepared = if startup_root.is_some() {
+        config::prepare_workspace(&default_root)
+    } else {
+        config::prepare_draft_workspace(&default_root)
+    };
+    if let Err(error) = prepared {
+        eprintln!("could not prepare workspace: {error:#}");
+    }
     crate::agent::mcp::ensure_started();
     application().with_assets(assets::Assets).run(move |cx| {
         if let Err(error) = assets::load_fonts(cx) {
@@ -154,7 +184,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         install_macos_menu(cx);
 
-        let root = resolve_library_root(&startup);
+        let root = startup_root.clone();
         let loaded_data = root.as_ref().map(|root| data::load(root));
         let default_root = root.clone().unwrap_or_else(config::default_library_root);
         let view_startup = startup.clone();
@@ -284,7 +314,7 @@ fn install_macos_menu(cx: &mut App) {
             MenuItem::action(tr!("退出 OpenLiterature", "Quit OpenLiterature"), Quit),
         ]),
         Menu::new(tr!("文件", "File")).items([
-            MenuItem::action(tr!("新建文献…", "New Item…"), NewItem),
+            MenuItem::action(tr!("新建条目…", "New Entry…"), NewItem),
             MenuItem::action(tr!("导入文献…", "Import…"), OpenImport),
             MenuItem::separator(),
             MenuItem::action(tr!("打开笔记", "Open Notes"), OpenNote),
@@ -407,15 +437,18 @@ fn print_help() {
 }
 
 fn resolve_library_root(startup: &StartupOptions) -> Option<PathBuf> {
-    startup
-        .library
-        .clone()
-        .or_else(|| {
-            std::env::var("OPENLITERATURE_LIBRARY")
-                .ok()
-                .map(PathBuf::from)
-        })
-        .or_else(|| config::load().library_root)
+    if let Some(path) = startup.library.as_deref() {
+        return Some(config::normalize_library_root(path));
+    }
+    if let Ok(path) = std::env::var("OPENLITERATURE_LIBRARY") {
+        return Some(config::normalize_library_root(&PathBuf::from(path)));
+    }
+    // A remembered library that is no longer on disk may live on an unmounted
+    // drive. Do not silently recreate it as an empty library; let the user pick
+    // the folder again instead.
+    config::locate_library_root()
+        .map(|path| config::normalize_library_root(&path))
+        .filter(|path| path.is_dir())
 }
 
 fn print_dump(startup: &StartupOptions) {
@@ -605,7 +638,6 @@ struct FieldEditor {
 enum InlineKind {
     NewItem,
     NewFolder,
-    NewFile,
     Rename,
 }
 
@@ -814,7 +846,6 @@ const CORE_COLUMNS: &[ColumnDef] = &[
 ];
 
 struct FsDialog {
-    directory: bool,
     parent: PathBuf,
     input: Entity<TextInput>,
     error: Option<String>,
@@ -923,7 +954,6 @@ enum TreeAction {
     Open,
     NewItem,
     NewFolder,
-    NewFile,
     NewMarkdown,
     Rename,
     Delete,
@@ -1056,8 +1086,8 @@ const COMMANDS: &[Command] = &[
         action: CommandAction::OpenDataFolder,
     },
     Command {
-        name_zh: "新建文献",
-        name_en: "New Paper",
+        name_zh: "新建条目",
+        name_en: "New Entry",
         detail_zh: "在书库中创建新的条目文件夹",
         detail_en: "Create a new item folder in the library",
         shortcut: "Ctrl N",
@@ -1158,7 +1188,7 @@ impl OpenLiterature {
         let import_input = cx.new(|cx| {
             TextInput::with_content(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"), "", cx)
         });
-        let new_item_input = cx.new(|cx| TextInput::new(tr!("文献标题", "Paper title"), cx));
+        let new_item_input = cx.new(|cx| TextInput::new(tr!("条目标题", "Entry title"), cx));
         let settings_path_input = cx.new(|cx| {
             TextInput::with_content(
                 tr!("书库文件夹路径", "Library folder path"),
@@ -1986,6 +2016,17 @@ impl OpenLiterature {
         }
     }
 
+    /// Reload settings that live in the selected workspace. Called whenever the
+    /// active library changes, so fonts, columns and agent providers follow the
+    /// folder instead of leaking from the previous library.
+    fn reload_workspace_preferences(&mut self, cx: &mut Context<Self>) {
+        let config = config::load();
+        self.ui = config.ui;
+        theme::apply_ui_config(&self.ui);
+        self.columns = load_columns();
+        cx.notify();
+    }
+
     fn create_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.onboarding_input.read(cx).content().trim().to_string();
         if raw.is_empty() {
@@ -1999,7 +2040,7 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let root = PathBuf::from(raw);
+        let root = config::normalize_library_root(&PathBuf::from(raw));
         match crate::data::library_db::ensure_library(&root) {
             Ok(library) => {
                 if let Err(error) = config::save_library_root(&root) {
@@ -2013,6 +2054,8 @@ impl OpenLiterature {
                 self.notice = None;
                 self.library = library;
                 self.library_root = root;
+                ensure_default_templates(&self.library_root);
+                self.reload_workspace_preferences(cx);
                 self.template_rename = None;
                 self.prompt_edit = None;
                 self.tree_dirty = true;
@@ -2020,6 +2063,13 @@ impl OpenLiterature {
                 self.onboarding_error = None;
                 self.query.clear();
                 self.filter = ViewFilter::All;
+                self.expanded_dirs.clear();
+                self.expanded_dirs.insert(self.library_root.clone());
+                let items = self.library_root.join("items");
+                if items.is_dir() {
+                    self.expanded_dirs.insert(items.clone());
+                }
+                self.selected_dir = items;
                 self.refilter(cx);
                 let handle = self.search_input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
@@ -2413,17 +2463,21 @@ impl OpenLiterature {
         let title = self.new_item_input.read(cx).content().trim().to_string();
         if title.is_empty() {
             self.new_item_error =
-                Some(tr!("请输入文献标题。", "Enter a title for the paper.").to_string());
+                Some(tr!("请输入条目标题。", "Enter a title for the entry.").to_string());
             cx.notify();
             return;
         }
         let root = self.library_root.clone();
-        let result = data::library_db::create_manual_item(&root, &title);
+        let parent = self.creation_parent();
+        let result = data::library_db::create_manual_item_in(&root, &parent, &title);
         match result {
             Ok((key, _folder)) => {
                 let loaded = data::load(&self.library_root);
                 self.library = loaded.library;
                 self.notice = loaded.notice;
+                self.tree_dirty = true;
+                self.expanded_dirs.insert(parent.clone());
+                self.selected_dir = parent;
                 self.new_item_open = false;
                 self.new_item_error = None;
                 self.new_item_input
@@ -2460,26 +2514,11 @@ impl OpenLiterature {
         }
     }
 
-    fn open_fs_dialog(&mut self, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let parent = if self.selected_dir.is_dir() {
-            self.selected_dir.clone()
-        } else {
-            self.library_root.clone()
-        };
-        let input = cx.new(|cx| {
-            TextInput::with_content(
-                if directory {
-                    tr!("文件夹名称", "Folder name")
-                } else {
-                    tr!("文件名（如 notes.md）", "File name (e.g. notes.md)")
-                },
-                "",
-                cx,
-            )
-        });
+    fn open_fs_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.creation_parent();
+        let input = cx.new(|cx| TextInput::with_content(tr!("文件夹名称", "Folder name"), "", cx));
         let focus = input.read(cx).focus_handle(cx);
         self.fs_dialog = Some(FsDialog {
-            directory,
             parent,
             input,
             error: None,
@@ -2502,7 +2541,6 @@ impl OpenLiterature {
         };
         let name = dialog.input.read(cx).content().trim().to_string();
         let parent = dialog.parent.clone();
-        let directory = dialog.directory;
         if name.is_empty() {
             dialog.error = Some(tr!("请输入名称。", "Enter a name.").to_string());
             cx.notify();
@@ -2534,21 +2572,12 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let result = if directory {
-            fs::create_dir_all(&target)
-        } else {
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map(|_| ())
-        };
+        let result = fs::create_dir_all(&target);
         match result {
             Ok(()) => {
                 self.expanded_dirs.insert(parent.clone());
+                self.tree_dirty = true;
+                self.selected_dir = target.clone();
                 self.fs_dialog = None;
                 let focus = self.search_input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
@@ -3172,6 +3201,70 @@ impl OpenLiterature {
         }
     }
 
+    /// Entries are leaves: create new entries/folders in the selected regular
+    /// folder, but never inside an entry folder or one of its attachments.
+    fn creation_parent(&self) -> PathBuf {
+        let items = self.library_root.join("items");
+        let candidate = if self.selected_dir.is_dir() {
+            self.selected_dir.clone()
+        } else {
+            items.clone()
+        };
+        if !candidate.starts_with(&items) {
+            return items;
+        }
+        let mut cursor = Some(candidate.as_path());
+        while let Some(path) = cursor {
+            if path == items {
+                return items;
+            }
+            if path.join("metadata.json").is_file() {
+                return path
+                    .parent()
+                    .filter(|parent| parent.starts_with(&items))
+                    .unwrap_or(&items)
+                    .to_path_buf();
+            }
+            cursor = path.parent();
+        }
+        candidate
+    }
+
+    fn target_inside_entry(&self, target: &Path) -> bool {
+        let items = self.library_root.join("items");
+        let mut cursor = Some(target);
+        while let Some(path) = cursor {
+            if path == items || !path.starts_with(&items) {
+                return false;
+            }
+            if path.join("metadata.json").is_file() {
+                return true;
+            }
+            cursor = path.parent();
+        }
+        false
+    }
+
+    fn detach_file_record(&self, path: &Path) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .filter(|item| path.starts_with(&item.folder))
+            .max_by_key(|item| item.folder.as_os_str().len())
+        else {
+            return;
+        };
+        let Ok(relative) = path.strip_prefix(&item.folder) else {
+            return;
+        };
+        let _ = library_db::remove_file_record(
+            &self.library_root,
+            &item.key,
+            &relative.to_string_lossy(),
+        );
+    }
+
     fn start_inline_create(
         &mut self,
         kind: InlineKind,
@@ -3180,24 +3273,12 @@ impl OpenLiterature {
     ) {
         self.template_rename = None;
         let parent = match kind {
-            InlineKind::NewItem => {
-                let items = self.library_root.join("items");
-                let _ = fs::create_dir_all(&items);
-                items
-            }
-            InlineKind::NewFolder | InlineKind::NewFile => {
-                if self.selected_dir.is_dir() {
-                    self.selected_dir.clone()
-                } else {
-                    self.library_root.clone()
-                }
-            }
+            InlineKind::NewItem | InlineKind::NewFolder => self.creation_parent(),
             InlineKind::Rename => return,
         };
         let placeholder = match kind {
-            InlineKind::NewItem => tr!("文献标题", "Paper title"),
+            InlineKind::NewItem => tr!("条目标题", "Entry title"),
             InlineKind::NewFolder => tr!("文件夹名称", "Folder name"),
-            InlineKind::NewFile => tr!("文件名（如 notes.md）", "File name (e.g. notes.md)"),
             InlineKind::Rename => tr!("新名称", "New name"),
         };
         let weak = cx.weak_entity();
@@ -3511,37 +3592,46 @@ impl OpenLiterature {
                 );
                 return;
             }
-            let is_item = old_path.join("metadata.json").is_file();
-            let old_key = old_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-                .to_string();
-            let new_key = new_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-                .to_string();
-            if let Err(error) = fs::rename(&old_path, &new_path) {
-                self.set_status(format!("{error}"), cx);
-                return;
+            let is_dir = old_path.is_dir();
+            if !is_dir {
+                let file_name = old_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if matches!(file_name, "notes.md" | "metadata.json") {
+                    self.set_status(
+                        tr!(
+                            "notes.md 与 metadata.json 由条目管理，不能重命名。",
+                            "notes.md and metadata.json are managed by the entry and cannot be renamed."
+                        ),
+                        cx,
+                    );
+                    return;
+                }
             }
-            if is_item {
-                let _ = library_db::rename_item_key(&self.library_root, &old_key, &new_key);
-                self.close_tabs_for_path(&old_path, cx);
-                self.reload(cx);
-                if let Some(item) = self
-                    .library
-                    .items
-                    .iter()
-                    .find(|item| item.folder == new_path)
-                    .map(|item| item.id)
+            self.close_tabs_for_path(&old_path, cx);
+            if is_dir {
+                if let Err(error) = library_db::move_tree(&self.library_root, &old_path, &new_path)
                 {
-                    self.selected = Some(item);
+                    self.set_status(format!("{error:#}"), cx);
+                    return;
                 }
             } else {
-                self.close_tabs_for_path(&old_path, cx);
-                self.reload(cx);
+                if let Err(error) = fs::rename(&old_path, &new_path) {
+                    self.set_status(format!("{error}"), cx);
+                    return;
+                }
+                self.detach_file_record(&old_path);
+            }
+            self.reload(cx);
+            if let Some(item) = self
+                .library
+                .items
+                .iter()
+                .find(|item| item.folder == new_path)
+                .map(|item| item.id)
+            {
+                self.selected = Some(item);
             }
             if self.selected_dir == old_path || self.selected_dir.starts_with(&old_path) {
                 self.selected_dir = new_path.clone();
@@ -3564,30 +3654,12 @@ impl OpenLiterature {
         }
         let result = match kind {
             InlineKind::NewItem => {
-                library_db::create_manual_item(&self.library_root, &name).map(|(_, folder)| folder)
+                library_db::create_manual_item_in(&self.library_root, &parent, &name)
+                    .map(|(_, folder)| folder)
             }
             InlineKind::NewFolder => fs::create_dir_all(&target)
                 .map(|_| target.clone())
                 .map_err(|error| anyhow::anyhow!("{error}")),
-            InlineKind::NewFile => {
-                let open = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target);
-                match open {
-                    Ok(_) => {
-                        if target
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                        {
-                            let _ = fs::write(&target, format!("# {}\n\n", name));
-                        }
-                        Ok(target.clone())
-                    }
-                    Err(error) => Err(anyhow::anyhow!("{error}")),
-                }
-            }
             InlineKind::Rename => unreachable!(),
         };
 
@@ -3659,42 +3731,87 @@ impl OpenLiterature {
         if source == target || target.starts_with(&source) {
             return;
         }
-        if source.join("metadata.json").is_file() {
-            self.set_status(
-                tr!(
-                    "条目文件夹不能移动，请在条目页中管理文件。",
-                    "Item folders cannot be moved; manage their files from the item page."
-                ),
-                cx,
-            );
-            return;
-        }
         let Some(name) = source.file_name().map(ToOwned::to_owned) else {
             return;
         };
-        let destination = target.join(name);
+        let destination = target.join(&name);
+        if destination == source {
+            return;
+        }
         if destination.exists() {
             self.set_status(
                 tr!(
-                    "目标位置已有同名文件。",
-                    "A file with this name already exists there."
+                    "目标位置已有同名文件或文件夹。",
+                    "A file or folder with this name already exists there."
                 ),
                 cx,
             );
             return;
         }
-        match fs::rename(&source, &destination) {
-            Ok(()) => {
-                self.close_tabs_for_path(&source, cx);
-                self.selected_dir = target.clone();
-                self.expanded_dirs.insert(target);
-                self.reload(cx);
-                self.set_status(tr!("已移动", "Moved"), cx);
+
+        let is_dir = source.is_dir();
+        if is_dir {
+            // Entries are leaves. Users can organise entries into regular
+            // folders, but may not put a folder inside an entry or its files.
+            if self.target_inside_entry(&target) {
+                self.set_status(
+                    tr!(
+                        "条目是最小单位，不能把文件夹放入条目中。",
+                        "Entries are leaves; folders cannot be placed inside an entry."
+                    ),
+                    cx,
+                );
+                return;
             }
-            Err(error) => {
-                self.set_status(format!("{error}"), cx);
+        } else {
+            let file_name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if matches!(file_name, "notes.md" | "metadata.json") {
+                self.set_status(
+                    tr!(
+                        "notes.md 与 metadata.json 由条目管理，不能移动。",
+                        "notes.md and metadata.json are managed by the entry and cannot be moved."
+                    ),
+                    cx,
+                );
+                return;
             }
         }
+
+        // Close note/PDF tabs before renaming so Windows releases its file
+        // handles. The move keeps the item itself selected by id.
+        self.close_tabs_for_path(&source, cx);
+        let result = if is_dir {
+            library_db::move_tree(&self.library_root, &source, &destination)
+        } else {
+            fs::rename(&source, &destination).map_err(anyhow::Error::from)
+        };
+        if let Err(error) = result {
+            self.set_status(format!("{error:#}"), cx);
+            return;
+        }
+        if !is_dir {
+            self.detach_file_record(&source);
+        }
+        if self.tree_selection.remove(&source) {
+            self.tree_selection.insert(destination.clone());
+        }
+        if self.tree_anchor.as_ref() == Some(&source) {
+            self.tree_anchor = Some(destination.clone());
+        }
+        self.selected_dir = target.clone();
+        self.expanded_dirs.insert(target);
+        self.reload(cx);
+        self.set_status(
+            if i18n::is_zh() {
+                format!("已移动到 {}", name.to_string_lossy())
+            } else {
+                format!("Moved {}", name.to_string_lossy())
+            },
+            cx,
+        );
     }
 
     fn quick_add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -3812,7 +3929,7 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let path = PathBuf::from(raw);
+        let path = config::normalize_library_root(&PathBuf::from(raw));
         if let Err(error) = fs::create_dir_all(&path) {
             self.settings_path_error = Some(format!("{error}"));
             cx.notify();
@@ -3825,17 +3942,20 @@ impl OpenLiterature {
             return;
         }
 
-        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
-        for id in ids {
-            self.close_tab_inner(id, cx);
-        }
-        if let Err(error) = config::save_library_root(&path) {
+        if let Err(error) = config::prepare_workspace(&path) {
             self.settings_path_error = Some(format!("{error:#}"));
             cx.notify();
             return;
         }
+
+        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
         self.library_root = path.clone();
         self.library = loaded.library;
+        ensure_default_templates(&self.library_root);
+        self.reload_workspace_preferences(cx);
         self.notice = loaded.notice;
         self.template_rename = None;
         self.prompt_edit = None;
@@ -4456,9 +4576,8 @@ impl OpenLiterature {
             "file-text" => tr!("模板", "Templates"),
             "sparkles" => tr!("提示词", "Prompts"),
             "refresh" => tr!("刷新", "Refresh"),
-            "plus" => tr!("新建文献", "New item"),
+            "plus" => tr!("新建条目", "New entry"),
             "folder-plus" => tr!("新建文件夹", "New folder"),
-            "file-plus" => tr!("新建文件", "New file"),
             _ => tr!("按钮", "Button"),
         };
         div()
@@ -5037,10 +5156,6 @@ impl OpenLiterature {
                 self.selected_dir = path;
                 self.start_inline_create(InlineKind::NewFolder, window, cx);
             }
-            TreeAction::NewFile => {
-                self.selected_dir = path;
-                self.start_inline_create(InlineKind::NewFile, window, cx);
-            }
             TreeAction::NewMarkdown => {
                 if let Some(item_id) = item_id {
                     self.create_item_note(item_id, window, cx);
@@ -5087,19 +5202,13 @@ impl OpenLiterature {
             entries.push((
                 TreeAction::NewItem,
                 "plus",
-                tr!("新建文献", "New paper"),
+                tr!("新建条目", "New entry"),
                 false,
             ));
             entries.push((
                 TreeAction::NewFolder,
                 "folder-plus",
                 tr!("新建文件夹", "New folder"),
-                false,
-            ));
-            entries.push((
-                TreeAction::NewFile,
-                "file-plus",
-                tr!("新建文件", "New file"),
                 false,
             ));
         }
@@ -5675,13 +5784,6 @@ impl OpenLiterature {
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
             ))
-            .child(self.icon_button(
-                "sidebar-new-file",
-                "file-plus",
-                false,
-                cx,
-                |this, _, window, cx| this.start_inline_create(InlineKind::NewFile, window, cx),
-            ))
             .child(
                 self.icon_button("sidebar-refresh", "refresh", false, cx, |this, _, _, cx| {
                     this.reload(cx)
@@ -5689,12 +5791,7 @@ impl OpenLiterature {
             );
         header = header.child(actions);
 
-        let items_dir = self.library_root.join("items");
-        let tree_root = if items_dir.is_dir() {
-            items_dir
-        } else {
-            self.library_root.clone()
-        };
+        let tree_root = self.library_root.join("items");
         let mut tree = div()
             .id("sidebar-tree-scroll")
             .flex()
@@ -5824,7 +5921,6 @@ impl OpenLiterature {
         let icon = match edit.kind {
             InlineKind::NewItem => "plus",
             InlineKind::NewFolder => "folder-plus",
-            InlineKind::NewFile => "file-plus",
             InlineKind::Rename => {
                 if edit.path.as_ref().is_some_and(|path| path.is_dir()) {
                     "folder"
@@ -5930,7 +6026,11 @@ impl OpenLiterature {
 
     fn visible_tree_entries(&self) -> Vec<PathBuf> {
         let mut entries = Vec::new();
-        collect_visible_entries(&self.library_root, &self.expanded_dirs, &mut entries);
+        collect_visible_entries(
+            &self.library_root.join("items"),
+            &self.expanded_dirs,
+            &mut entries,
+        );
         entries
     }
 
@@ -5996,12 +6096,7 @@ impl OpenLiterature {
     }
 
     fn rebuild_tree_rows(&mut self) {
-        let items_dir = self.library_root.join("items");
-        let tree_root = if items_dir.is_dir() {
-            items_dir
-        } else {
-            self.library_root.clone()
-        };
+        let tree_root = self.library_root.join("items");
         let item_map = self
             .library
             .items
@@ -6016,7 +6111,7 @@ impl OpenLiterature {
         {
             rows.push(TreeRow::InlineCreate { depth: 0 });
         }
-        self.collect_tree_rows(&self.library_root, 0, &item_map, &mut rows);
+        self.collect_tree_rows(&tree_root, 0, &item_map, &mut rows);
         self.tree_rows = rows;
         self.tree_dirty = false;
     }
@@ -6071,23 +6166,6 @@ impl OpenLiterature {
         });
 
         for child in children {
-            if dir == self.library_root
-                && child.is_dir()
-                && child
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("items"))
-            {
-                self.collect_tree_rows(&child, depth, item_map, rows);
-                continue;
-            }
-            if dir == self.library_root
-                && child.is_dir()
-                && child.file_name().is_some_and(|name| {
-                    name.eq_ignore_ascii_case("templates") || name.eq_ignore_ascii_case("prompts")
-                })
-            {
-                continue;
-            }
             let is_dir = child.is_dir();
             let is_item = is_dir && child.join("metadata.json").is_file();
             let item = item_map
@@ -6224,63 +6302,30 @@ impl OpenLiterature {
                 }
             }));
 
+        let drag_path = entry.path.clone();
+        let drag_label = entry.display_name.clone();
+        row = row.on_drag(TreeDrag { path: drag_path }, move |_drag, _, _, cx| {
+            let label = drag_label.clone();
+            cx.new(move |_| TreeDragChip { label })
+        });
         if is_dir {
-            if !is_item {
-                let drag_path = entry.path.clone();
-                row = row
-                    .drag_over::<TreeDrag>(|style, _, _, _| {
-                        style.bg(rgb(theme::colors().selection))
-                    })
-                    .on_drop(cx.listener({
-                        let target = entry.path.clone();
-                        move |this, drag: &TreeDrag, _, cx| {
-                            cx.stop_propagation();
-                            this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                        }
-                    }))
-                    .on_drag(
-                        TreeDrag {
-                            path: drag_path.clone(),
-                        },
-                        move |drag, _, _, cx| {
-                            let label = drag
-                                .path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("folder")
-                                .to_string();
-                            cx.new(|_| TreeDragChip { label })
-                        },
-                    );
-            } else {
-                row = row
-                    .drag_over::<TreeDrag>(|style, _, _, _| {
-                        style.bg(rgb(theme::colors().selection))
-                    })
-                    .on_drop(cx.listener({
-                        let target = entry.path.clone();
-                        move |this, drag: &TreeDrag, _, cx| {
-                            cx.stop_propagation();
-                            this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                        }
-                    }));
-            }
-        } else {
-            let drag_path = entry.path.clone();
-            row = row.on_drag(
-                TreeDrag {
-                    path: drag_path.clone(),
-                },
-                move |drag, _, _, cx| {
-                    let label = drag
-                        .path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("file")
-                        .to_string();
-                    cx.new(|_| TreeDragChip { label })
-                },
-            );
+            let target = entry.path.clone();
+            row = row
+                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }));
+        } else if let Some(parent) = entry.path.parent() {
+            // Dropping on a file means "move into its parent folder", matching
+            // file-manager behaviour instead of falling through to the root.
+            let target = parent.to_path_buf();
+            row = row
+                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }));
         }
 
         for _ in 0..entry.depth {
@@ -7641,7 +7686,7 @@ impl OpenLiterature {
             .child(self.home_action(
                 "home-new-item",
                 "plus",
-                tr!("新建文献", "New paper"),
+                tr!("新建条目", "New entry"),
                 tr!("创建独立条目文件夹", "Create an item folder"),
                 cx,
                 |this, _, window, cx| this.open_new_item(window, cx),
@@ -7652,15 +7697,7 @@ impl OpenLiterature {
                 tr!("新建文件夹", "New folder"),
                 tr!("在当前目录下创建", "Create in the selected folder"),
                 cx,
-                |this, _, window, cx| this.open_fs_dialog(true, window, cx),
-            ))
-            .child(self.home_action(
-                "home-new-file",
-                "file-plus",
-                tr!("新建文件", "New file"),
-                tr!("在当前目录下创建", "Create in the selected folder"),
-                cx,
-                |this, _, window, cx| this.open_fs_dialog(false, window, cx),
+                |this, _, window, cx| this.open_fs_dialog(window, cx),
             ))
             .child(self.home_action(
                 "home-open-folder",
@@ -8912,8 +8949,8 @@ impl OpenLiterature {
                     .text_size(px(10.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
-                        "这个文件夹还是空的。可以在左侧新建文件，或把 PDF 拖进该目录。",
-                        "This folder is empty. Create a file from the sidebar or drop a PDF here."
+                        "这个文件夹还是空的。可以把 PDF 或其他文件拖进该目录。",
+                        "This folder is empty. Drop a PDF or another file here."
                     )),
             );
         } else {
@@ -9491,7 +9528,7 @@ impl OpenLiterature {
                             .text_size(px(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("新建文献", "New paper")),
+                            .child(tr!("新建条目", "New entry")),
                     )
                     .child(div().flex_1())
                     .child(ui::keycap("Esc")),
@@ -10052,25 +10089,13 @@ impl OpenLiterature {
                     .px(px(16.))
                     .border_b_1()
                     .border_color(rgb(theme::colors().border))
-                    .child(ui::icon(
-                        if dialog.directory {
-                            "folder-plus"
-                        } else {
-                            "file-plus"
-                        },
-                        14.,
-                        theme::colors().accent,
-                    ))
+                    .child(ui::icon("folder-plus", 14., theme::colors().accent))
                     .child(
                         div()
                             .text_size(px(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(if dialog.directory {
-                                tr!("新建文件夹", "New folder")
-                            } else {
-                                tr!("新建文件", "New file")
-                            }),
+                            .child(tr!("新建文件夹", "New folder")),
                     )
                     .child(div().flex_1())
                     .child(ui::keycap("Esc")),
@@ -10126,14 +10151,10 @@ impl OpenLiterature {
                                     .text_size(px(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
-                                    .child(if dialog.directory {
-                                        tr!(
-                                            "创建在左侧所选目录下",
-                                            "CREATED IN THE SELECTED FOLDER"
-                                        )
-                                    } else {
-                                        tr!("可创建任意扩展名文件", "ANY FILE EXTENSION")
-                                    }),
+                                    .child(tr!(
+                                        "创建在左侧所选目录下",
+                                        "CREATED IN THE SELECTED FOLDER"
+                                    )),
                             )
                             .child(div().flex_1())
                             .child(
@@ -10180,15 +10201,7 @@ impl OpenLiterature {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_fs_create(window, cx);
                                     }))
-                                    .child(ui::icon(
-                                        if dialog.directory {
-                                            "folder-plus"
-                                        } else {
-                                            "file-plus"
-                                        },
-                                        12.,
-                                        theme::colors().bg,
-                                    ))
+                                    .child(ui::icon("folder-plus", 12., theme::colors().bg))
                                     .child(
                                         div()
                                             .text_size(px(10.5))

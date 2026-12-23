@@ -1,7 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -517,11 +517,8 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
     if !items_dir.is_dir() {
         return Ok(());
     }
-    let mut folders: Vec<PathBuf> = fs::read_dir(&items_dir)?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut folders = Vec::new();
+    collect_index_folders(&items_dir, &items_dir, 0, &mut folders);
     folders.sort();
     for folder in folders {
         let metadata_path = folder.join("metadata.json");
@@ -531,13 +528,13 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
         let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        let Some(key) = metadata.get("key").and_then(|value| value.as_str()) else {
+        // The folder path is authoritative. Keeping `key` relative to
+        // `items/` lets entries live inside user-created folders without a
+        // separate path column.
+        let Some(key) = relative_key(&items_dir, &folder) else {
             continue;
         };
-        if key.is_empty() {
-            continue;
-        }
-        if item_key_exists(root, key) {
+        if item_key_exists(root, &key) {
             continue;
         }
         let creators = metadata
@@ -575,8 +572,8 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
         let pdf = metadata
             .get("pdf")
             .and_then(|value| value.as_str())
-            .map(|name| format!("items/{key}/{name}"))
-            .filter(|_| folder.join("paper.pdf").is_file());
+            .filter(|name| folder.join(name).is_file())
+            .map(|name| format!("items/{key}/{name}"));
         let extra_fields = metadata
             .get("fields")
             .and_then(|value| value.as_object())
@@ -592,7 +589,7 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
             })
             .unwrap_or_default();
         let record = NewItemRecord {
-            key: key.to_string(),
+            key: key.clone(),
             item_type: metadata
                 .get("type")
                 .and_then(|value| value.as_str())
@@ -621,8 +618,115 @@ fn rebuild_index_from_folders(root: &Path) -> Result<()> {
             pdf_relative_path: pdf,
         };
         add_item(root, &record)?;
+        write_metadata_key(&metadata_path, &key)?;
     }
     Ok(())
+}
+
+/// Collect folders that directly contain `metadata.json`. An entry folder is a
+/// leaf: folders below it hold attachments, not more entries.
+fn collect_index_folders(items_dir: &Path, dir: &Path, depth: usize, output: &mut Vec<PathBuf>) {
+    if depth > 32 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_type()
+                .map(|kind| kind.is_dir() && !kind.is_symlink())
+                .unwrap_or(false)
+        })
+        .map(|entry| entry.path())
+        .filter(|path| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+        })
+        .collect();
+    children.sort();
+    for child in children {
+        if child.join("metadata.json").is_file() {
+            output.push(child);
+        } else {
+            collect_index_folders(items_dir, &child, depth + 1, output);
+        }
+    }
+}
+
+fn canonicalize_lenient_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = fs::canonicalize(parent)
+    {
+        return parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+/// Whether `path` belongs to the library tree, even when the caller reached it
+/// through a symlink (for example `/tmp` vs `/private/tmp`).
+pub fn is_inside_items(root: &Path, path: &Path) -> bool {
+    let items = canonicalize_lenient_path(&root.join("items"));
+    let path = canonicalize_lenient_path(path);
+    path != items && path.starts_with(&items)
+}
+
+fn relative_key(items_dir: &Path, folder: &Path) -> Option<String> {
+    let relative = folder.strip_prefix(items_dir).ok()?;
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn write_metadata_key(path: &Path, key: &str) -> Result<()> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(object) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    if object.get("key").and_then(|value| value.as_str()) == Some(key) {
+        return Ok(());
+    }
+    object.insert("key".into(), key.into());
+    fs::write(path, serde_json::to_string_pretty(&metadata)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// True when `dir` is an entry folder or lives below one. Entries are the
+/// smallest unit, so no entry or regular folder may be nested inside them.
+fn inside_entry(items_dir: &Path, dir: &Path) -> bool {
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path == items_dir || !path.starts_with(items_dir) {
+            return false;
+        }
+        if path.join("metadata.json").is_file() {
+            return true;
+        }
+        cursor = path.parent();
+    }
+    false
 }
 
 fn string_or_empty(value: &serde_json::Value, key: &str) -> String {
@@ -810,7 +914,9 @@ pub fn ensure_library(root: &Path) -> Result<Library> {
     load(&database)
 }
 
-pub fn create_manual_item(root: &Path, title: &str) -> Result<(String, PathBuf)> {
+/// Create an entry in a regular folder inside `items/`. Entry folders are
+/// leaves, so `parent` may not itself be an entry (or live inside one).
+pub fn create_manual_item_in(root: &Path, parent: &Path, title: &str) -> Result<(String, PathBuf)> {
     let title = title.trim();
     if title.is_empty() {
         return Err(anyhow!("a title is required"));
@@ -818,15 +924,27 @@ pub fn create_manual_item(root: &Path, title: &str) -> Result<(String, PathBuf)>
     ensure_library(root)?;
 
     let items_dir = root.join("items");
+    let parent = if parent.starts_with(&items_dir) {
+        parent.to_path_buf()
+    } else {
+        items_dir.clone()
+    };
+    if inside_entry(&items_dir, &parent) {
+        return Err(anyhow!("条目文件夹不能包含其他条目"));
+    }
+    fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
+
     let base = manual_folder_key(title);
-    let mut key = base.clone();
+    let mut name = base.clone();
     let mut counter = 2;
-    while items_dir.join(&key).exists() {
-        key = format!("{base}-{counter}");
+    while parent.join(&name).exists() {
+        name = format!("{base}-{counter}");
         counter += 1;
     }
 
-    let folder = items_dir.join(&key);
+    let folder = parent.join(&name);
+    let key = relative_key(&items_dir, &folder)
+        .ok_or_else(|| anyhow!("could not derive an item key for {}", folder.display()))?;
     fs::create_dir_all(folder.join("images"))
         .with_context(|| format!("creating {}", folder.display()))?;
     let today = current_date_string();
@@ -1400,49 +1518,222 @@ pub fn remove_item(root: &Path, item_id: i64, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Rename an item key in the index so a renamed folder stays attached.
-pub fn rename_item_key(root: &Path, old_key: &str, new_key: &str) -> Result<()> {
-    if old_key == new_key {
+/// Move a folder inside `items/` and keep the index consistent. The folder may
+/// be an entry or a regular folder containing entries.
+pub fn move_tree(root: &Path, source: &Path, destination: &Path) -> Result<()> {
+    let items_dir = root.join("items");
+    let items_canonical = canonicalize_lenient_path(&items_dir);
+    let source_canonical = canonicalize_lenient_path(source);
+    let destination_parent = destination.parent().unwrap_or(&items_dir);
+    let destination_parent_canonical = canonicalize_lenient_path(destination_parent);
+    let Some(destination_name) = destination.file_name() else {
+        return Err(anyhow!("destination has no folder name"));
+    };
+    let destination_canonical = destination_parent_canonical.join(destination_name);
+    if !source.is_dir() {
+        return Err(anyhow!("can only move folders with this helper"));
+    }
+    if source_canonical == items_canonical || !source_canonical.starts_with(&items_canonical) {
+        return Err(anyhow!("source folder is outside the library"));
+    }
+    if destination_canonical == items_canonical
+        || !destination_canonical.starts_with(&items_canonical)
+    {
+        return Err(anyhow!("destination folder is outside the library"));
+    }
+    if destination_canonical.starts_with(&source_canonical) {
+        return Err(anyhow!("cannot move a folder into itself"));
+    }
+    if inside_entry(&items_canonical, &destination_parent_canonical) {
+        return Err(anyhow!("条目文件夹不能包含其他文件夹"));
+    }
+    if destination.exists() {
+        return Err(anyhow!("目标已存在：{}", destination.display()));
+    }
+
+    fs::rename(source, destination)
+        .with_context(|| format!("moving {} to {}", source.display(), destination.display()))?;
+
+    let updated = reindex_after_move(
+        root,
+        &items_canonical,
+        &source_canonical,
+        &destination_canonical,
+    )
+    .and_then(|_| rewrite_metadata_tree(&items_canonical, &destination_canonical));
+    if let Err(error) = updated {
+        // Put the folder back if the index refresh failed. The reverse reindex
+        // restores the keys and attachment paths that were already changed.
+        if fs::rename(destination, source).is_ok() {
+            let _ = reindex_after_move(
+                root,
+                &items_canonical,
+                &destination_canonical,
+                &source_canonical,
+            );
+            let _ = rewrite_metadata_tree(&items_canonical, &source_canonical);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn reindex_after_move(root: &Path, items_dir: &Path, old: &Path, new: &Path) -> Result<()> {
+    let (Some(old_rel), Some(new_rel)) =
+        (relative_key(items_dir, old), relative_key(items_dir, new))
+    else {
+        return Ok(());
+    };
+    let database = root.join(LIBRARY_DB);
+    if !database.is_file() {
         return Ok(());
     }
-    let database = root.join(LIBRARY_DB);
-    if database.is_file() {
-        let mut connection = Connection::open(&database)
-            .with_context(|| format!("opening {} for writing", database.display()))?;
-        connection.execute_batch(SCHEMA)?;
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "UPDATE items SET key = ?1 WHERE key = ?2",
-            params![new_key, old_key],
-        )?;
-        let old_attachment_key = format!("{old_key}-pdf");
-        let new_attachment_key = format!("{new_key}-pdf");
-        transaction.execute(
-            "UPDATE items SET key = ?1 WHERE key = ?2",
-            params![new_attachment_key, old_attachment_key],
-        )?;
-        let old_prefix = format!("items/{old_key}/");
-        let new_prefix = format!("items/{new_key}/");
-        transaction.execute(
-            "UPDATE itemAttachments SET path = ?1 || substr(path, ?2) WHERE path LIKE ?3",
-            params![
-                new_prefix,
-                old_prefix.len() as i64 + 1,
-                format!("{old_prefix}%")
-            ],
-        )?;
-        transaction.commit()?;
+    let mut connection = Connection::open(&database)
+        .with_context(|| format!("opening {} for writing", database.display()))?;
+    connection.execute_batch(SCHEMA)?;
+    let transaction = connection.transaction()?;
+
+    let mut keys = Vec::new();
+    {
+        let mut statement = transaction.prepare("SELECT itemID, key FROM items")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            keys.push(row?);
+        }
     }
-    let metadata_path = root.join("items").join(new_key).join("metadata.json");
-    if let Ok(text) = fs::read_to_string(&metadata_path) {
-        if let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(object) = metadata.as_object_mut() {
-                object.insert("key".into(), new_key.into());
-                fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)?;
+    let old_child_prefix = format!("{old_rel}/");
+    let entry_ids: HashSet<i64> = keys
+        .iter()
+        .filter(|(_, key)| key == &old_rel || key.starts_with(&old_child_prefix))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut attachment_parents: HashMap<i64, i64> = HashMap::new();
+    {
+        let mut statement = transaction.prepare(
+            "SELECT itemID, parentItemID FROM itemAttachments WHERE parentItemID IS NOT NULL",
+        )?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (item_id, parent_id) = row?;
+            attachment_parents.insert(item_id, parent_id);
+        }
+    }
+
+    for (item_id, key) in &keys {
+        let belongs_to_tree = key == &old_rel
+            || key.starts_with(&old_child_prefix)
+            || attachment_parents
+                .get(item_id)
+                .is_some_and(|parent| entry_ids.contains(parent));
+        if !belongs_to_tree {
+            continue;
+        }
+        let suffix = key
+            .strip_prefix(&old_rel)
+            .ok_or_else(|| anyhow!("invalid item key during move"))?;
+        transaction.execute(
+            "UPDATE items SET key = ?1 WHERE itemID = ?2",
+            params![format!("{new_rel}{suffix}"), item_id],
+        )?;
+    }
+
+    let old_path_prefix = format!("items/{old_rel}/");
+    let new_path_prefix = format!("items/{new_rel}/");
+    let mut path_updates = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare("SELECT itemID, path FROM itemAttachments WHERE path IS NOT NULL")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (item_id, path) = row?;
+            if let Some(rest) = path.strip_prefix(&old_path_prefix) {
+                path_updates.push((item_id, format!("{new_path_prefix}{rest}")));
+            } else {
+                let absolute = PathBuf::from(&path);
+                if absolute.starts_with(old)
+                    && let Ok(rest) = absolute.strip_prefix(old)
+                {
+                    path_updates.push((item_id, new.join(rest).to_string_lossy().into_owned()));
+                }
             }
         }
     }
+    for (item_id, path) in path_updates {
+        transaction.execute(
+            "UPDATE itemAttachments SET path = ?1 WHERE itemID = ?2",
+            params![path, item_id],
+        )?;
+    }
+
+    transaction.commit()?;
     Ok(())
+}
+
+fn rewrite_metadata_tree(items_dir: &Path, dir: &Path) -> Result<()> {
+    let metadata = dir.join("metadata.json");
+    if metadata.is_file() {
+        if let Some(key) = relative_key(items_dir, dir) {
+            write_metadata_key(&metadata, &key)?;
+        }
+        return Ok(());
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry
+            .file_type()
+            .map(|kind| kind.is_dir() && !kind.is_symlink())
+            .unwrap_or(false)
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+        {
+            rewrite_metadata_tree(items_dir, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Detach a file that is about to move out of an entry folder. The record is
+/// looked up from the file path so tools and the sidebar behave the same way.
+pub fn detach_file_path(root: &Path, path: &Path) -> Result<()> {
+    let items_dir = canonicalize_lenient_path(&root.join("items"));
+    let path = canonicalize_lenient_path(path);
+    if !path.starts_with(&items_dir) {
+        return Ok(());
+    }
+    let database = root.join(LIBRARY_DB);
+    if !database.is_file() {
+        return Ok(());
+    }
+    let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {} read-only", database.display()))?;
+    let mut statement = connection.prepare("SELECT key FROM items")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut owners = Vec::new();
+    for row in rows {
+        let key = row?;
+        let folder = items_dir.join(&key);
+        if folder.is_dir() && path.starts_with(&folder) {
+            owners.push((folder.as_os_str().len(), key, folder));
+        }
+    }
+    drop(statement);
+    drop(connection);
+    owners.sort_by_key(|(length, _, _)| *length);
+    let Some((_, key, folder)) = owners.pop() else {
+        return Ok(());
+    };
+    let relative = path.strip_prefix(&folder).unwrap_or(path.as_path());
+    remove_file_record(root, &key, &relative.to_string_lossy())
 }
 
 /// Drop the index row for a file removed from an item folder.
@@ -2109,7 +2400,13 @@ pub fn trash_item(root: &Path, item_id: i64, key: &str) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    let destination = trash.join(format!("{key}-{stamp}"));
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let mut destination = trash.join(format!("{name}-{stamp}"));
+    let mut counter = 2;
+    while destination.exists() {
+        destination = trash.join(format!("{name}-{stamp}-{counter}"));
+        counter += 1;
+    }
     if folder.is_dir() {
         fs::rename(&folder, &destination)
             .with_context(|| format!("moving {} to {}", folder.display(), destination.display()))?;
@@ -2675,6 +2972,115 @@ Hello **world**",
         rename_collection(&root, collection, "Read Later").unwrap();
         delete_collection(&root, collection).unwrap();
         assert!(load(&root.join(LIBRARY_DB)).unwrap().collections.is_empty());
+    }
+
+    #[test]
+    fn moves_nested_entries_and_updates_metadata_and_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let group = root.join("items").join("group");
+        let (key, folder) = create_manual_item_in(&root, &group, "Nested Paper").unwrap();
+        assert_eq!(key, "group/Nested-Paper");
+        assert!(folder.join("metadata.json").is_file());
+
+        let source_pdf = dir.path().join("paper.pdf");
+        fs::write(&source_pdf, b"%PDF-1.4").unwrap();
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let item = library.items.iter().find(|item| item.key == key).unwrap();
+        add_attachment(&root, item.id, &item.key, &source_pdf, "Paper").unwrap();
+
+        let archive = root.join("items").join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let destination = archive.join("Nested-Paper");
+        move_tree(&root, &folder, &destination).unwrap();
+
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let item = library
+            .items
+            .iter()
+            .find(|item| item.key == "archive/Nested-Paper")
+            .expect("moved item keeps its index row");
+        assert_eq!(item.folder, destination);
+        let metadata: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(destination.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(metadata["key"], "archive/Nested-Paper");
+        assert!(
+            item.attachments
+                .iter()
+                .any(|attachment| attachment.title == "paper.pdf"
+                    && attachment.path.as_ref().is_some_and(|path| path.is_file()))
+        );
+    }
+
+    #[test]
+    fn moves_a_folder_containing_entries_as_one_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let archive = root.join("items").join("archive");
+        let (key, _) = create_manual_item_in(&root, &archive, "Inside Archive").unwrap();
+        assert_eq!(key, "archive/Inside-Archive");
+
+        let group = root.join("items").join("group");
+        fs::create_dir_all(&group).unwrap();
+        let destination = group.join("archive");
+        move_tree(&root, &archive, &destination).unwrap();
+
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let item = library
+            .items
+            .iter()
+            .find(|item| item.key == "group/archive/Inside-Archive")
+            .expect("descendant entry key is rewritten");
+        assert_eq!(item.folder, destination.join("Inside-Archive"));
+        let metadata: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(item.folder.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(metadata["key"], "group/archive/Inside-Archive");
+    }
+
+    #[test]
+    fn rebuilds_nested_entries_from_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let group = root.join("items").join("group");
+        let (key, _) = create_manual_item_in(&root, &group, "Recovered Paper").unwrap();
+        assert_eq!(key, "group/Recovered-Paper");
+
+        fs::remove_file(root.join(LIBRARY_DB)).unwrap();
+        ensure_library(&root).unwrap();
+
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let item = library
+            .items
+            .iter()
+            .find(|item| item.key == "group/Recovered-Paper")
+            .expect("nested entry is rebuilt from its metadata file");
+        assert_eq!(item.folder, root.join("items/group/Recovered-Paper"));
+    }
+
+    #[test]
+    fn rejects_nesting_a_folder_inside_an_entry_and_trashes_nested_keys_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        ensure_library(&root).unwrap();
+        let (key, folder) = create_manual_item_in(&root, &root.join("items"), "An Entry").unwrap();
+        let regular = root.join("items").join("regular");
+        fs::create_dir_all(&regular).unwrap();
+
+        assert!(move_tree(&root, &regular, &folder.join("regular")).is_err());
+        assert!(regular.is_dir());
+
+        let library = load(&root.join(LIBRARY_DB)).unwrap();
+        let item = library.items.iter().find(|item| item.key == key).unwrap();
+        let trashed = trash_item(&root, item.id, &item.key).unwrap();
+        assert!(trashed.starts_with(root.join(".trash")));
+        assert!(trashed.is_file() == false);
+        assert!(!folder.exists());
+        assert!(load(&root.join(LIBRARY_DB)).unwrap().items.is_empty());
     }
 
     #[test]
