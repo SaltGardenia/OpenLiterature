@@ -94,9 +94,10 @@ pub enum CoolPaperImport {
 /// than letting a burst of clicks race each other in the database.
 static COOLPAPER_IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
-/// Import one row from a papers.cool list. arXiv rows use the native arXiv
-/// metadata path; every other branch is read from the row's own page, whose
-/// Highwire `citation_*` tags carry the title, authors, abstract and PDF URL.
+/// Import one row from an embedded paper page. arXiv rows (papers.cool and
+/// Hugging Face daily papers) use the native arXiv metadata path; every other
+/// branch is read from the row's own page, whose Highwire `citation_*` tags
+/// carry the title, authors, abstract and PDF URL.
 pub fn import_coolpaper(
     root: &Path,
     branch: &str,

@@ -9,9 +9,45 @@
 //! through `window.ipc.postMessage(JSON.stringify(...))`.
 
 use gpui::{AnyElement, IntoElement};
+use serde::Deserialize;
 
 /// The conference deadline site shown by the ccfddl workspace page.
 pub const CCFDDL_URL: &str = "https://ccfddl.com/";
+
+/// A request posted by an injected page script.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PageMessage {
+    Import {
+        id: String,
+        branch: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    OpenExternal {
+        url: String,
+    },
+}
+
+impl PageMessage {
+    pub fn parse(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+}
+
+/// Only web links from a page may be handed to the system browser.
+pub fn is_web_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// JavaScript that settles the row that started an import.
+pub fn import_result_script(id: &str, ok: bool, message: &str) -> String {
+    let id = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string());
+    let message = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
+    format!("window.__openlitImportResult && window.__openlitImportResult({id}, {ok}, {message});")
+}
 
 pub use platform::SUPPORTED;
 
@@ -380,5 +416,59 @@ mod platform {
         pub fn set_visible(&self, _visible: bool) {}
 
         pub fn evaluate_script(&self, _script: &str) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_import_messages() {
+        let message = PageMessage::parse(
+            r#"{"type":"import","id":"2612.37726","branch":"arxiv","url":"https://arxiv.org/abs/2612.37726","title":"A paper"}"#,
+        );
+        assert_eq!(
+            message,
+            Some(PageMessage::Import {
+                id: "2612.37726".to_string(),
+                branch: "arxiv".to_string(),
+                url: "https://arxiv.org/abs/2612.37726".to_string(),
+                title: Some("A paper".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_external_link_messages() {
+        assert_eq!(
+            PageMessage::parse(r#"{"type":"openExternal","url":"https://arxiv.org/abs/1"}"#),
+            Some(PageMessage::OpenExternal {
+                url: "https://arxiv.org/abs/1".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_only_web_links() {
+        assert!(is_web_url("https://arxiv.org/abs/1"));
+        assert!(is_web_url("http://example.org/"));
+        assert!(!is_web_url("file:///etc/passwd"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url(""));
+    }
+
+    #[test]
+    fn rejects_unknown_messages() {
+        assert_eq!(PageMessage::parse("not json"), None);
+        assert_eq!(PageMessage::parse(r#"{"type":"unknown"}"#), None);
+    }
+
+    #[test]
+    fn escapes_import_results() {
+        assert_eq!(
+            import_result_script("1@AAAI", false, "bad \"quote\"\nline"),
+            "window.__openlitImportResult && window.__openlitImportResult(\"1@AAAI\", false, \"bad \\\"quote\\\"\\nline\");"
+        );
     }
 }
