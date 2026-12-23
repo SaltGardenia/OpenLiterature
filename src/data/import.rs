@@ -96,11 +96,13 @@ pub fn import_with_pdf(
             }
         }
     };
-    if let Some(bytes) = &pdf_bytes {
-        if !bytes.starts_with(b"%PDF") {
-            bail!("下载到的文件不是 PDF：{}", paper.pdf_url);
+    let pdf_bytes = match pdf_bytes {
+        Some(bytes) if !bytes.starts_with(b"%PDF") => {
+            pdf_error = Some(format!("下载到的文件不是 PDF：{}", paper.pdf_url));
+            None
         }
-    }
+        bytes => bytes,
+    };
 
     let key = unique_key(root, &paper)?;
     let folder = root.join("items").join(&key);
@@ -385,6 +387,7 @@ pub fn import_pdf_data(root: &Path, data: &[u8], title: &str) -> Result<ImportSu
 fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
+        .proxy(crate::net::proxy_from_env())
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)

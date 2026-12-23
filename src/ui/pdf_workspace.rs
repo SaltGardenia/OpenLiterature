@@ -464,6 +464,9 @@ impl PdfWorkspace {
             y,
             w,
             h,
+            text: String::new(),
+            comment: String::new(),
+            created: String::new(),
         });
         self.save_annotations();
     }

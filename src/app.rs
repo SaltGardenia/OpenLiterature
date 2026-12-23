@@ -1,16 +1,19 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
-    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    Action, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem,
+    PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
+    prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::input::{Textarea, TextareaState};
@@ -92,8 +95,15 @@ actions!(
 
 pub fn run() {
     let startup = StartupOptions::parse();
+    let startup_root = resolve_library_root(&startup);
     if let Some(identifier) = startup.add.clone() {
-        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         match data::import::import(&root, &identifier) {
             Ok(summary) => {
                 println!("imported={} title={}", summary.key, summary.title);
@@ -110,10 +120,102 @@ pub fn run() {
         return;
     }
     if startup.dump {
+        if let Some(root) = &startup_root
+            && let Err(error) = config::prepare_workspace(root)
+        {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
         print_dump(&startup);
         return;
     }
+    if startup.list_tools {
+        for spec in crate::agent::tools::specs() {
+            let function = &spec["function"];
+            let name = function["name"].as_str().unwrap_or_default();
+            let description = function["description"].as_str().unwrap_or_default();
+            println!("{name}\t{}", description.lines().next().unwrap_or_default());
+        }
+        return;
+    }
+    if let Some(name) = startup.tool.clone() {
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
+        if let Err(error) = library_db::ensure_library(&root) {
+            eprintln!("could not open library: {error:#}");
+            std::process::exit(1);
+        }
+        crate::agent::mcp::ensure_started();
+        let arguments =
+            serde_json::from_str(&startup.tool_args).unwrap_or_else(|_| serde_json::json!({}));
+        let cancel = AtomicBool::new(false);
+        let outcome = crate::agent::tools::execute(&root, None, &name, &arguments, &cancel);
+        println!("{}", outcome.content);
+        eprintln!("summary={} error={}", outcome.summary, outcome.is_error);
+        std::process::exit(if outcome.is_error { 2 } else { 0 });
+    }
 
+    if startup.sync {
+        let root = startup_root
+            .clone()
+            .unwrap_or_else(config::default_library_root);
+        if let Err(error) = config::prepare_workspace(&root) {
+            eprintln!("could not prepare workspace: {error:#}");
+            std::process::exit(1);
+        }
+        if let Err(error) = library_db::ensure_library(&root) {
+            eprintln!("could not open library: {error:#}");
+            std::process::exit(1);
+        }
+        let config = config::load();
+        let repository = config.sync.repository.trim().to_string();
+        if repository.is_empty() {
+            eprintln!("sync repository is not configured");
+            std::process::exit(2);
+        }
+        let token = match config::sync_token(&repository) {
+            Ok(Some(token)) => token,
+            _ => {
+                eprintln!("sync token is not saved on this machine");
+                std::process::exit(2);
+            }
+        };
+        match crate::sync::sync_workspace(&root, &repository, &token) {
+            Ok(outcome) => {
+                if outcome.pulled {
+                    let _ = library_db::reconcile_folder_index(&root);
+                }
+                println!("{}", outcome.message);
+                println!(
+                    "pulled={} pushed={} committed={}",
+                    outcome.pulled, outcome.pushed, outcome.committed
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("sync failed: {error:#}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let default_root = startup_root
+        .clone()
+        .unwrap_or_else(config::default_library_root);
+    let prepared = if startup_root.is_some() {
+        config::prepare_workspace(&default_root)
+    } else {
+        config::prepare_draft_workspace(&default_root)
+    };
+    if let Err(error) = prepared {
+        eprintln!("could not prepare workspace: {error:#}");
+    }
+    crate::agent::mcp::ensure_started();
     application().with_assets(assets::Assets).run(move |cx| {
         if let Err(error) = assets::load_fonts(cx) {
             eprintln!("could not register bundled fonts: {error:#}");
@@ -127,13 +229,15 @@ pub fn run() {
         bind_app_keys(cx);
         #[cfg(target_os = "macos")]
         install_macos_menu(cx);
+        let base_key_bindings = cx
+            .key_bindings()
+            .borrow()
+            .bindings()
+            .cloned()
+            .collect::<Vec<_>>();
 
-        let root = resolve_library_root(&startup);
-        let loaded_data = if startup.demo {
-            Some(data::load(None, true))
-        } else {
-            root.as_ref().map(|root| data::load(Some(root), false))
-        };
+        let root = startup_root.clone();
+        let loaded_data = root.as_ref().map(|root| data::load(root));
         let default_root = root.clone().unwrap_or_else(config::default_library_root);
         let view_startup = startup.clone();
         let bounds = Bounds {
@@ -170,7 +274,14 @@ pub fn run() {
                 window.set_traffic_light_position(gpui::point(px(8.), px(15.)));
                 apply_windows_titlebar_theme(window);
                 let view = cx.new(|cx| {
-                    OpenLiterature::new(loaded_data, view_startup, default_root, window, cx)
+                    OpenLiterature::new(
+                        loaded_data,
+                        view_startup,
+                        default_root,
+                        base_key_bindings,
+                        window,
+                        cx,
+                    )
                 });
                 let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
@@ -262,7 +373,7 @@ fn install_macos_menu(cx: &mut App) {
             MenuItem::action(tr!("退出 OpenLiterature", "Quit OpenLiterature"), Quit),
         ]),
         Menu::new(tr!("文件", "File")).items([
-            MenuItem::action(tr!("新建文献…", "New Item…"), NewItem),
+            MenuItem::action(tr!("新建条目…", "New Entry…"), NewItem),
             MenuItem::action(tr!("导入文献…", "Import…"), OpenImport),
             MenuItem::separator(),
             MenuItem::action(tr!("打开笔记", "Open Notes"), OpenNote),
@@ -310,24 +421,41 @@ fn install_macos_menu(cx: &mut App) {
 #[derive(Clone)]
 struct StartupOptions {
     library: Option<PathBuf>,
-    demo: bool,
     dump: bool,
     add: Option<String>,
+    tool: Option<String>,
+    tool_args: String,
+    list_tools: bool,
+    sync: bool,
 }
 
 impl StartupOptions {
     fn parse() -> Self {
         let mut options = Self {
             library: None,
-            demo: false,
             dump: false,
             add: None,
+            tool: None,
+            tool_args: "{}".to_string(),
+            list_tools: false,
+            sync: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--demo" => options.demo = true,
                 "--dump" => options.dump = true,
+                "--list-tools" => options.list_tools = true,
+                "--sync" => options.sync = true,
+                "--tool" => {
+                    if let Some(name) = args.next() {
+                        options.tool = Some(name);
+                    }
+                }
+                "--args" => {
+                    if let Some(value) = args.next() {
+                        options.tool_args = value;
+                    }
+                }
                 "--add" => {
                     if let Some(identifier) = args.next() {
                         options.add = Some(identifier);
@@ -358,31 +486,40 @@ impl StartupOptions {
 fn print_help() {
     println!(
         "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
-         用法: openliterature [--library <路径>] [--add <标识>] [--demo] [--dump]\n\n\
+         用法: openliterature [--library <路径>] [--add <标识>] [--dump] [--sync] [--tool <名称> --args <JSON>] [--list-tools]\n\n\
          选项:\n  \
          --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
          --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
-         --demo            使用内置示例书库\n  \
          --dump            在终端打印书库摘要后退出\n  \
+         --sync            执行一次 Git 同步后退出\n  \
+         --list-tools      列出 agent 工具后退出\n  \
+         --tool <名称>     直接执行一个 agent 工具后退出（结果以 JSON 打印）\n  \
+         --args <JSON>     传给 --tool 的参数对象\n  \
          --help            显示此帮助"
     );
 }
 
 fn resolve_library_root(startup: &StartupOptions) -> Option<PathBuf> {
-    startup
-        .library
-        .clone()
-        .or_else(|| {
-            std::env::var("OPENLITERATURE_LIBRARY")
-                .ok()
-                .map(PathBuf::from)
-        })
-        .or_else(|| config::load().library_root)
+    if let Some(path) = startup.library.as_deref() {
+        return Some(config::normalize_library_root(path));
+    }
+    if let Ok(path) = std::env::var("OPENLITERATURE_LIBRARY") {
+        return Some(config::normalize_library_root(&PathBuf::from(path)));
+    }
+    // A remembered library that is no longer on disk may live on an unmounted
+    // drive. Do not silently recreate it as an empty library; let the user pick
+    // the folder again instead.
+    config::locate_library_root()
+        .map(|path| config::normalize_library_root(&path))
+        .filter(|path| path.is_dir())
 }
 
 fn print_dump(startup: &StartupOptions) {
-    let root = resolve_library_root(startup);
-    let loaded = data::load(root.as_deref(), startup.demo);
+    let Some(root) = resolve_library_root(startup) else {
+        println!("source=unconfigured items=0 collections=0 tags=0 with_pdf=0");
+        return;
+    };
+    let loaded = data::load(&root);
     let library = loaded.library;
     println!(
         "source={:?} items={} collections={} tags={} with_pdf={}",
@@ -427,17 +564,23 @@ enum SettingsSection {
     Shortcuts,
     Appearance,
     Library,
-    Agent,
+    Sync,
+    Models,
+    Skills,
+    Mcp,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::Shortcuts,
         Self::Appearance,
         Self::Library,
-        Self::Agent,
+        Self::Sync,
+        Self::Models,
+        Self::Skills,
+        Self::Mcp,
         Self::About,
     ];
 
@@ -447,7 +590,10 @@ impl SettingsSection {
             Self::Shortcuts => tr!("快捷键", "Shortcuts"),
             Self::Appearance => tr!("外观", "Appearance"),
             Self::Library => tr!("书库", "Library"),
-            Self::Agent => "Agent",
+            Self::Sync => tr!("同步", "Sync"),
+            Self::Models => tr!("模型", "Models"),
+            Self::Skills => tr!("技能", "Skills"),
+            Self::Mcp => tr!("MCP", "MCP"),
             Self::About => tr!("关于", "About"),
         }
     }
@@ -458,10 +604,428 @@ impl SettingsSection {
             Self::Shortcuts => "command",
             Self::Appearance => "sun",
             Self::Library => "library",
-            Self::Agent => "sparkles",
+            Self::Sync => "refresh",
+            Self::Models => "sparkles",
+            Self::Skills => "book-open",
+            Self::Mcp => "network",
             Self::About => "info",
         }
     }
+}
+
+/// Actions whose global key binding the user can change on the Shortcuts
+/// settings page. The ids are persisted in the workspace config, so they must
+/// stay stable even if labels or defaults change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutAction {
+    FocusSearch,
+    OpenQuickOpen,
+    OpenCommandPalette,
+    ToggleSidebar,
+    ToggleDetails,
+    CloseTab,
+    OpenHome,
+    CopyCitation,
+    ToggleTheme,
+    ToggleLanguage,
+    OpenSettings,
+}
+
+impl ShortcutAction {
+    const ALL: [Self; 11] = [
+        Self::FocusSearch,
+        Self::OpenQuickOpen,
+        Self::OpenCommandPalette,
+        Self::ToggleSidebar,
+        Self::ToggleDetails,
+        Self::CloseTab,
+        Self::OpenHome,
+        Self::CopyCitation,
+        Self::ToggleTheme,
+        Self::ToggleLanguage,
+        Self::OpenSettings,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::FocusSearch => "focus_search",
+            Self::OpenQuickOpen => "quick_open",
+            Self::OpenCommandPalette => "command_palette",
+            Self::ToggleSidebar => "toggle_sidebar",
+            Self::ToggleDetails => "toggle_details",
+            Self::CloseTab => "close_tab",
+            Self::OpenHome => "open_home",
+            Self::CopyCitation => "copy_citation",
+            Self::ToggleTheme => "toggle_theme",
+            Self::ToggleLanguage => "toggle_language",
+            Self::OpenSettings => "open_settings",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FocusSearch => tr!("聚焦搜索", "Focus search"),
+            Self::OpenQuickOpen => tr!("快速打开文献", "Quick open"),
+            Self::OpenCommandPalette => tr!("命令面板", "Command palette"),
+            Self::ToggleSidebar => tr!("显示/隐藏侧边栏", "Toggle sidebar"),
+            Self::ToggleDetails => tr!("显示/隐藏 Agent 侧栏", "Toggle agent sidebar"),
+            Self::CloseTab => tr!("关闭当前标签", "Close current tab"),
+            Self::OpenHome => tr!("新建标签页", "New tab"),
+            Self::CopyCitation => tr!("复制引用", "Copy citation"),
+            Self::ToggleTheme => tr!("切换主题", "Toggle theme"),
+            Self::ToggleLanguage => tr!("切换语言", "Toggle language"),
+            Self::OpenSettings => tr!("打开设置", "Open settings"),
+        }
+    }
+
+    /// The bindings registered today. macOS keeps the Ctrl aliases that older
+    /// builds exposed alongside the Command shortcuts.
+    fn defaults(self) -> &'static [&'static str] {
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Self::FocusSearch => &["cmd-f", "ctrl-f"],
+                Self::OpenQuickOpen => &["cmd-p", "ctrl-p"],
+                Self::OpenCommandPalette => &["cmd-shift-p", "ctrl-shift-p"],
+                Self::ToggleSidebar => &["cmd-b", "ctrl-b"],
+                Self::ToggleDetails => &["cmd-alt-b", "ctrl-alt-b"],
+                Self::CloseTab => &["cmd-w", "ctrl-w"],
+                Self::OpenHome => &["ctrl-t"],
+                Self::CopyCitation => &["cmd-shift-c", "ctrl-shift-c"],
+                Self::ToggleTheme => &["cmd-shift-t", "ctrl-shift-t"],
+                Self::ToggleLanguage => &["cmd-shift-l", "ctrl-shift-l"],
+                Self::OpenSettings => &["cmd-,", "ctrl-,"],
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Self::FocusSearch => &["ctrl-f"],
+                Self::OpenQuickOpen => &["ctrl-p"],
+                Self::OpenCommandPalette => &["ctrl-shift-p"],
+                Self::ToggleSidebar => &["ctrl-b"],
+                Self::ToggleDetails => &["ctrl-alt-b"],
+                Self::CloseTab => &["ctrl-w"],
+                Self::OpenHome => &["ctrl-t"],
+                Self::CopyCitation => &["ctrl-shift-c"],
+                Self::ToggleTheme => &["ctrl-shift-t"],
+                Self::ToggleLanguage => &["ctrl-shift-l"],
+                Self::OpenSettings => &["ctrl-,"],
+            }
+        }
+    }
+
+    fn primary_default(self) -> &'static str {
+        self.defaults()[0]
+    }
+
+    fn action(self) -> Box<dyn Action> {
+        match self {
+            Self::FocusSearch => Box::new(FocusSearch),
+            Self::OpenQuickOpen => Box::new(OpenQuickOpen),
+            Self::OpenCommandPalette => Box::new(OpenCommandPalette),
+            Self::ToggleSidebar => Box::new(ToggleSidebar),
+            Self::ToggleDetails => Box::new(ToggleDetails),
+            Self::CloseTab => Box::new(CloseTab),
+            Self::OpenHome => Box::new(OpenHome),
+            Self::CopyCitation => Box::new(CopyCitation),
+            Self::ToggleTheme => Box::new(ToggleTheme),
+            Self::ToggleLanguage => Box::new(ToggleLanguage),
+            Self::OpenSettings => Box::new(OpenSettings),
+        }
+    }
+
+    fn effective_keys(self, overrides: &BTreeMap<String, String>) -> Vec<String> {
+        match overrides.get(self.id()) {
+            Some(key) => vec![key.clone()],
+            None => self.defaults().iter().map(|key| key.to_string()).collect(),
+        }
+    }
+}
+
+/// A platform-normalized key combination. Overrides are stored with
+/// `secondary` instead of `cmd`/`ctrl` so a workspace synced between macOS and
+/// Windows keeps the same intentional shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutCombo {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    secondary: bool,
+    function: bool,
+    key: String,
+}
+
+impl ShortcutCombo {
+    fn from_keystroke(keystroke: &Keystroke, os: OperatingSystem) -> Option<Self> {
+        if keystroke.is_modifier_key() || keystroke.key.is_empty() {
+            return None;
+        }
+        let (control, secondary) = if os == OperatingSystem::Mac {
+            (keystroke.modifiers.control, keystroke.modifiers.platform)
+        } else {
+            // Win/Super is not portable across platforms; keep it out of the
+            // synced config. Ctrl is the secondary modifier elsewhere.
+            if keystroke.modifiers.platform {
+                return None;
+            }
+            (false, keystroke.modifiers.control)
+        };
+        Some(Self {
+            control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+            secondary,
+            function: keystroke.modifiers.function,
+            key: keystroke.key.to_ascii_lowercase(),
+        })
+    }
+
+    fn from_config(config: &str, os: OperatingSystem) -> Option<Self> {
+        let keystroke = Keystroke::parse_with_os(config, os).ok()?;
+        Self::from_keystroke(&keystroke, os)
+    }
+
+    fn modified(&self) -> bool {
+        self.control || self.alt || self.shift || self.secondary || self.function
+    }
+
+    fn has_command_modifier(&self) -> bool {
+        self.control || self.alt || self.secondary || self.function
+    }
+
+    fn to_config(&self) -> String {
+        let mut parts = Vec::new();
+        if self.function {
+            parts.push("fn");
+        }
+        if self.control {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.secondary {
+            parts.push("secondary");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        let mut text = parts.join("-");
+        if !text.is_empty() {
+            text.push('-');
+        }
+        text.push_str(&self.key);
+        text
+    }
+
+    fn label(&self, os: OperatingSystem) -> String {
+        let mac = os == OperatingSystem::Mac;
+        let mut parts = Vec::new();
+        if self.function {
+            parts.push(if mac {
+                "fn".to_string()
+            } else {
+                "Fn".to_string()
+            });
+        }
+        if self.control {
+            parts.push(if mac {
+                "⌃".to_string()
+            } else {
+                "Ctrl".to_string()
+            });
+        }
+        if self.alt {
+            parts.push(if mac {
+                "⌥".to_string()
+            } else {
+                "Alt".to_string()
+            });
+        }
+        // Apple's convention puts Command last (⌃⌥⇧⌘), while Windows
+        // convention puts the primary modifier first (Ctrl+Alt+Shift).
+        if mac && self.shift {
+            parts.push("⇧".to_string());
+        }
+        if self.secondary {
+            parts.push(if mac {
+                "⌘".to_string()
+            } else {
+                "Ctrl".to_string()
+            });
+        }
+        if !mac && self.shift {
+            parts.push("Shift".to_string());
+        }
+        parts.push(self.key_label());
+        if mac { parts.concat() } else { parts.join("+") }
+    }
+
+    fn key_label(&self) -> String {
+        match self.key.as_str() {
+            "escape" => "Esc".to_string(),
+            "enter" => "Enter".to_string(),
+            "tab" => "Tab".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "delete" => "Delete".to_string(),
+            "space" => "Space".to_string(),
+            "up" => "↑".to_string(),
+            "down" => "↓".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
+            "pageup" => "PageUp".to_string(),
+            "pagedown" => "PageDown".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
+            "insert" => "Insert".to_string(),
+            key if key.len() == 1 => key.to_ascii_uppercase(),
+            key if key.starts_with('f') && key[1..].chars().all(|ch| ch.is_ascii_digit()) => {
+                key.to_ascii_uppercase()
+            }
+            key => {
+                let mut chars = key.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
+fn reserved_shortcuts() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "cmd-q",
+            "cmd-h",
+            "cmd-alt-h",
+            "cmd-c",
+            "cmd-v",
+            "cmd-x",
+            "cmd-a",
+            "cmd-z",
+            "cmd-shift-z",
+            "cmd-y",
+            "cmd-r",
+            "cmd-shift-w",
+            "cmd-m",
+            "cmd-n",
+            "cmd-e",
+            "cmd-s",
+            "ctrl-r",
+            "ctrl-n",
+            "ctrl-e",
+            "ctrl-s",
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        &[
+            "ctrl-r",
+            "ctrl-n",
+            "ctrl-e",
+            "ctrl-s",
+            "ctrl-c",
+            "ctrl-v",
+            "ctrl-x",
+            "ctrl-a",
+            "ctrl-z",
+            "ctrl-shift-z",
+            "ctrl-y",
+        ]
+    }
+}
+
+fn shortcut_conflict(
+    action: ShortcutAction,
+    combo: &ShortcutCombo,
+    overrides: &BTreeMap<String, String>,
+    os: OperatingSystem,
+) -> Option<String> {
+    if reserved_shortcuts()
+        .iter()
+        .filter_map(|key| ShortcutCombo::from_config(key, os))
+        .any(|reserved| &reserved == combo)
+    {
+        return Some(
+            tr!(
+                "该组合键保留给系统或固定功能。",
+                "That shortcut is reserved for the system or a fixed action."
+            )
+            .to_string(),
+        );
+    }
+    for other in ShortcutAction::ALL {
+        if other == action {
+            continue;
+        }
+        if other
+            .effective_keys(overrides)
+            .iter()
+            .filter_map(|key| ShortcutCombo::from_config(key, os))
+            .any(|candidate| &candidate == combo)
+        {
+            return Some(tr!(
+                format!("该组合键已用于「{}」。", other.label()),
+                format!("That shortcut is already used by “{}”.", other.label())
+            ));
+        }
+    }
+    None
+}
+
+/// Rebuild the keymap from the bindings registered at startup, then layer the
+/// user's overrides on top. Rebuilding instead of only appending lets a reset
+/// remove old NoAction entries and keeps TextInput/editor bindings intact.
+fn apply_shortcut_bindings(
+    cx: &mut App,
+    base: &[KeyBinding],
+    overrides: &BTreeMap<String, String>,
+) {
+    cx.clear_key_bindings();
+    cx.bind_keys(base.iter().cloned());
+    let Ok(context) = KeyBindingContextPredicate::parse("OpenLiterature") else {
+        return;
+    };
+    let context = Rc::new(context);
+    let mut bindings = Vec::new();
+    for action in ShortcutAction::ALL {
+        let Some(custom) = overrides.get(action.id()) else {
+            continue;
+        };
+        let Ok(custom_binding) = KeyBinding::load(
+            custom,
+            action.action(),
+            Some(context.clone()),
+            false,
+            None,
+            cx,
+        ) else {
+            // A hand-edited invalid value should not disable the action.
+            continue;
+        };
+        for default in action.defaults() {
+            if *default == custom.as_str() {
+                continue;
+            }
+            if let Ok(disabled) = KeyBinding::load(
+                default,
+                Box::new(NoAction {}),
+                Some(context.clone()),
+                false,
+                None,
+                cx,
+            ) {
+                bindings.push(disabled);
+            }
+        }
+        bindings.push(custom_binding);
+    }
+    cx.bind_keys(bindings);
+    #[cfg(target_os = "macos")]
+    install_macos_menu(cx);
 }
 
 enum TabContent {
@@ -564,7 +1128,6 @@ struct FieldEditor {
 enum InlineKind {
     NewItem,
     NewFolder,
-    NewFile,
     Rename,
 }
 
@@ -592,6 +1155,11 @@ struct TreeMenu {
     is_dir: bool,
     item_id: Option<i64>,
     item_key: Option<String>,
+}
+
+struct TabMenu {
+    position: gpui::Point<gpui::Pixels>,
+    tab_id: u64,
 }
 
 struct MetadataFetch {
@@ -773,7 +1341,6 @@ const CORE_COLUMNS: &[ColumnDef] = &[
 ];
 
 struct FsDialog {
-    directory: bool,
     parent: PathBuf,
     input: Entity<TextInput>,
     error: Option<String>,
@@ -855,6 +1422,21 @@ struct OpenLiterature {
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
     settings_section: SettingsSection,
+    shortcuts: config::ShortcutConfig,
+    shortcut_recording: Option<ShortcutAction>,
+    shortcut_error: Option<String>,
+    shortcut_capture: Option<Subscription>,
+    base_key_bindings: Vec<KeyBinding>,
+    sync_config: config::SyncConfig,
+    sync_repo_input: Entity<TextInput>,
+    sync_token_input: Entity<TextInput>,
+    sync_token_saved: bool,
+    sync_busy: bool,
+    sync_status: Option<String>,
+    sync_error: Option<String>,
+    sync_last_success: Option<u64>,
+    sync_last_attempt: u64,
+    sync_generation: u64,
     ui: config::UiConfig,
     pending_graph_note: Option<PathBuf>,
     columns: Vec<ColumnState>,
@@ -862,6 +1444,7 @@ struct OpenLiterature {
     column_resize: Option<ColumnResize>,
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
+    tab_menu: Option<TabMenu>,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -882,7 +1465,6 @@ enum TreeAction {
     Open,
     NewItem,
     NewFolder,
-    NewFile,
     NewMarkdown,
     Rename,
     Delete,
@@ -1015,8 +1597,8 @@ const COMMANDS: &[Command] = &[
         action: CommandAction::OpenDataFolder,
     },
     Command {
-        name_zh: "新建文献",
-        name_en: "New Paper",
+        name_zh: "新建条目",
+        name_en: "New Entry",
         detail_zh: "在书库中创建新的条目文件夹",
         detail_en: "Create a new item folder in the library",
         shortcut: "Ctrl N",
@@ -1085,6 +1667,7 @@ impl OpenLiterature {
         loaded: Option<data::LoadedLibrary>,
         startup: StartupOptions,
         default_root: PathBuf,
+        base_key_bindings: Vec<KeyBinding>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1093,11 +1676,12 @@ impl OpenLiterature {
             library: data::empty_library(&default_root),
             notice: None,
         });
-        let library_root = match &loaded.library.source {
-            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
-            LibrarySource::Demo => default_root.clone(),
-        };
-        let ui = config::load().ui;
+        let LibrarySource::Local { data_dir, .. } = &loaded.library.source;
+        let library_root = data_dir.clone();
+        let initial_config = config::load();
+        let ui = initial_config.ui.clone();
+        let shortcuts = initial_config.shortcuts.clone();
+        let sync_config = initial_config.sync.clone();
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
         let query = String::new();
@@ -1119,13 +1703,34 @@ impl OpenLiterature {
         let import_input = cx.new(|cx| {
             TextInput::with_content(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"), "", cx)
         });
-        let new_item_input = cx.new(|cx| TextInput::new(tr!("文献标题", "Paper title"), cx));
+        let new_item_input = cx.new(|cx| TextInput::new(tr!("条目标题", "Entry title"), cx));
         let settings_path_input = cx.new(|cx| {
             TextInput::with_content(
                 tr!("书库文件夹路径", "Library folder path"),
                 library_root.display().to_string(),
                 cx,
             )
+        });
+        let sync_repo_input = cx.new(|cx| {
+            TextInput::with_content(
+                "https://github.com/user/repo.git",
+                sync_config.repository.clone(),
+                cx,
+            )
+        });
+        let sync_token_saved = config::has_sync_token(&sync_config.repository);
+        let sync_token_input = cx.new(|cx| {
+            let placeholder = if sync_token_saved {
+                tr!(
+                    "已保存（留空保持不变）",
+                    "Token saved (leave blank to keep)"
+                )
+            } else {
+                tr!("GitHub token", "GitHub token")
+            };
+            let mut input = TextInput::new(placeholder, cx);
+            input.set_masked(true, cx);
+            input
         });
         let selected_meta = selected.and_then(|id| {
             loaded
@@ -1153,6 +1758,21 @@ impl OpenLiterature {
         cx.subscribe(&agent, |this, _, event: &AgentEvent, cx| match event {
             AgentEvent::LibraryChanged => this.schedule_reload(cx),
             AgentEvent::OpenSettings => {
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::OpenModels => {
+                this.settings_section = SettingsSection::Models;
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::OpenSkills => {
+                this.settings_section = SettingsSection::Skills;
+                this.pending_open_settings = true;
+                cx.notify();
+            }
+            AgentEvent::OpenMcp => {
+                this.settings_section = SettingsSection::Mcp;
                 this.pending_open_settings = true;
                 cx.notify();
             }
@@ -1211,7 +1831,40 @@ impl OpenLiterature {
             });
         }
 
-        Self {
+        // Recurring monitors run while the window is open. The scheduler only
+        // queues a prompt; the agent panel submits it on its next idle render.
+        {
+            let agent = agent.clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let now = crate::agent::scheduler::now();
+                    let Some(schedule) = crate::agent::scheduler::due(now) else {
+                        continue;
+                    };
+                    let prompt = schedule.prompt.clone();
+                    let id = schedule.id.clone();
+                    let agent = agent.clone();
+                    let queued = this
+                        .update(cx, |app, cx| {
+                            app.show_details = true;
+                            agent.update(cx, |panel, cx| {
+                                panel.queue_scheduled(prompt, cx);
+                            });
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if queued {
+                        crate::agent::scheduler::mark_run(&id, now);
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let mut app = Self {
             library: loaded.library,
             notice: loaded.notice,
             query,
@@ -1269,6 +1922,21 @@ impl OpenLiterature {
             settings_path_input,
             settings_path_error: None,
             settings_section: SettingsSection::General,
+            shortcuts,
+            shortcut_recording: None,
+            shortcut_error: None,
+            shortcut_capture: None,
+            base_key_bindings,
+            sync_config,
+            sync_repo_input,
+            sync_token_input,
+            sync_token_saved,
+            sync_busy: false,
+            sync_status: None,
+            sync_error: None,
+            sync_last_success: None,
+            sync_last_attempt: 0,
+            sync_generation: 0,
             ui,
             pending_graph_note: None,
             columns: load_columns(),
@@ -1276,6 +1944,7 @@ impl OpenLiterature {
             column_resize: None,
             columns_menu: None,
             tag_menu: None,
+            tab_menu: None,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -1283,7 +1952,11 @@ impl OpenLiterature {
             update: update::UpdateState::new(),
             update_generation: 0,
             update_auto_checked: false,
-        }
+        };
+        app.spawn_sync_loop(cx);
+        app.maybe_auto_sync(cx);
+        apply_shortcut_bindings(cx, &app.base_key_bindings, &app.shortcuts.bindings);
+        app
     }
 
     fn open_item_tab(&mut self, item_id: i64, cx: &mut Context<Self>) {
@@ -1700,6 +2373,40 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn close_other_tabs(&mut self, keep: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == keep) else {
+            return;
+        };
+        if let PageKind::Item(item_id) = tab.kind {
+            self.selected = Some(item_id);
+            self.reset_detail_scroll();
+        }
+        let ids = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != keep)
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+        self.active_tab = Some(keep);
+        self.tab_menu = None;
+        cx.notify();
+    }
+
+    fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        for id in ids {
+            self.close_tab_inner(id, cx);
+        }
+        self.active_tab = None;
+        self.tab_menu = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     fn close_tab_inner(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -1707,12 +2414,18 @@ impl OpenLiterature {
         let tab = self.tabs.remove(index);
         if tab.kind == PageKind::Settings {
             self.settings_open = false;
+            self.shortcut_recording = None;
+            self.shortcut_error = None;
+            self.shortcut_capture = None;
         }
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
             Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
+        }
+        if self.tab_menu.as_ref().is_some_and(|menu| menu.tab_id == id) {
+            self.tab_menu = None;
         }
         if self.active_tab == Some(id) {
             // Chrome-style: prefer the tab that slides into the closed slot so
@@ -1873,7 +2586,7 @@ impl OpenLiterature {
                 this.import_busy = false;
                 match result {
                     Ok(summary) => {
-                        let loaded = data::load(Some(&this.library_root), false);
+                        let loaded = data::load(&this.library_root);
                         this.library = loaded.library;
                         this.notice = loaded.notice;
                         this.query.clear();
@@ -1914,6 +2627,328 @@ impl OpenLiterature {
         }
     }
 
+    /// Reload settings that live in the selected workspace. Called whenever the
+    /// active library changes, so fonts, columns and agent providers follow the
+    /// folder instead of leaking from the previous library.
+    fn reload_workspace_preferences(&mut self, cx: &mut Context<Self>) {
+        let config = config::load();
+        self.ui = config.ui;
+        self.sync_config = config.sync;
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_busy = false;
+        self.sync_status = None;
+        self.sync_error = None;
+        self.sync_last_success = None;
+        self.sync_last_attempt = 0;
+        let repository = self.sync_config.repository.clone();
+        self.sync_repo_input.update(cx, |input, cx| {
+            input.replace_content(repository.clone(), cx)
+        });
+        self.sync_token_saved = config::has_sync_token(&repository);
+        let placeholder = if self.sync_token_saved {
+            tr!(
+                "已保存（留空保持不变）",
+                "Token saved (leave blank to keep)"
+            )
+        } else {
+            tr!("GitHub token", "GitHub token")
+        };
+        self.sync_token_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(placeholder);
+        });
+        theme::apply_ui_config(&self.ui);
+        self.columns = load_columns();
+        cx.notify();
+        self.maybe_auto_sync(cx);
+    }
+
+    /// Start the periodic auto-sync loop. The loop only starts a sync when one
+    /// is not already running and the configured interval has elapsed.
+    fn spawn_sync_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.maybe_auto_sync(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn maybe_auto_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.sync_config.enabled
+            || self.sync_busy
+            || self.sync_config.repository.trim().is_empty()
+            || !config::has_sync_token(&self.sync_config.repository)
+        {
+            return;
+        }
+        let interval = u64::from(self.sync_config.interval_minutes.max(1)) * 60;
+        let now = unix_now();
+        if self.sync_last_attempt != 0 && now.saturating_sub(self.sync_last_attempt) < interval {
+            return;
+        }
+        self.start_sync(false, cx);
+    }
+
+    fn save_sync_settings(&mut self, enable: Option<bool>, sync_now: bool, cx: &mut Context<Self>) {
+        let raw = self.sync_repo_input.read(cx).content().trim().to_string();
+        let repository = match crate::sync::validate_repository(&raw) {
+            Ok(repository) => repository,
+            Err(error) => {
+                self.sync_error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let token = self.sync_token_input.read(cx).content().trim().to_string();
+        if token.is_empty() && !config::has_sync_token(&repository) {
+            self.sync_error =
+                Some(tr!("请输入 GitHub token。", "Enter a GitHub token.").to_string());
+            cx.notify();
+            return;
+        }
+        if !token.is_empty()
+            && let Err(error) = config::save_sync_token(&repository, &token)
+        {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+
+        let mut settings = self.sync_config.clone();
+        settings.repository = repository.clone();
+        if let Some(enable) = enable {
+            settings.enabled = enable;
+        }
+        if settings.interval_minutes == 0 {
+            settings.interval_minutes = 15;
+        }
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+
+        self.sync_config = settings;
+        self.sync_repo_input
+            .update(cx, |input, cx| input.replace_content(repository, cx));
+        self.sync_token_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(tr!(
+                "已保存（留空保持不变）",
+                "Token saved (leave blank to keep)"
+            ));
+        });
+        self.sync_token_saved = true;
+        self.sync_error = None;
+        if sync_now {
+            self.start_sync(true, cx);
+        } else {
+            self.sync_status = Some(
+                if self.sync_config.enabled {
+                    tr!("自动同步已开启", "Automatic sync is on")
+                } else {
+                    tr!("设置已保存", "Settings saved")
+                }
+                .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn toggle_sync_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            if self.sync_config.repository.trim().is_empty() {
+                self.sync_error = Some(
+                    tr!(
+                        "请先填写仓库链接和 token，再开启自动同步。",
+                        "Enter a repository and token before enabling automatic sync."
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if !config::has_sync_token(&self.sync_config.repository) {
+                self.sync_error =
+                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
+                cx.notify();
+                return;
+            }
+        }
+        let mut settings = self.sync_config.clone();
+        settings.enabled = enabled;
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_config = settings;
+        self.sync_error = None;
+        if enabled {
+            self.start_sync(false, cx);
+        } else {
+            self.sync_status = Some(tr!("自动同步已关闭", "Automatic sync is off").to_string());
+            cx.notify();
+        }
+    }
+
+    fn set_sync_interval(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        let mut settings = self.sync_config.clone();
+        settings.interval_minutes = minutes.max(1);
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_config = settings;
+        self.sync_error = None;
+        cx.notify();
+    }
+
+    fn clear_sync_token(&mut self, cx: &mut Context<Self>) {
+        let repository = self.sync_config.repository.clone();
+        if let Err(error) = config::clear_sync_token(&repository) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_token_saved = false;
+        self.sync_token_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(tr!("GitHub token", "GitHub token"));
+        });
+        let mut settings = self.sync_config.clone();
+        settings.enabled = false;
+        if let Err(error) = config::save_sync(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        self.sync_config = settings;
+        self.sync_error = None;
+        self.sync_status = Some(
+            tr!(
+                "已清除 token，自动同步已关闭",
+                "Token cleared; automatic sync is off"
+            )
+            .to_string(),
+        );
+        cx.notify();
+    }
+
+    fn start_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.sync_busy {
+            if manual {
+                self.set_status(tr!("同步正在进行…", "Sync is already running…"), cx);
+            }
+            return;
+        }
+        let repository = self.sync_config.repository.clone();
+        if repository.trim().is_empty() {
+            self.sync_error = Some(
+                tr!(
+                    "请先填写 GitHub 仓库链接。",
+                    "Enter a GitHub repository URL."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let token = match config::sync_token(&repository) {
+            Ok(Some(token)) if !token.trim().is_empty() => token,
+            Ok(_) => {
+                self.sync_error =
+                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.sync_error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let root = self.library_root.clone();
+        self.sync_busy = true;
+        self.sync_error = None;
+        self.sync_status = Some(tr!("正在同步…", "Syncing…").to_string());
+        self.sync_last_attempt = unix_now();
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        let generation = self.sync_generation;
+        if manual {
+            self.set_status(tr!("正在同步…", "Syncing…"), cx);
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::sync::sync_workspace(&root, &repository, &token) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sync_generation != generation {
+                    return;
+                }
+                this.sync_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        this.sync_error = None;
+                        this.sync_last_success = Some(unix_now());
+                        this.sync_status = Some(outcome.message.clone());
+                        if outcome.pulled {
+                            if let Err(error) =
+                                library_db::reconcile_folder_index(&this.library_root)
+                            {
+                                this.notice = Some(data::Notice::new(
+                                    format!("同步后重建条目索引失败：{error}"),
+                                    format!(
+                                        "Could not rebuild the entry index after sync: {error}"
+                                    ),
+                                ));
+                            }
+                            this.reload_silent(cx);
+                        }
+                        if manual {
+                            this.set_status(
+                                format!(
+                                    "{}{}",
+                                    tr!("同步完成：", "Sync finished: "),
+                                    outcome.message
+                                ),
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        this.sync_error = Some(message.clone());
+                        this.sync_status = None;
+                        if manual {
+                            this.set_status(
+                                format!("{}{}", tr!("同步失败：", "Sync failed: "), message),
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn create_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.onboarding_input.read(cx).content().trim().to_string();
         if raw.is_empty() {
@@ -1927,7 +2962,7 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let root = PathBuf::from(raw);
+        let root = config::normalize_library_root(&PathBuf::from(raw));
         match crate::data::library_db::ensure_library(&root) {
             Ok(library) => {
                 if let Err(error) = config::save_library_root(&root) {
@@ -1941,6 +2976,8 @@ impl OpenLiterature {
                 self.notice = None;
                 self.library = library;
                 self.library_root = root;
+                ensure_default_templates(&self.library_root);
+                self.reload_workspace_preferences(cx);
                 self.template_rename = None;
                 self.prompt_edit = None;
                 self.tree_dirty = true;
@@ -1948,6 +2985,13 @@ impl OpenLiterature {
                 self.onboarding_error = None;
                 self.query.clear();
                 self.filter = ViewFilter::All;
+                self.expanded_dirs.clear();
+                self.expanded_dirs.insert(self.library_root.clone());
+                let items = self.library_root.join("items");
+                if items.is_dir() {
+                    self.expanded_dirs.insert(items.clone());
+                }
+                self.selected_dir = items;
                 self.refilter(cx);
                 let handle = self.search_input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
@@ -2341,17 +3385,21 @@ impl OpenLiterature {
         let title = self.new_item_input.read(cx).content().trim().to_string();
         if title.is_empty() {
             self.new_item_error =
-                Some(tr!("请输入文献标题。", "Enter a title for the paper.").to_string());
+                Some(tr!("请输入条目标题。", "Enter a title for the entry.").to_string());
             cx.notify();
             return;
         }
         let root = self.library_root.clone();
-        let result = data::library_db::create_manual_item(&root, &title);
+        let parent = self.creation_parent();
+        let result = data::library_db::create_manual_item_in(&root, &parent, &title);
         match result {
             Ok((key, _folder)) => {
-                let loaded = data::load(Some(&self.library_root), false);
+                let loaded = data::load(&self.library_root);
                 self.library = loaded.library;
                 self.notice = loaded.notice;
+                self.tree_dirty = true;
+                self.expanded_dirs.insert(parent.clone());
+                self.selected_dir = parent;
                 self.new_item_open = false;
                 self.new_item_error = None;
                 self.new_item_input
@@ -2388,26 +3436,11 @@ impl OpenLiterature {
         }
     }
 
-    fn open_fs_dialog(&mut self, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let parent = if self.selected_dir.is_dir() {
-            self.selected_dir.clone()
-        } else {
-            self.library_root.clone()
-        };
-        let input = cx.new(|cx| {
-            TextInput::with_content(
-                if directory {
-                    tr!("文件夹名称", "Folder name")
-                } else {
-                    tr!("文件名（如 notes.md）", "File name (e.g. notes.md)")
-                },
-                "",
-                cx,
-            )
-        });
+    fn open_fs_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.creation_parent();
+        let input = cx.new(|cx| TextInput::with_content(tr!("文件夹名称", "Folder name"), "", cx));
         let focus = input.read(cx).focus_handle(cx);
         self.fs_dialog = Some(FsDialog {
-            directory,
             parent,
             input,
             error: None,
@@ -2430,7 +3463,6 @@ impl OpenLiterature {
         };
         let name = dialog.input.read(cx).content().trim().to_string();
         let parent = dialog.parent.clone();
-        let directory = dialog.directory;
         if name.is_empty() {
             dialog.error = Some(tr!("请输入名称。", "Enter a name.").to_string());
             cx.notify();
@@ -2462,21 +3494,12 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let result = if directory {
-            fs::create_dir_all(&target)
-        } else {
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map(|_| ())
-        };
+        let result = fs::create_dir_all(&target);
         match result {
             Ok(()) => {
                 self.expanded_dirs.insert(parent.clone());
+                self.tree_dirty = true;
+                self.selected_dir = target.clone();
                 self.fs_dialog = None;
                 let focus = self.search_input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
@@ -2550,11 +3573,7 @@ impl OpenLiterature {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let loaded = if self.startup.demo {
-            data::load(None, true)
-        } else {
-            data::load(Some(&self.library_root), false)
-        };
+        let loaded = data::load(&self.library_root);
         self.library = loaded.library;
         self.notice = loaded.notice;
         self.tree_dirty = true;
@@ -2599,11 +3618,7 @@ impl OpenLiterature {
     /// Refresh the in-memory library after an agent mutation without replacing
     /// the status line the agent is using for progress.
     fn reload_silent(&mut self, cx: &mut Context<Self>) {
-        let loaded = if self.startup.demo {
-            data::load(None, true)
-        } else {
-            data::load(Some(&self.library_root), false)
-        };
+        let loaded = data::load(&self.library_root);
         self.library = loaded.library;
         self.notice = loaded.notice;
         self.tree_dirty = true;
@@ -2732,17 +3747,12 @@ impl OpenLiterature {
         let placeholder = field_label(field);
         let weak = cx.weak_entity();
         let submit = weak.clone();
-        let cancel = weak.clone();
         let input = if field == EditField::Tags {
             let add = weak.clone();
-            let cancel = cancel.clone();
             let input = cx.new(|cx| {
                 TextInput::with_content(tr!("输入标签后回车", "Type a tag and press Enter"), "", cx)
                     .on_submit(move |_, app| {
                         let _ = add.update(app, |this, cx| this.add_tag_from_input(cx));
-                    })
-                    .on_cancel(move |_, app| {
-                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
                     })
             });
             FieldInput::Tags {
@@ -2754,13 +3764,9 @@ impl OpenLiterature {
             FieldInput::Multi(cx.new(|cx| TextareaState::new(window, cx).default_value(value)))
         } else {
             FieldInput::Single(cx.new(|cx| {
-                TextInput::with_content(placeholder, &value, cx)
-                    .on_submit(move |_, app| {
-                        let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
-                    })
-                    .on_cancel(move |_, app| {
-                        let _ = cancel.update(app, |this, cx| this.cancel_field_edit(cx));
-                    })
+                TextInput::with_content(placeholder, &value, cx).on_submit(move |_, app| {
+                    let _ = submit.update(app, |this, cx| this.submit_field_edit(cx));
+                })
             }))
         };
         let focus = match &input {
@@ -2828,6 +3834,30 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Leaving the editor saves it, matching the check button. A tag that was
+    /// typed but not confirmed with Enter is kept as part of the edit.
+    fn submit_field_edit_on_blur(&mut self, cx: &mut Context<Self>) {
+        let pending_tag = self.field_editor.as_ref().and_then(|editor| {
+            let FieldInput::Tags { input, .. } = &editor.input else {
+                return None;
+            };
+            let text = input.read(cx).content().trim().to_string();
+            (!text.is_empty()).then(|| (input.clone(), text))
+        });
+        if let Some((input, text)) = pending_tag {
+            if let Some(FieldEditor {
+                input: FieldInput::Tags { tags, .. },
+                ..
+            }) = &mut self.field_editor
+                && !tags.iter().any(|tag| tag == &text)
+            {
+                tags.push(text);
+            }
+            input.update(cx, |input, cx| input.replace_content("", cx));
+        }
+        self.submit_field_edit(cx);
+    }
+
     fn submit_field_edit(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.field_editor.take() else {
             return;
@@ -2841,7 +3871,8 @@ impl OpenLiterature {
         else {
             return;
         };
-        let mut fields = library_db::ItemFields::from_item(&item);
+        let current = library_db::ItemFields::from_item(&item);
+        let mut fields = current.clone();
         match &editor.input {
             FieldInput::Single(input) => {
                 let value = input.read(cx).content().to_string();
@@ -2854,6 +3885,10 @@ impl OpenLiterature {
             FieldInput::Tags { tags, .. } => {
                 fields.tags = tags.clone();
             }
+        }
+        if fields == current {
+            cx.notify();
+            return;
         }
         self.save_item_fields(editor.item_id, fields, cx);
     }
@@ -3041,6 +4076,17 @@ impl OpenLiterature {
         let Some(pending) = self.pending_delete.take() else {
             return;
         };
+        // Deleting a regular folder also removes every entry nested in it.
+        let nested_item_ids = if pending.is_dir && pending.item_id.is_none() {
+            self.library
+                .items
+                .iter()
+                .filter(|item| item.folder.starts_with(&pending.path))
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let result = if let (Some(item_id), Some(key)) = (pending.item_id, &pending.item_key) {
             library_db::remove_item(&self.library_root, item_id, key)
         } else if pending.is_dir {
@@ -3064,7 +4110,17 @@ impl OpenLiterature {
                 let _ = library_db::remove_file_record(&self.library_root, key, &relative);
             }
         }
+        // Deleting a regular folder also deletes every entry folder nested in
+        // it. Rebuild the index so the overview drops those entries too.
+        if pending.item_id.is_none() && pending.is_dir {
+            if let Err(error) = library_db::reconcile_folder_index(&self.library_root) {
+                self.set_status(format!("{error:#}"), cx);
+            }
+        }
         if let Some(item_id) = pending.item_id {
+            self.close_tabs_for_item(item_id, cx);
+        }
+        for item_id in nested_item_ids {
             self.close_tabs_for_item(item_id, cx);
         }
         self.close_tabs_for_path(&pending.path, cx);
@@ -3108,6 +4164,70 @@ impl OpenLiterature {
         }
     }
 
+    /// Entries are leaves: create new entries/folders in the selected regular
+    /// folder, but never inside an entry folder or one of its attachments.
+    fn creation_parent(&self) -> PathBuf {
+        let items = self.library_root.join("items");
+        let candidate = if self.selected_dir.is_dir() {
+            self.selected_dir.clone()
+        } else {
+            items.clone()
+        };
+        if !candidate.starts_with(&items) {
+            return items;
+        }
+        let mut cursor = Some(candidate.as_path());
+        while let Some(path) = cursor {
+            if path == items {
+                return items;
+            }
+            if path.join("metadata.json").is_file() {
+                return path
+                    .parent()
+                    .filter(|parent| parent.starts_with(&items))
+                    .unwrap_or(&items)
+                    .to_path_buf();
+            }
+            cursor = path.parent();
+        }
+        candidate
+    }
+
+    fn target_inside_entry(&self, target: &Path) -> bool {
+        let items = self.library_root.join("items");
+        let mut cursor = Some(target);
+        while let Some(path) = cursor {
+            if path == items || !path.starts_with(&items) {
+                return false;
+            }
+            if path.join("metadata.json").is_file() {
+                return true;
+            }
+            cursor = path.parent();
+        }
+        false
+    }
+
+    fn detach_file_record(&self, path: &Path) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .filter(|item| path.starts_with(&item.folder))
+            .max_by_key(|item| item.folder.as_os_str().len())
+        else {
+            return;
+        };
+        let Ok(relative) = path.strip_prefix(&item.folder) else {
+            return;
+        };
+        let _ = library_db::remove_file_record(
+            &self.library_root,
+            &item.key,
+            &relative.to_string_lossy(),
+        );
+    }
+
     fn start_inline_create(
         &mut self,
         kind: InlineKind,
@@ -3116,38 +4236,15 @@ impl OpenLiterature {
     ) {
         self.template_rename = None;
         let parent = match kind {
-            InlineKind::NewItem => {
-                let items = self.library_root.join("items");
-                let _ = fs::create_dir_all(&items);
-                items
-            }
-            InlineKind::NewFolder | InlineKind::NewFile => {
-                if self.selected_dir.is_dir() {
-                    self.selected_dir.clone()
-                } else {
-                    self.library_root.clone()
-                }
-            }
+            InlineKind::NewItem | InlineKind::NewFolder => self.creation_parent(),
             InlineKind::Rename => return,
         };
         let placeholder = match kind {
-            InlineKind::NewItem => tr!("文献标题", "Paper title"),
+            InlineKind::NewItem => tr!("条目标题", "Entry title"),
             InlineKind::NewFolder => tr!("文件夹名称", "Folder name"),
-            InlineKind::NewFile => tr!("文件名（如 notes.md）", "File name (e.g. notes.md)"),
             InlineKind::Rename => tr!("新名称", "New name"),
         };
-        let weak = cx.weak_entity();
-        let submit = weak.clone();
-        let cancel = weak.clone();
-        let input = cx.new(|cx| {
-            TextInput::new(placeholder, cx)
-                .on_submit(move |_, app| {
-                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
-                })
-                .on_cancel(move |_, app| {
-                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
-                })
-        });
+        let input = cx.new(|cx| TextInput::new(placeholder, cx));
         let focus = input.read(cx).focus_handle(cx);
         self.expanded_dirs.insert(parent.clone());
         self.inline_edit = Some(InlineEdit {
@@ -3172,18 +4269,7 @@ impl OpenLiterature {
             .and_then(|name| name.to_str())
             .unwrap_or("")
             .to_string();
-        let weak = cx.weak_entity();
-        let submit = weak.clone();
-        let cancel = weak.clone();
-        let input = cx.new(|cx| {
-            TextInput::with_content(tr!("新名称", "New name"), &name, cx)
-                .on_submit(move |_, app| {
-                    let _ = submit.update(app, |this, cx| this.commit_inline_edit(cx));
-                })
-                .on_cancel(move |_, app| {
-                    let _ = cancel.update(app, |this, cx| this.cancel_inline_edit(cx));
-                })
-        });
+        let input = cx.new(|cx| TextInput::with_content(tr!("新名称", "New name"), &name, cx));
         let focus = input.read(cx).focus_handle(cx);
         self.expanded_dirs.insert(parent.clone());
         self.inline_edit = Some(InlineEdit {
@@ -3200,8 +4286,28 @@ impl OpenLiterature {
 
     fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
         self.inline_edit = None;
-        self.tree_dirty = true;
+        // Rebuild immediately so the uniform list never sees a stale inline
+        // row (which has zero height once the editor is gone) as its first item.
+        self.rebuild_tree_rows();
+        self.tree_dirty = false;
         cx.notify();
+    }
+
+    /// Losing mouse focus commits the inline name, matching the check button.
+    /// An empty name has nothing to save, so it quietly exits instead.
+    fn commit_inline_edit_on_blur(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .inline_edit
+            .as_ref()
+            .map(|edit| edit.input.read(cx).content().trim().to_string())
+        else {
+            return;
+        };
+        if name.is_empty() {
+            self.cancel_inline_edit(cx);
+        } else {
+            self.commit_inline_edit(cx);
+        }
     }
 
     fn start_template_rename(
@@ -3447,37 +4553,46 @@ impl OpenLiterature {
                 );
                 return;
             }
-            let is_item = old_path.join("metadata.json").is_file();
-            let old_key = old_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-                .to_string();
-            let new_key = new_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-                .to_string();
-            if let Err(error) = fs::rename(&old_path, &new_path) {
-                self.set_status(format!("{error}"), cx);
-                return;
+            let is_dir = old_path.is_dir();
+            if !is_dir {
+                let file_name = old_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if matches!(file_name, "notes.md" | "metadata.json") {
+                    self.set_status(
+                        tr!(
+                            "notes.md 与 metadata.json 由条目管理，不能重命名。",
+                            "notes.md and metadata.json are managed by the entry and cannot be renamed."
+                        ),
+                        cx,
+                    );
+                    return;
+                }
             }
-            if is_item {
-                let _ = library_db::rename_item_key(&self.library_root, &old_key, &new_key);
-                self.close_tabs_for_path(&old_path, cx);
-                self.reload(cx);
-                if let Some(item) = self
-                    .library
-                    .items
-                    .iter()
-                    .find(|item| item.folder == new_path)
-                    .map(|item| item.id)
+            self.close_tabs_for_path(&old_path, cx);
+            if is_dir {
+                if let Err(error) = library_db::move_tree(&self.library_root, &old_path, &new_path)
                 {
-                    self.selected = Some(item);
+                    self.set_status(format!("{error:#}"), cx);
+                    return;
                 }
             } else {
-                self.close_tabs_for_path(&old_path, cx);
-                self.reload(cx);
+                if let Err(error) = fs::rename(&old_path, &new_path) {
+                    self.set_status(format!("{error}"), cx);
+                    return;
+                }
+                self.detach_file_record(&old_path);
+            }
+            self.reload(cx);
+            if let Some(item) = self
+                .library
+                .items
+                .iter()
+                .find(|item| item.folder == new_path)
+                .map(|item| item.id)
+            {
+                self.selected = Some(item);
             }
             if self.selected_dir == old_path || self.selected_dir.starts_with(&old_path) {
                 self.selected_dir = new_path.clone();
@@ -3500,30 +4615,12 @@ impl OpenLiterature {
         }
         let result = match kind {
             InlineKind::NewItem => {
-                library_db::create_manual_item(&self.library_root, &name).map(|(_, folder)| folder)
+                library_db::create_manual_item_in(&self.library_root, &parent, &name)
+                    .map(|(_, folder)| folder)
             }
             InlineKind::NewFolder => fs::create_dir_all(&target)
                 .map(|_| target.clone())
                 .map_err(|error| anyhow::anyhow!("{error}")),
-            InlineKind::NewFile => {
-                let open = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target);
-                match open {
-                    Ok(_) => {
-                        if target
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                        {
-                            let _ = fs::write(&target, format!("# {}\n\n", name));
-                        }
-                        Ok(target.clone())
-                    }
-                    Err(error) => Err(anyhow::anyhow!("{error}")),
-                }
-            }
             InlineKind::Rename => unreachable!(),
         };
 
@@ -3595,42 +4692,87 @@ impl OpenLiterature {
         if source == target || target.starts_with(&source) {
             return;
         }
-        if source.join("metadata.json").is_file() {
-            self.set_status(
-                tr!(
-                    "条目文件夹不能移动，请在条目页中管理文件。",
-                    "Item folders cannot be moved; manage their files from the item page."
-                ),
-                cx,
-            );
-            return;
-        }
         let Some(name) = source.file_name().map(ToOwned::to_owned) else {
             return;
         };
-        let destination = target.join(name);
+        let destination = target.join(&name);
+        if destination == source {
+            return;
+        }
         if destination.exists() {
             self.set_status(
                 tr!(
-                    "目标位置已有同名文件。",
-                    "A file with this name already exists there."
+                    "目标位置已有同名文件或文件夹。",
+                    "A file or folder with this name already exists there."
                 ),
                 cx,
             );
             return;
         }
-        match fs::rename(&source, &destination) {
-            Ok(()) => {
-                self.close_tabs_for_path(&source, cx);
-                self.selected_dir = target.clone();
-                self.expanded_dirs.insert(target);
-                self.reload(cx);
-                self.set_status(tr!("已移动", "Moved"), cx);
+
+        let is_dir = source.is_dir();
+        if is_dir {
+            // Entries are leaves. Users can organise entries into regular
+            // folders, but may not put a folder inside an entry or its files.
+            if self.target_inside_entry(&target) {
+                self.set_status(
+                    tr!(
+                        "条目是最小单位，不能把文件夹放入条目中。",
+                        "Entries are leaves; folders cannot be placed inside an entry."
+                    ),
+                    cx,
+                );
+                return;
             }
-            Err(error) => {
-                self.set_status(format!("{error}"), cx);
+        } else {
+            let file_name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if matches!(file_name, "notes.md" | "metadata.json") {
+                self.set_status(
+                    tr!(
+                        "notes.md 与 metadata.json 由条目管理，不能移动。",
+                        "notes.md and metadata.json are managed by the entry and cannot be moved."
+                    ),
+                    cx,
+                );
+                return;
             }
         }
+
+        // Close note/PDF tabs before renaming so Windows releases its file
+        // handles. The move keeps the item itself selected by id.
+        self.close_tabs_for_path(&source, cx);
+        let result = if is_dir {
+            library_db::move_tree(&self.library_root, &source, &destination)
+        } else {
+            fs::rename(&source, &destination).map_err(anyhow::Error::from)
+        };
+        if let Err(error) = result {
+            self.set_status(format!("{error:#}"), cx);
+            return;
+        }
+        if !is_dir {
+            self.detach_file_record(&source);
+        }
+        if self.tree_selection.remove(&source) {
+            self.tree_selection.insert(destination.clone());
+        }
+        if self.tree_anchor.as_ref() == Some(&source) {
+            self.tree_anchor = Some(destination.clone());
+        }
+        self.selected_dir = target.clone();
+        self.expanded_dirs.insert(target);
+        self.reload(cx);
+        self.set_status(
+            if i18n::is_zh() {
+                format!("已移动到 {}", name.to_string_lossy())
+            } else {
+                format!("Moved {}", name.to_string_lossy())
+            },
+            cx,
+        );
     }
 
     fn quick_add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -3748,21 +4890,21 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        let path = PathBuf::from(raw);
+        let path = config::normalize_library_root(&PathBuf::from(raw));
         if let Err(error) = fs::create_dir_all(&path) {
             self.settings_path_error = Some(format!("{error}"));
             cx.notify();
             return;
         }
-        let loaded = data::load(Some(&path), false);
-        if !matches!(loaded.library.source, LibrarySource::Local { .. }) {
-            self.settings_path_error = Some(
-                tr!(
-                    "无法打开该文件夹作为书库。",
-                    "This folder could not be opened as a library."
-                )
-                .to_string(),
-            );
+        let loaded = data::load(&path);
+        if let Some(notice) = &loaded.notice {
+            self.settings_path_error = Some(notice.text().to_string());
+            cx.notify();
+            return;
+        }
+
+        if let Err(error) = config::prepare_workspace(&path) {
+            self.settings_path_error = Some(format!("{error:#}"));
             cx.notify();
             return;
         }
@@ -3771,18 +4913,14 @@ impl OpenLiterature {
         for id in ids {
             self.close_tab_inner(id, cx);
         }
-        if let Err(error) = config::save_library_root(&path) {
-            self.settings_path_error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
         self.library_root = path.clone();
         self.library = loaded.library;
+        ensure_default_templates(&self.library_root);
+        self.reload_workspace_preferences(cx);
         self.notice = loaded.notice;
         self.template_rename = None;
         self.prompt_edit = None;
         self.tree_dirty = true;
-        self.startup.demo = false;
         self.startup.library = None;
         self.startup.add = None;
         self.query.clear();
@@ -3837,6 +4975,9 @@ impl OpenLiterature {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.shortcut_recording = None;
+        self.shortcut_error = None;
+        self.shortcut_capture = None;
         if let Some(id) = self
             .tabs
             .iter()
@@ -3848,6 +4989,148 @@ impl OpenLiterature {
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    fn begin_shortcut_recording(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        self.shortcut_capture = None;
+        self.shortcut_recording = Some(action);
+        self.shortcut_error = None;
+        let view = cx.weak_entity();
+        self.shortcut_capture = Some(cx.intercept_keystrokes(move |event, _, cx| {
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let Some(action) = view.read(cx).shortcut_recording else {
+                return;
+            };
+            // Interceptors run before key bindings, so the shortcut being
+            // recorded cannot trigger its old action or any other action.
+            cx.stop_propagation();
+            view.update(cx, |this, cx| {
+                this.handle_shortcut_key(action, event.keystroke.clone(), cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_recording = None;
+        self.shortcut_error = None;
+        self.shortcut_capture = None;
+        cx.notify();
+    }
+
+    fn handle_shortcut_key(
+        &mut self,
+        action: ShortcutAction,
+        keystroke: Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        let os = cx.platform_info().os;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.cancel_shortcut_recording(cx);
+            return;
+        }
+        if keystroke.is_modifier_key() {
+            return;
+        }
+        let Some(combo) = ShortcutCombo::from_keystroke(&keystroke, os) else {
+            self.shortcut_error = Some(
+                tr!(
+                    "不支持该组合键；请使用 Ctrl/Cmd、Alt 或 Shift。",
+                    "That combination is not supported; use Ctrl/Cmd, Alt or Shift."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if !combo.modified() {
+            self.shortcut_error = Some(
+                tr!(
+                    "快捷键必须包含 Ctrl/Cmd、Alt 或 Shift。",
+                    "Shortcuts must include Ctrl/Cmd, Alt or Shift."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if !combo.has_command_modifier() {
+            self.shortcut_error = Some(
+                tr!(
+                    "快捷键需要 Ctrl/Cmd 或 Alt，不能只使用 Shift。",
+                    "Use Ctrl/Cmd or Alt as well; Shift alone is not enough."
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(conflict) = shortcut_conflict(action, &combo, &self.shortcuts.bindings, os) {
+            self.shortcut_error = Some(conflict);
+            cx.notify();
+            return;
+        }
+
+        let mut shortcuts = self.shortcuts.clone();
+        shortcuts
+            .bindings
+            .insert(action.id().to_string(), combo.to_config());
+        if let Err(error) = config::save_shortcuts(&shortcuts) {
+            self.shortcut_error = Some(format!("{}: {error}", tr!("保存失败", "Save failed")));
+            cx.notify();
+            return;
+        }
+        apply_shortcut_bindings(cx, &self.base_key_bindings, &shortcuts.bindings);
+        self.shortcuts = shortcuts;
+        self.shortcut_recording = None;
+        self.shortcut_error = None;
+        self.shortcut_capture = None;
+        self.set_status(
+            format!(
+                "{}: {}",
+                tr!("快捷键已更新", "Shortcut updated"),
+                combo.label(os)
+            ),
+            cx,
+        );
+    }
+
+    fn reset_shortcut(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        if !self.shortcuts.bindings.contains_key(action.id()) {
+            return;
+        }
+        let mut shortcuts = self.shortcuts.clone();
+        shortcuts.bindings.remove(action.id());
+        if let Err(error) = config::save_shortcuts(&shortcuts) {
+            self.set_status(format!("{}: {error}", tr!("保存失败", "Save failed")), cx);
+            return;
+        }
+        apply_shortcut_bindings(cx, &self.base_key_bindings, &shortcuts.bindings);
+        self.shortcuts = shortcuts;
+        self.set_status(
+            format!(
+                "{}: {}",
+                tr!("已恢复默认快捷键", "Shortcut reset"),
+                action.label()
+            ),
+            cx,
+        );
+    }
+
+    fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if self.shortcuts.bindings.is_empty() {
+            return;
+        }
+        let shortcuts = config::ShortcutConfig::default();
+        if let Err(error) = config::save_shortcuts(&shortcuts) {
+            self.set_status(format!("{}: {error}", tr!("保存失败", "Save failed")), cx);
+            return;
+        }
+        apply_shortcut_bindings(cx, &self.base_key_bindings, &shortcuts.bindings);
+        self.shortcuts = shortcuts;
+        self.set_status(tr!("已恢复全部默认快捷键", "All shortcuts reset"), cx);
     }
 
     fn copy_citation(&mut self, cx: &mut Context<Self>) {
@@ -3917,14 +5200,8 @@ impl OpenLiterature {
     }
 
     fn open_data_folder(&mut self, cx: &mut Context<Self>) {
-        let path = match &self.library.source {
-            LibrarySource::Local { data_dir, .. } => data_dir.clone(),
-            LibrarySource::Demo => {
-                let path = std::env::temp_dir().join("openliterature-demo");
-                let _ = std::fs::create_dir_all(&path);
-                path
-            }
-        };
+        let LibrarySource::Local { data_dir, .. } = &self.library.source;
+        let path = data_dir.clone();
         cx.open_with_system(&path);
         self.set_status(
             if i18n::is_zh() {
@@ -4245,8 +5522,19 @@ impl OpenLiterature {
     }
 
     fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+        // The editor owns Enter while it is open: inline naming commits, tags
+        // add the typed tag, and other fields save. Escape still cancels.
         if self.inline_edit.is_some() {
             self.commit_inline_edit(cx);
+            return;
+        }
+        if let Some(editor) = self.field_editor.as_ref() {
+            match editor.field {
+                EditField::Tags => self.add_tag_from_input(cx),
+                // The abstract textarea keeps Enter for new lines.
+                EditField::Abstract => {}
+                _ => self.submit_field_edit(cx),
+            }
             return;
         }
         if self.template_rename.is_some() {
@@ -4281,6 +5569,11 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        if self.tab_menu.is_some() {
+            self.tab_menu = None;
+            cx.notify();
+            return;
+        }
         if self.tag_menu.is_some() {
             self.tag_menu = None;
             cx.notify();
@@ -4297,8 +5590,11 @@ impl OpenLiterature {
             return;
         }
         if self.inline_edit.is_some() {
-            self.inline_edit = None;
-            cx.notify();
+            self.cancel_inline_edit(cx);
+            return;
+        }
+        if self.field_editor.is_some() {
+            self.cancel_field_edit(cx);
             return;
         }
         if self.template_rename.is_some() {
@@ -4405,9 +5701,8 @@ impl OpenLiterature {
             "file-text" => tr!("模板", "Templates"),
             "sparkles" => tr!("提示词", "Prompts"),
             "refresh" => tr!("刷新", "Refresh"),
-            "plus" => tr!("新建文献", "New item"),
+            "plus" => tr!("新建条目", "New entry"),
             "folder-plus" => tr!("新建文件夹", "New folder"),
-            "file-plus" => tr!("新建文件", "New file"),
             _ => tr!("按钮", "Button"),
         };
         div()
@@ -4673,14 +5968,32 @@ impl Render for OpenLiterature {
         if self.tag_menu.is_some() {
             root = root.child(self.render_tag_menu(cx));
         }
+        if self.tab_menu.is_some() {
+            root = root.child(self.render_tab_menu(cx));
+        }
         if self.column_resize.is_some() {
             root = root.child(self.render_column_resize_overlay(cx));
+        }
+        if self.shortcut_recording.is_some() {
+            root = root.child(self.render_shortcut_recorder(cx));
         }
         root.into_any_element()
     }
 }
 
 impl OpenLiterature {
+    fn shortcut_label(&self, action: ShortcutAction, os: OperatingSystem) -> String {
+        let config = self
+            .shortcuts
+            .bindings
+            .get(action.id())
+            .cloned()
+            .unwrap_or_else(|| action.primary_default().to_string());
+        ShortcutCombo::from_config(&config, os)
+            .map(|combo| combo.label(os))
+            .unwrap_or(config)
+    }
+
     fn breadcrumb_segments(&self, title: &str) -> Vec<Div> {
         let mut segments = Vec::new();
         let names: Vec<String> = match &self.filter {
@@ -4710,6 +6023,8 @@ impl OpenLiterature {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let search_shortcut =
+            self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -4736,18 +6051,31 @@ impl OpenLiterature {
                     .pl(brand_padding)
                     .pr(px(14.))
                     .child(
-                        gpui::img("branding/icon-256.png".to_string())
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .overflow_hidden(),
-                    )
-                    .child(
                         div()
-                            .text_size(px(13.))
-                            .line_height(px(16.))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child("OpenLiterature"),
+                            .id("titlebar-home")
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("打开主页", "Open home")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_home_tab(cx);
+                            }))
+                            .child(
+                                gpui::img("branding/icon-256.png".to_string())
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .overflow_hidden(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(16.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child("OpenLiterature"),
+                            ),
                     ),
             )
             .child(
@@ -4866,7 +6194,7 @@ impl OpenLiterature {
                             .min_w(px(0.))
                             .child(self.search_input.clone()),
                     )
-                    .child(ui::keycap("Ctrl F")),
+                    .child(ui::keycap(&search_shortcut)),
             )
             .child(
                 div()
@@ -4986,10 +6314,6 @@ impl OpenLiterature {
                 self.selected_dir = path;
                 self.start_inline_create(InlineKind::NewFolder, window, cx);
             }
-            TreeAction::NewFile => {
-                self.selected_dir = path;
-                self.start_inline_create(InlineKind::NewFile, window, cx);
-            }
             TreeAction::NewMarkdown => {
                 if let Some(item_id) = item_id {
                     self.create_item_note(item_id, window, cx);
@@ -5036,19 +6360,13 @@ impl OpenLiterature {
             entries.push((
                 TreeAction::NewItem,
                 "plus",
-                tr!("新建文献", "New paper"),
+                tr!("新建条目", "New entry"),
                 false,
             ));
             entries.push((
                 TreeAction::NewFolder,
                 "folder-plus",
                 tr!("新建文件夹", "New folder"),
-                false,
-            ));
-            entries.push((
-                TreeAction::NewFile,
-                "file-plus",
-                tr!("新建文件", "New file"),
                 false,
             ));
         }
@@ -5485,6 +6803,192 @@ impl OpenLiterature {
             .child(panel)
     }
 
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.tab_menu else {
+            return div();
+        };
+        let position = menu.position;
+        let tab_id = menu.tab_id;
+        let tab = self.tabs.iter().find(|tab| tab.id == tab_id);
+        let title = tab
+            .map(|tab| self.tab_title(tab))
+            .unwrap_or_else(|| tr!("标签页", "Tab").to_string());
+        let has_tab = tab.is_some();
+        let can_close = has_tab;
+        let has_others = has_tab && self.tabs.len() > 1;
+        let has_tabs = !self.tabs.is_empty();
+
+        let mut panel = div()
+            .id("tab-menu")
+            .occlude()
+            .absolute()
+            .left(position.x)
+            .top(position.y + px(4.))
+            .w(px(220.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("file-text", 11., theme::colors().accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(title),
+                    ),
+            )
+            .child(ui::divider());
+
+        let mut close = div()
+            .id("tab-menu-close")
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .child(ui::icon(
+                "x",
+                11.,
+                if can_close {
+                    theme::colors().muted
+                } else {
+                    theme::colors().faint
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if can_close {
+                        theme::colors().text
+                    } else {
+                        theme::colors().faint
+                    }))
+                    .child(tr!("关闭", "Close")),
+            );
+        if can_close {
+            close = close
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.tab_menu = None;
+                    this.close_tab(tab_id, window, cx);
+                }));
+        }
+        panel = panel.child(close);
+
+        let mut close_others = div()
+            .id("tab-menu-close-others")
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .child(ui::icon(
+                "panel-left",
+                11.,
+                if has_others {
+                    theme::colors().muted
+                } else {
+                    theme::colors().faint
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if has_others {
+                        theme::colors().text
+                    } else {
+                        theme::colors().faint
+                    }))
+                    .child(tr!("关闭其他所有标签", "Close other tabs")),
+            );
+        if has_others {
+            close_others = close_others
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_other_tabs(tab_id, cx);
+                }));
+        }
+        panel = panel.child(close_others).child(ui::divider());
+
+        let mut close_all = div()
+            .id("tab-menu-close-all")
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .child(ui::icon(
+                "trash",
+                11.,
+                if has_tabs {
+                    theme::colors().red
+                } else {
+                    theme::colors().faint
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if has_tabs {
+                        theme::colors().red
+                    } else {
+                        theme::colors().faint
+                    }))
+                    .child(tr!("关闭所有标签", "Close all tabs")),
+            );
+        if has_tabs {
+            close_all = close_all
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_all_tabs(window, cx);
+                }));
+        }
+        panel = panel.child(close_all);
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("tab-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
     fn render_column_resize_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(resize) = &self.column_resize else {
             return div().into_any_element();
@@ -5600,7 +7104,8 @@ impl OpenLiterature {
         }
 
         let mut header = div()
-            .h(px(36.))
+            // Keep the divider level with the workspace tab bar's bottom edge.
+            .h(theme::TAB_BAR_H)
             .flex()
             .items_center()
             .justify_between()
@@ -5624,13 +7129,6 @@ impl OpenLiterature {
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
             ))
-            .child(self.icon_button(
-                "sidebar-new-file",
-                "file-plus",
-                false,
-                cx,
-                |this, _, window, cx| this.start_inline_create(InlineKind::NewFile, window, cx),
-            ))
             .child(
                 self.icon_button("sidebar-refresh", "refresh", false, cx, |this, _, _, cx| {
                     this.reload(cx)
@@ -5638,12 +7136,9 @@ impl OpenLiterature {
             );
         header = header.child(actions);
 
-        let items_dir = self.library_root.join("items");
-        let tree_root = if items_dir.is_dir() {
-            items_dir
-        } else {
-            self.library_root.clone()
-        };
+        let tree_root = self.library_root.join("items");
+        // Only the row under the pointer highlights; the container stays
+        // neutral so the whole sidebar never turns into one drop target.
         let mut tree = div()
             .id("sidebar-tree-scroll")
             .flex()
@@ -5651,7 +7146,6 @@ impl OpenLiterature {
             .flex_1()
             .min_h(px(0.))
             .p(px(6.))
-            .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
             .on_drop(cx.listener({
                 let target = tree_root.clone();
                 move |this, drag: &TreeDrag, _, cx| {
@@ -5773,7 +7267,6 @@ impl OpenLiterature {
         let icon = match edit.kind {
             InlineKind::NewItem => "plus",
             InlineKind::NewFolder => "folder-plus",
-            InlineKind::NewFile => "file-plus",
             InlineKind::Rename => {
                 if edit.path.as_ref().is_some_and(|path| path.is_dir()) {
                     "folder"
@@ -5782,9 +7275,8 @@ impl OpenLiterature {
                 }
             }
         };
-        // Buttons live inside a fixed-width box so a long name can never push
-        // them outside the sidebar or underneath the input text.
-        let box_width = 160.;
+        // The row itself becomes the editor, like Obsidian's inline rename.
+        // Enter or losing focus commits; Escape cancels.
         div()
             .id("tree-inline-row")
             .h(px(25.))
@@ -5795,6 +7287,9 @@ impl OpenLiterature {
             .pl(px(6. + depth as f32 * 12.))
             .pr(px(6.))
             .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.commit_inline_edit_on_blur(cx);
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
                     "enter" => {
@@ -5811,75 +7306,29 @@ impl OpenLiterature {
             .child(ui::icon(icon, 12., theme::colors().accent))
             .child(
                 div()
-                    .relative()
                     .h(px(22.))
-                    .w(px(box_width))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w(px(0.))
                     .overflow_hidden()
                     .rounded_sm()
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(6.))
-                            .right(px(46.))
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .child(input),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(2.))
-                            .top(px(1.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("tree-inline-confirm")
-                                    .size(px(20.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.commit_inline_edit(cx);
-                                    }))
-                                    .child(ui::icon("check", 10., theme::colors().accent)),
-                            )
-                            .child(
-                                div()
-                                    .id("tree-inline-cancel")
-                                    .size(px(20.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_inline_edit(cx);
-                                    }))
-                                    .child(ui::icon("x", 9., theme::colors().faint)),
-                            ),
-                    ),
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .child(input),
             )
             .into_any_element()
     }
 
     fn visible_tree_entries(&self) -> Vec<PathBuf> {
         let mut entries = Vec::new();
-        collect_visible_entries(&self.library_root, &self.expanded_dirs, &mut entries);
+        collect_visible_entries(
+            &self.library_root.join("items"),
+            &self.expanded_dirs,
+            &mut entries,
+        );
         entries
     }
 
@@ -5945,12 +7394,7 @@ impl OpenLiterature {
     }
 
     fn rebuild_tree_rows(&mut self) {
-        let items_dir = self.library_root.join("items");
-        let tree_root = if items_dir.is_dir() {
-            items_dir
-        } else {
-            self.library_root.clone()
-        };
+        let tree_root = self.library_root.join("items");
         let item_map = self
             .library
             .items
@@ -5965,7 +7409,7 @@ impl OpenLiterature {
         {
             rows.push(TreeRow::InlineCreate { depth: 0 });
         }
-        self.collect_tree_rows(&self.library_root, 0, &item_map, &mut rows);
+        self.collect_tree_rows(&tree_root, 0, &item_map, &mut rows);
         self.tree_rows = rows;
         self.tree_dirty = false;
     }
@@ -6020,23 +7464,6 @@ impl OpenLiterature {
         });
 
         for child in children {
-            if dir == self.library_root
-                && child.is_dir()
-                && child
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("items"))
-            {
-                self.collect_tree_rows(&child, depth, item_map, rows);
-                continue;
-            }
-            if dir == self.library_root
-                && child.is_dir()
-                && child.file_name().is_some_and(|name| {
-                    name.eq_ignore_ascii_case("templates") || name.eq_ignore_ascii_case("prompts")
-                })
-            {
-                continue;
-            }
             let is_dir = child.is_dir();
             let is_item = is_dir && child.join("metadata.json").is_file();
             let item = item_map
@@ -6173,63 +7600,30 @@ impl OpenLiterature {
                 }
             }));
 
+        let drag_path = entry.path.clone();
+        let drag_label = entry.display_name.clone();
+        row = row.on_drag(TreeDrag { path: drag_path }, move |_drag, _, _, cx| {
+            let label = drag_label.clone();
+            cx.new(move |_| TreeDragChip { label })
+        });
         if is_dir {
-            if !is_item {
-                let drag_path = entry.path.clone();
-                row = row
-                    .drag_over::<TreeDrag>(|style, _, _, _| {
-                        style.bg(rgb(theme::colors().selection))
-                    })
-                    .on_drop(cx.listener({
-                        let target = entry.path.clone();
-                        move |this, drag: &TreeDrag, _, cx| {
-                            cx.stop_propagation();
-                            this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                        }
-                    }))
-                    .on_drag(
-                        TreeDrag {
-                            path: drag_path.clone(),
-                        },
-                        move |drag, _, _, cx| {
-                            let label = drag
-                                .path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("folder")
-                                .to_string();
-                            cx.new(|_| TreeDragChip { label })
-                        },
-                    );
-            } else {
-                row = row
-                    .drag_over::<TreeDrag>(|style, _, _, _| {
-                        style.bg(rgb(theme::colors().selection))
-                    })
-                    .on_drop(cx.listener({
-                        let target = entry.path.clone();
-                        move |this, drag: &TreeDrag, _, cx| {
-                            cx.stop_propagation();
-                            this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                        }
-                    }));
-            }
-        } else {
-            let drag_path = entry.path.clone();
-            row = row.on_drag(
-                TreeDrag {
-                    path: drag_path.clone(),
-                },
-                move |drag, _, _, cx| {
-                    let label = drag
-                        .path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("file")
-                        .to_string();
-                    cx.new(|_| TreeDragChip { label })
-                },
-            );
+            let target = entry.path.clone();
+            row = row
+                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }));
+        } else if let Some(parent) = entry.path.parent() {
+            // Dropping on a file means "move into its parent folder", matching
+            // file-manager behaviour instead of falling through to the root.
+            let target = parent.to_path_buf();
+            row = row
+                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }));
         }
 
         for _ in 0..entry.depth {
@@ -6368,7 +7762,9 @@ impl OpenLiterature {
                 .h_full()
                 .child(pdf)
                 .into_any_element(),
-            _ => self.render_home_page(cx).into_any_element(),
+            // Closing every tab leaves the workspace intentionally blank. The
+            // home page is a normal tab and is only shown while it is open.
+            _ => div().into_any_element(),
         };
         workspace.child(
             div()
@@ -6446,7 +7842,21 @@ impl OpenLiterature {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
+                            this.tab_menu = None;
                             this.close_tab(tab_id, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.tab_menu = Some(TabMenu {
+                                position: event.position,
+                                tab_id,
+                            });
+                            this.columns_menu = None;
+                            this.tag_menu = None;
+                            this.tree_menu = None;
+                            cx.notify();
                         }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6522,22 +7932,7 @@ impl OpenLiterature {
                     }),
             );
         }
-        bar = bar.child(strip).child(
-            div()
-                .id("workspace-home-tab")
-                .size(px(26.))
-                .mr(px(8.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .tooltip(ui::tooltip(tr!("新建标签页", "New tab")))
-                .on_click(cx.listener(|this, _, _, cx| this.open_home_tab(cx)))
-                .child(ui::icon("plus", 12., theme::colors().muted)),
-        );
+        bar = bar.child(strip);
         bar.into_any_element()
     }
 
@@ -6553,7 +7948,6 @@ impl OpenLiterature {
 
     fn render_library_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let title = tr!("总览", "Overview").to_string();
-        let demo = self.library.source.is_demo();
         let shown = self.filtered.len();
         let total = self.library.stats.items;
 
@@ -6585,24 +7979,6 @@ impl OpenLiterature {
                         format_count(total)
                     )),
             );
-
-        if demo {
-            head = head.child(
-                div()
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .px(px(6.))
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().warning_bg))
-                    .border_1()
-                    .border_color(rgb(theme::colors().warning_border))
-                    .text_size(px(8.5))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().yellow))
-                    .child(i18n::demo_tag()),
-            );
-        }
 
         head = head.child(div().flex_1());
 
@@ -6737,7 +8113,7 @@ impl OpenLiterature {
         if let Some(notice) = &self.notice {
             results = results.child(
                 div()
-                    .id("demo-notice")
+                    .id("library-notice")
                     .min_h(px(30.))
                     .flex()
                     .items_center()
@@ -7609,7 +8985,7 @@ impl OpenLiterature {
             .child(self.home_action(
                 "home-new-item",
                 "plus",
-                tr!("新建文献", "New paper"),
+                tr!("新建条目", "New entry"),
                 tr!("创建独立条目文件夹", "Create an item folder"),
                 cx,
                 |this, _, window, cx| this.open_new_item(window, cx),
@@ -7620,15 +8996,7 @@ impl OpenLiterature {
                 tr!("新建文件夹", "New folder"),
                 tr!("在当前目录下创建", "Create in the selected folder"),
                 cx,
-                |this, _, window, cx| this.open_fs_dialog(true, window, cx),
-            ))
-            .child(self.home_action(
-                "home-new-file",
-                "file-plus",
-                tr!("新建文件", "New file"),
-                tr!("在当前目录下创建", "Create in the selected folder"),
-                cx,
-                |this, _, window, cx| this.open_fs_dialog(false, window, cx),
+                |this, _, window, cx| this.open_fs_dialog(window, cx),
             ))
             .child(self.home_action(
                 "home-open-folder",
@@ -8064,7 +9432,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.cancel_field_edit(cx);
+                        this.submit_field_edit_on_blur(cx);
                     }))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         match event.keystroke.key.as_str() {
@@ -8080,8 +9448,6 @@ impl OpenLiterature {
                         }
                     }))
                     .child(div().flex_1().min_w(px(0.)).child(input))
-                    .child(self.field_editor_cancel_button(cx))
-                    .child(self.field_editor_save_button(cx))
                     .into_any_element()
             }
             FieldInput::Multi(input) => {
@@ -8097,7 +9463,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.cancel_field_edit(cx);
+                        this.submit_field_edit_on_blur(cx);
                     }))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         match event.keystroke.key.as_str() {
@@ -8126,22 +9492,13 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(tr!(
-                                        "Ctrl+Enter 保存 · Esc 取消",
-                                        "Ctrl+Enter saves · Esc cancels"
-                                    )),
-                            )
-                            .child(div().flex_1())
-                            .child(self.field_editor_cancel_button(cx))
-                            .child(self.field_editor_save_button(cx)),
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "失焦或 Ctrl+Enter 保存 · Esc 取消",
+                                "Blur or Ctrl+Enter saves · Esc cancels"
+                            )),
                     )
                     .into_any_element()
             }
@@ -8159,7 +9516,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.cancel_field_edit(cx);
+                        this.submit_field_edit_on_blur(cx);
                     }))
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
@@ -8302,58 +9659,17 @@ impl OpenLiterature {
                     })
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_family(theme::MONO)
-                                    .text_color(rgb(theme::colors().faint))
-                                    .child(tr!(
-                                        "输入后回车添加到上方",
-                                        "Type and press Enter to add"
-                                    )),
-                            )
-                            .child(div().flex_1())
-                            .child(self.field_editor_cancel_button(cx))
-                            .child(self.field_editor_save_button(cx)),
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "输入后回车添加到上方 · 失焦保存",
+                                "Type and press Enter to add · Blur saves"
+                            )),
                     );
                 panel.into_any_element()
             }
         }
-    }
-
-    fn field_editor_save_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("field-save")
-            .size(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .tooltip(ui::tooltip(tr!("保存", "Save")))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(|this, _, _, cx| this.submit_field_edit(cx)))
-            .child(ui::icon("check", 11., theme::colors().accent))
-            .into_any_element()
-    }
-
-    fn field_editor_cancel_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("field-cancel")
-            .size(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .tooltip(ui::tooltip(tr!("取消", "Cancel")))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
-            .child(ui::icon("x", 10., theme::colors().muted))
-            .into_any_element()
     }
 
     fn render_item_type_editor(&self, item_id: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -8371,19 +9687,7 @@ impl OpenLiterature {
             .items_center()
             .gap_1()
             .p(px(3.))
-            .child(
-                div()
-                    .id("type-edit-cancel")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)))
-                    .child(ui::icon("x", 10., theme::colors().muted)),
-            );
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.cancel_field_edit(cx)));
         for item_type in ITEM_TYPE_CHOICES {
             let selected = current == *item_type;
             let item_type = item_type.to_string();
@@ -8472,10 +9776,12 @@ impl OpenLiterature {
             .py(px(2.))
             .rounded(px(4.))
             .cursor_pointer()
-            .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
+            .tooltip(ui::tooltip(tr!("双击编辑", "Double-click to edit")))
             .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.start_field_edit(item_id, field, window, cx);
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    this.start_field_edit(item_id, field, window, cx);
+                }
             }))
             .child(div().flex_1().min_w(px(0.)).child(inner))
             .child(ui::icon("pencil", 10., theme::colors().faint))
@@ -8880,8 +10186,8 @@ impl OpenLiterature {
                     .text_size(px(10.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
-                        "这个文件夹还是空的。可以在左侧新建文件，或把 PDF 拖进该目录。",
-                        "This folder is empty. Create a file from the sidebar or drop a PDF here."
+                        "这个文件夹还是空的。可以把 PDF 或其他文件拖进该目录。",
+                        "This folder is empty. Drop a PDF or another file here."
                     )),
             );
         } else {
@@ -9237,10 +10543,12 @@ impl OpenLiterature {
                         .py(px(2.))
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .tooltip(ui::tooltip(tr!("点击编辑", "Click to edit")))
+                        .tooltip(ui::tooltip(tr!("双击编辑", "Double-click to edit")))
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_field_edit(item_id, field, window, cx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                this.start_field_edit(item_id, field, window, cx);
+                            }
                         }))
                         .child(label_element)
                         .child(value_row.child(ui::icon("pencil", 9., theme::colors().faint))),
@@ -9459,7 +10767,7 @@ impl OpenLiterature {
                             .text_size(px(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("新建文献", "New paper")),
+                            .child(tr!("新建条目", "New entry")),
                     )
                     .child(div().flex_1())
                     .child(ui::keycap("Esc")),
@@ -9827,6 +11135,196 @@ impl OpenLiterature {
             .child(panel)
     }
 
+    fn render_shortcut_recorder(&self, cx: &mut Context<Self>) -> Div {
+        let Some(action) = self.shortcut_recording else {
+            return div();
+        };
+        let os = cx.platform_info().os;
+        let current = self.shortcut_label(action, os);
+        let error = self.shortcut_error.clone();
+        let cancel_button = div()
+            .id("shortcut-recorder-cancel")
+            .h(px(30.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().panel_alt))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_shortcut_recording(cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(tr!("取消", "Cancel")),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("shortcut-recorder-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(0x00000066))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_shortcut_recording(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("shortcut-recorder")
+                    .occlude()
+                    .w(px(430.))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(theme::colors().elevated))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(46.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(ui::icon("command", 14., theme::colors().accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("设置快捷键", "Set shortcut")),
+                            )
+                            .child(
+                                div()
+                                    .id("shortcut-recorder-close")
+                                    .size(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_shortcut_recording(cx);
+                                    }))
+                                    .child(ui::icon("x", 11., theme::colors().muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p(px(18.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!(
+                                        format!("为「{}」按下新的组合键", action.label()),
+                                        format!("Press a new combination for “{}”", action.label())
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h(px(92.))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(rgb(if error.is_some() {
+                                        theme::colors().red
+                                    } else {
+                                        theme::colors().accent
+                                    }))
+                                    .bg(rgb(theme::colors().bg))
+                                    .when_some(error.clone(), |panel, message| {
+                                        panel.child(
+                                            div()
+                                                .px(px(12.))
+                                                .text_center()
+                                                .text_size(px(10.5))
+                                                .line_height(px(16.))
+                                                .text_color(rgb(theme::colors().red))
+                                                .child(message),
+                                        )
+                                    })
+                                    .when(error.is_none(), |panel| {
+                                        panel
+                                            .child(ui::icon("command", 18., theme::colors().muted))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(tr!(
+                                                        "请按下新的组合键…",
+                                                        "Press a new combination…"
+                                                    )),
+                                            )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(tr!("当前", "Current")),
+                                    )
+                                    .child(ui::keycap(&current)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(15.))
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!(
+                                        "需包含 Ctrl/Cmd、Alt 或 Shift；Esc 取消。",
+                                        "Include Ctrl/Cmd, Alt or Shift. Esc cancels."
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .pt(px(2.))
+                                    .child(cancel_button),
+                            ),
+                    ),
+            )
+    }
+
     fn render_delete_confirm(&self, cx: &mut Context<Self>) -> Div {
         let Some(pending) = &self.pending_delete else {
             return div();
@@ -10020,25 +11518,13 @@ impl OpenLiterature {
                     .px(px(16.))
                     .border_b_1()
                     .border_color(rgb(theme::colors().border))
-                    .child(ui::icon(
-                        if dialog.directory {
-                            "folder-plus"
-                        } else {
-                            "file-plus"
-                        },
-                        14.,
-                        theme::colors().accent,
-                    ))
+                    .child(ui::icon("folder-plus", 14., theme::colors().accent))
                     .child(
                         div()
                             .text_size(px(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(if dialog.directory {
-                                tr!("新建文件夹", "New folder")
-                            } else {
-                                tr!("新建文件", "New file")
-                            }),
+                            .child(tr!("新建文件夹", "New folder")),
                     )
                     .child(div().flex_1())
                     .child(ui::keycap("Esc")),
@@ -10094,14 +11580,10 @@ impl OpenLiterature {
                                     .text_size(px(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
-                                    .child(if dialog.directory {
-                                        tr!(
-                                            "创建在左侧所选目录下",
-                                            "CREATED IN THE SELECTED FOLDER"
-                                        )
-                                    } else {
-                                        tr!("可创建任意扩展名文件", "ANY FILE EXTENSION")
-                                    }),
+                                    .child(tr!(
+                                        "创建在左侧所选目录下",
+                                        "CREATED IN THE SELECTED FOLDER"
+                                    )),
                             )
                             .child(div().flex_1())
                             .child(
@@ -10148,15 +11630,7 @@ impl OpenLiterature {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_fs_create(window, cx);
                                     }))
-                                    .child(ui::icon(
-                                        if dialog.directory {
-                                            "folder-plus"
-                                        } else {
-                                            "file-plus"
-                                        },
-                                        12.,
-                                        theme::colors().bg,
-                                    ))
+                                    .child(ui::icon("folder-plus", 12., theme::colors().bg))
                                     .child(
                                         div()
                                             .text_size(px(10.5))
@@ -10356,9 +11830,11 @@ impl OpenLiterature {
                     }
                     Ok(update::CheckResult::UpToDate { version }) => {
                         this.update.phase = update::UpdatePhase::UpToDate;
-                        this.update.latest = Some(version);
-                        this.update.message =
-                            tr!("已是最新版本", "You are on the latest version").to_string();
+                        this.update.latest = Some(version.clone());
+                        this.update.message = tr!(
+                            format!("当前已是最新版本（v{version}）"),
+                            format!("You are on the latest version (v{version})")
+                        );
                         cx.notify();
                     }
                     Ok(update::CheckResult::Available(candidate)) => {
@@ -10380,8 +11856,11 @@ impl OpenLiterature {
                     }
                     Err(error) => {
                         this.update.phase = update::UpdatePhase::Error;
-                        this.update.message =
-                            format!("{}：{}", tr!("检查更新失败", "Update check failed"), error);
+                        let current = this.update.current.clone();
+                        this.update.message = tr!(
+                            format!("暂时无法检查更新（当前 v{current}）：{error}"),
+                            format!("Could not check for updates (current v{current}): {error}")
+                        );
                         cx.notify();
                     }
                 }
@@ -10524,7 +12003,7 @@ impl OpenLiterature {
             update::UpdatePhase::Installing => {
                 (tr!("安装中", "INSTALLING"), theme::colors().accent)
             }
-            update::UpdatePhase::Error => (tr!("失败", "ERROR"), theme::colors().red),
+            update::UpdatePhase::Error => (tr!("无法检查", "UNAVAILABLE"), theme::colors().yellow),
         };
         let check_id = if busy {
             "update-check-busy"
@@ -10598,7 +12077,7 @@ impl OpenLiterature {
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().text))
                         .child(format!("v{} → v{}", state.current, latest))
-                        .when(!state.notes.is_empty(), |row| {
+                        .when(!state.release_url.is_empty(), |row| {
                             row.child(div().flex_1()).child(
                                 div()
                                     .id("update-release-notes")
@@ -10608,7 +12087,11 @@ impl OpenLiterature {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_url(this.update.release_url.clone(), cx);
                                     }))
-                                    .child(tr!("发布说明", "Release notes")),
+                                    .child(if state.notes.is_empty() {
+                                        tr!("打开发布页", "Open release page")
+                                    } else {
+                                        tr!("发布说明", "Release notes")
+                                    }),
                             )
                         }),
                 );
@@ -11142,6 +12625,106 @@ impl OpenLiterature {
                     );
             }
             SettingsSection::Shortcuts => {
+                let os = cx.platform_info().os;
+                let custom_count = self.shortcuts.bindings.len();
+                let mut rows = div().flex().flex_col();
+                for (index, action) in ShortcutAction::ALL.into_iter().enumerate() {
+                    if index > 0 {
+                        rows = rows.child(ui::divider());
+                    }
+                    let custom = self.shortcuts.bindings.get(action.id());
+                    let display = self.shortcut_label(action, os);
+                    let is_custom = custom.is_some();
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .py(px(9.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(action.label()),
+                            )
+                            .when(is_custom, |row| {
+                                row.child(ui::chip(tr!("自定义", "CUSTOM"), theme::colors().accent))
+                            })
+                            .child(
+                                div()
+                                    .h(px(25.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().bg))
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO)
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(if is_custom {
+                                                theme::colors().accent
+                                            } else {
+                                                theme::colors().text
+                                            }))
+                                            .child(display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("shortcut-edit-{}", action.id()).into(),
+                                    ))
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.begin_shortcut_recording(action, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("更改", "Change")),
+                                    ),
+                            )
+                            .when(is_custom, |row| {
+                                row.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("shortcut-reset-{}", action.id()).into(),
+                                        ))
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reset_shortcut(action, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().red))
+                                                .child(tr!("重置", "Reset")),
+                                        ),
+                                )
+                            }),
+                    );
+                }
                 content = content
                     .child(heading(
                         tr!("快捷键", "Shortcuts"),
@@ -11150,21 +12733,58 @@ impl OpenLiterature {
                             "These shortcuts work across the workspace."
                         ),
                     ))
-                    .child(ui::section_label(tr!("全局快捷键", "GLOBAL SHORTCUTS")))
-                    .child(shortcut("Ctrl+F", tr!("聚焦搜索", "Focus search")))
-                    .child(shortcut("Ctrl+P", tr!("快速打开文献", "Quick open")))
-                    .child(shortcut("Ctrl+Shift+P", tr!("命令面板", "Command palette")))
-                    .child(shortcut("Ctrl+B", tr!("显示/隐藏侧边栏", "Toggle sidebar")))
-                    .child(shortcut(
-                        "Ctrl+Alt+B",
-                        tr!("显示/隐藏 Agent 侧栏", "Toggle agent sidebar"),
-                    ))
-                    .child(shortcut("Ctrl+W", tr!("关闭当前标签", "Close current tab")))
-                    .child(shortcut("Ctrl+T", tr!("新建标签页", "New tab")))
-                    .child(shortcut("Ctrl+Shift+C", tr!("复制引用", "Copy citation")))
-                    .child(shortcut("Ctrl+Shift+T", tr!("切换主题", "Toggle theme")))
-                    .child(shortcut("Ctrl+Shift+L", tr!("切换语言", "Toggle language")))
-                    .child(shortcut("Ctrl+,", tr!("打开设置", "Open settings")));
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::section_label(tr!("全局快捷键", "GLOBAL SHORTCUTS")))
+                            .when(custom_count > 0, |row| {
+                                row.child(ui::chip(
+                                    &custom_count.to_string(),
+                                    theme::colors().faint,
+                                ))
+                            })
+                            .child(div().flex_1())
+                            .when(custom_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("shortcut-reset-all")
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_all_shortcuts(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().muted))
+                                                .child(tr!("全部恢复默认", "Reset all")),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .px(px(14.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(rows),
+                    )
+                    .child(hint(tr!(
+                        "点击“更改”后按下新的组合键，Esc 取消。自定义结果保存在当前书库的 config/config.json 中；跨设备同步时 Command 与 Ctrl 会自动对应。",
+                        "Click Change, then press a new combination. Esc cancels. Overrides are stored in the workspace config/config.json; Command and Ctrl map automatically across devices."
+                    )
+                    .to_string()));
             }
             SettingsSection::Appearance => {
                 content = content
@@ -11335,18 +12955,403 @@ impl OpenLiterature {
                         .to_string()),
                     );
             }
-            SettingsSection::Agent => {
+            SettingsSection::Sync => {
+                let enabled = self.sync_config.enabled;
+                let busy = self.sync_busy;
+                let token_saved = self.sync_token_saved;
+                let input_box = |element: gpui::Div| {
+                    element
+                        .h(px(34.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::colors().bg))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                };
+                let button = |id: &'static str, label: &'static str, primary: bool| {
+                    div()
+                        .id(id)
+                        .h(px(34.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(rgb(if primary {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().panel_alt
+                        }))
+                        .border_1()
+                        .border_color(rgb(if primary {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(if primary {
+                                    theme::colors().bg
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(label),
+                        )
+                };
+
                 content = content
                     .child(heading(
-                        tr!("Agent", "Agent"),
+                        tr!("同步", "Sync"),
                         tr!(
-                            "右侧栏文献 agent 的供应商、模型与上下文管理。",
-                            "Providers, models and context management for the sidebar agent."
+                            "用 GitHub 仓库在多台设备之间同步整个书库文件夹。",
+                            "Sync the whole library folder across devices with a GitHub repository."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("GITHUB 仓库", "GITHUB REPOSITORY")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("network", 14., theme::colors().muted))
+                            .child(
+                                input_box(div())
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.save_sync_settings(Some(true), true, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.sync_repo_input.clone()),
+                            )
+                            .child(
+                                button("sync-save", tr!("保存并同步", "Save and sync"), true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_sync_settings(Some(true), true, cx);
+                                    })),
+                            )
+                            .child(
+                                button("sync-now", tr!("立即同步", "Sync now"), false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_sync_settings(None, true, cx);
+                                    })),
+                            ),
+                    )
+                    .child(hint(tr!(
+                        "使用 HTTPS 链接，例如 https://github.com/user/library.git；空仓库或有内容的仓库都可以。",
+                        "Use an HTTPS URL such as https://github.com/user/library.git; empty and existing repositories both work."
+                    )
+                    .to_string()))
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("访问令牌", "ACCESS TOKEN")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("database", 14., theme::colors().muted))
+                            .child(
+                                input_box(div())
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.save_sync_settings(Some(true), true, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.sync_token_input.clone()),
+                            )
+                            .when(token_saved, |element| {
+                                element
+                                    .child(ui::chip(
+                                        tr!("已保存", "SAVED"),
+                                        theme::colors().green,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("sync-clear-token")
+                                            .h(px(34.))
+                                            .px(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_sync_token(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(theme::colors().red))
+                                                    .child(tr!("清除", "Clear")),
+                                            ),
+                                    )
+                            }),
+                    )
+                    .child(hint(tr!(
+                        "token 只保存在本机应用配置目录，不会写进书库或 Git 远程地址。",
+                        "The token is stored only in the local app config directory, never in the library or the Git remote URL."
+                    )
+                    .to_string()))
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("自动同步", "AUTOMATIC SYNC")))
+                    .child(
+                        div()
+                            .id("sync-toggle-row")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_sync_enabled(!enabled, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(tr!(
+                                                "应用打开时自动同步",
+                                                "Sync automatically while the app is open"
+                                            )),
+                                    )
+                                    .child(hint(tr!(
+                                        "启动时和间隔到期后，自动提交本地修改、拉取并推送。",
+                                        "On launch and when the interval elapses, commit local changes, pull and push."
+                                    )
+                                    .to_string())),
+                            )
+                            .child(
+                                div()
+                                    .id("sync-toggle")
+                                    .w(px(36.))
+                                    .h(px(20.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(if enabled {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .mt(px(3.))
+                                            .ml(px(if enabled { 19. } else { 3. }))
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::colors().bg)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!("同步间隔", "Interval")),
+                            )
+                            .children([5u32, 15, 30, 60].into_iter().map(|minutes| {
+                                let active = self.sync_config.interval_minutes == minutes;
+                                let id = match minutes {
+                                    5 => "sync-interval-5",
+                                    15 => "sync-interval-15",
+                                    30 => "sync-interval-30",
+                                    _ => "sync-interval-60",
+                                };
+                                div()
+                                    .id(id)
+                                    .h(px(26.))
+                                    .min_w(px(50.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if active {
+                                        theme::colors().selection
+                                    } else {
+                                        theme::colors().panel_alt
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_sync_interval(minutes, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(if active {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().muted
+                                            }))
+                                            .child(if minutes == 60 {
+                                                tr!("1 小时", "1 hour").to_string()
+                                            } else {
+                                                format!("{minutes} {}", tr!("分钟", "min"))
+                                            }),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .when(busy || self.sync_status.is_some() || self.sync_error.is_some(), |element| {
+                                element.child(ui::divider())
+                            })
+                            .when_some(self.sync_error.clone(), |element, error| {
+                                element.child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::colors().panel_alt))
+                                        .border_1()
+                                        .border_color(rgb(theme::colors().red))
+                                        .child(ui::icon("info", 13., theme::colors().red))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_size(px(9.5))
+                                                .line_height(px(15.))
+                                                .text_color(rgb(theme::colors().red))
+                                                .child(error),
+                                        ),
+                                )
+                            })
+                            .when(self.sync_error.is_none(), |element| {
+                                element.when_some(self.sync_status.clone(), |element, status| {
+                                    element.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px(px(10.))
+                                            .py(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(theme::colors().panel_alt))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().border))
+                                            .child(ui::icon(
+                                                if busy { "refresh" } else { "check" },
+                                                13.,
+                                                if busy {
+                                                    theme::colors().accent
+                                                } else {
+                                                    theme::colors().green
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(9.5))
+                                                    .line_height(px(15.))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(status),
+                                            ),
+                                    )
+                                })
+                            }),
+                    )
+                    .when_some(self.sync_last_success, |element, timestamp| {
+                        element.child(hint(format!(
+                            "{} {}",
+                            tr!("上次成功同步：", "Last successful sync:"),
+                            relative_time(timestamp)
+                        )))
+                    })
+                    .child(ui::divider())
+                    .child(hint(tr!(
+                        "同步以整个书库文件夹为单位；同一时间只应在一台设备上编辑。多台设备同时改动同一份数据库时，同步会停止并提示冲突，不会静默覆盖。",
+                        "Sync covers the whole library folder. Edit on one device at a time. If two devices change the same database concurrently, sync stops and reports the conflict instead of overwriting silently."
+                    )
+                    .to_string()));
+            }
+            SettingsSection::Models => {
+                content = content
+                    .child(heading(
+                        tr!("模型", "Models"),
+                        tr!(
+                            "配置右侧栏 Agent 使用的供应商与模型；API Key 只保存在本机。",
+                            "Providers and models for the sidebar agent. API keys stay on this machine."
                         ),
                     ))
                     .child(
                         self.agent
                             .update(cx, |agent, cx| agent.render_settings_section(cx)),
+                    );
+            }
+            SettingsSection::Skills => {
+                content = content
+                    .child(heading(
+                        tr!("技能", "Skills"),
+                        tr!(
+                            "从本机文件夹或 Markdown 文件导入 SKILL.md，Agent 会在对话中自动发现这些技能。",
+                            "Import SKILL.md files from local folders or Markdown files. The agent discovers them automatically."
+                        ),
+                    ))
+                    .child(
+                        self.agent
+                            .update(cx, |agent, cx| agent.render_skills_settings(cx)),
+                    );
+            }
+            SettingsSection::Mcp => {
+                content = content
+                    .child(heading(
+                        tr!("MCP", "MCP"),
+                        tr!(
+                            "导入 Claude Desktop、VS Code 或通用的 MCP JSON 配置。支持本地 stdio 与远程 streamable HTTP。",
+                            "Import Claude Desktop, VS Code or generic MCP JSON configs. Supports local stdio and remote streamable HTTP."
+                        ),
+                    ))
+                    .child(
+                        self.agent
+                            .update(cx, |agent, cx| agent.render_mcp_settings(cx)),
                     );
             }
             SettingsSection::About => {
@@ -11392,8 +13397,8 @@ impl OpenLiterature {
                     )))
                     .child(
                         hint(tr!(
-                            "所有文献、笔记与 PDF 都保存在本机；设置与 Agent 供应商配置保存在应用配置目录。",
-                            "Papers, notes and PDFs stay on this machine; settings and agent providers live in the app config directory."
+                            "所有文献、笔记与 PDF 都保存在本机；设置与模型供应商配置保存在应用配置目录。",
+                            "Papers, notes and PDFs stay on this machine; settings and model providers live in the app config directory."
                         )
                         .to_string()),
                     )
@@ -12374,6 +14379,42 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn relative_time(timestamp: u64) -> String {
+    let seconds = unix_now().saturating_sub(timestamp);
+    if seconds < 60 {
+        return tr!("刚刚", "just now").to_string();
+    }
+    if seconds < 3600 {
+        let minutes = seconds / 60;
+        return if i18n::is_zh() {
+            format!("{minutes} 分钟前")
+        } else {
+            format!("{minutes} min ago")
+        };
+    }
+    if seconds < 86_400 {
+        let hours = seconds / 3600;
+        return if i18n::is_zh() {
+            format!("{hours} 小时前")
+        } else {
+            format!("{hours} h ago")
+        };
+    }
+    let days = seconds / 86_400;
+    if i18n::is_zh() {
+        format!("{days} 天前")
+    } else {
+        format!("{days} d ago")
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 fn format_count(count: usize) -> String {
     let text = count.to_string();
     let mut output = String::with_capacity(text.len() + text.len() / 3);
@@ -12384,4 +14425,76 @@ fn format_count(count: usize) -> String {
         output.push(ch);
     }
     output
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_shortcuts_are_portable_and_display_natively() {
+        let mac = ShortcutCombo::from_config("secondary-shift-p", OperatingSystem::Mac).unwrap();
+        assert!(mac.secondary);
+        assert!(mac.shift);
+        assert!(!mac.control);
+        assert_eq!(mac.to_config(), "secondary-shift-p");
+        assert_eq!(mac.label(OperatingSystem::Mac), "⇧⌘P");
+
+        let windows =
+            ShortcutCombo::from_config("secondary-shift-p", OperatingSystem::Windows).unwrap();
+        assert!(windows.secondary);
+        assert!(windows.shift);
+        assert!(!windows.control);
+        assert_eq!(windows.to_config(), "secondary-shift-p");
+        assert_eq!(windows.label(OperatingSystem::Windows), "Ctrl+Shift+P");
+    }
+
+    #[test]
+    fn mac_control_and_command_remain_distinct() {
+        let control = ShortcutCombo::from_config("ctrl-f", OperatingSystem::Mac).unwrap();
+        assert!(control.control);
+        assert!(!control.secondary);
+        assert_eq!(control.to_config(), "ctrl-f");
+
+        let command = ShortcutCombo::from_config("cmd-f", OperatingSystem::Mac).unwrap();
+        assert!(!command.control);
+        assert!(command.secondary);
+        assert_eq!(command.to_config(), "secondary-f");
+    }
+
+    #[test]
+    fn conflicts_use_effective_bindings() {
+        let os = OperatingSystem::Mac;
+        let quick_open = ShortcutCombo::from_config("secondary-p", os).expect("valid shortcut");
+        assert!(
+            shortcut_conflict(
+                ShortcutAction::FocusSearch,
+                &quick_open,
+                &BTreeMap::new(),
+                os
+            )
+            .is_some()
+        );
+
+        let overrides = BTreeMap::from([(
+            ShortcutAction::OpenQuickOpen.id().to_string(),
+            "secondary-shift-p".to_string(),
+        )]);
+        assert!(
+            shortcut_conflict(ShortcutAction::FocusSearch, &quick_open, &overrides, os).is_none()
+        );
+    }
+
+    #[test]
+    fn reserved_and_unmodified_shortcuts_are_rejected() {
+        let os = OperatingSystem::Mac;
+        let save = ShortcutCombo::from_config("secondary-s", os).unwrap();
+        assert!(
+            shortcut_conflict(ShortcutAction::FocusSearch, &save, &BTreeMap::new(), os).is_some()
+        );
+
+        let plain = ShortcutCombo::from_config("f", os).unwrap();
+        assert!(!plain.modified());
+        assert!(!plain.has_command_modifier());
+    }
 }
