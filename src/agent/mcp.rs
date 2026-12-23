@@ -1263,6 +1263,29 @@ pub fn status() -> Value {
     manager.status_value()
 }
 
+fn resource_request(server: &str, method: &str, params: Value) -> Result<Value> {
+    let manager = manager().ok_or_else(|| anyhow!("MCP 尚未启动"))?;
+    let mut manager = manager.lock().unwrap_or_else(|error| error.into_inner());
+    let server = manager
+        .servers
+        .iter_mut()
+        .find(|candidate| candidate.id == server || candidate.name == server)
+        .ok_or_else(|| anyhow!("找不到 MCP server：{server}"))?;
+    server.request(method, params, Duration::from_secs(30))
+}
+
+pub fn list_resources(server: &str) -> Result<Value> {
+    resource_request(server, "resources/list", json!({}))
+}
+
+pub fn list_resource_templates(server: &str) -> Result<Value> {
+    resource_request(server, "resources/templates/list", json!({}))
+}
+
+pub fn read_resource(server: &str, uri: &str) -> Result<Value> {
+    resource_request(server, "resources/read", json!({"uri": uri}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

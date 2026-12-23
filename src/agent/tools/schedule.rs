@@ -39,6 +39,37 @@ pub fn specs() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "schedule_view",
+                "description": "View one recurring schedule by id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_edit",
+                "description": "Update, pause, resume or delete a recurring schedule. action=update applies the provided fields; action=delete removes it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "action": {"type": "string", "enum": ["update", "delete"]},
+                        "name": {"type": "string"},
+                        "prompt": {"type": "string"},
+                        "every_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                        "enabled": {"type": "boolean"}
+                    },
+                    "required": ["id", "action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "schedule_update",
                 "description": "Enable, disable or edit a recurring schedule.",
                 "parameters": {
@@ -78,6 +109,8 @@ pub fn execute(
     let result = match name {
         "schedule_create" => schedule_create(args),
         "schedule_list" => schedule_list(),
+        "schedule_view" => schedule_view(args),
+        "schedule_edit" => schedule_edit(args),
         "schedule_update" => schedule_update(args),
         "schedule_delete" => schedule_delete(args),
         _ => return None,
@@ -134,6 +167,41 @@ fn schedule_list() -> Result<ToolOutcome> {
         json!({"schedules": values, "now": scheduler::now()}),
         format!("{} 个定时任务", values.len()),
     ))
+}
+
+fn schedule_view(args: &Value) -> Result<ToolOutcome> {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("需要 id"))?;
+    let schedule = scheduler::list()
+        .into_iter()
+        .find(|schedule| schedule.id == id)
+        .ok_or_else(|| anyhow::anyhow!("找不到定时任务：{id}"))?;
+    Ok(ToolOutcome::ok(
+        json!({
+            "id": schedule.id,
+            "name": schedule.name,
+            "prompt": schedule.prompt,
+            "every_minutes": schedule.every_minutes,
+            "enabled": schedule.enabled,
+            "last_run": schedule.last_run,
+            "next_run": schedule.next_run,
+        }),
+        schedule.name,
+    ))
+}
+
+fn schedule_edit(args: &Value) -> Result<ToolOutcome> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("需要 action"))?;
+    match action {
+        "update" => schedule_update(args),
+        "delete" => schedule_delete(args),
+        other => Err(anyhow::anyhow!("未知 action：{other}")),
+    }
 }
 
 fn schedule_update(args: &Value) -> Result<ToolOutcome> {
