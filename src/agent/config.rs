@@ -115,6 +115,39 @@ pub struct AgentConfig {
     pub zcode_import_done: bool,
     /// Safety cap on tool-calling rounds in one user turn.
     pub max_steps: u32,
+    /// Extra directories the file tools may read and write. The library root is
+    /// always allowed; anything else must be listed here explicitly.
+    pub allowed_roots: Vec<PathBuf>,
+    /// MCP servers exposed to the agent over stdio.
+    pub mcp_servers: Vec<McpServerConfig>,
+    /// Recurring prompts executed while the application is open.
+    pub schedules: Vec<Schedule>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    /// Executable to launch, e.g. `npx` or an absolute path.
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    /// Run every N minutes. Values below 5 are clamped by the scheduler.
+    pub every_minutes: u32,
+    pub enabled: bool,
+    pub last_run: u64,
+    pub next_run: u64,
+    pub created: u64,
 }
 
 impl Default for AgentConfig {
@@ -125,6 +158,9 @@ impl Default for AgentConfig {
             active_model: None,
             zcode_import_done: false,
             max_steps: 40,
+            allowed_roots: Vec::new(),
+            mcp_servers: Vec::new(),
+            schedules: Vec::new(),
         }
     }
 }

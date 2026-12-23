@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -113,7 +114,32 @@ pub fn run() {
         print_dump(&startup);
         return;
     }
+    if startup.list_tools {
+        for spec in crate::agent::tools::specs() {
+            let function = &spec["function"];
+            let name = function["name"].as_str().unwrap_or_default();
+            let description = function["description"].as_str().unwrap_or_default();
+            println!("{name}\t{}", description.lines().next().unwrap_or_default());
+        }
+        return;
+    }
+    if let Some(name) = startup.tool.clone() {
+        let root = resolve_library_root(&startup).unwrap_or_else(config::default_library_root);
+        if let Err(error) = library_db::ensure_library(&root) {
+            eprintln!("could not open library: {error:#}");
+            std::process::exit(1);
+        }
+        crate::agent::mcp::ensure_started();
+        let arguments =
+            serde_json::from_str(&startup.tool_args).unwrap_or_else(|_| serde_json::json!({}));
+        let cancel = AtomicBool::new(false);
+        let outcome = crate::agent::tools::execute(&root, None, &name, &arguments, &cancel);
+        println!("{}", outcome.content);
+        eprintln!("summary={} error={}", outcome.summary, outcome.is_error);
+        std::process::exit(if outcome.is_error { 2 } else { 0 });
+    }
 
+    crate::agent::mcp::ensure_started();
     application().with_assets(assets::Assets).run(move |cx| {
         if let Err(error) = assets::load_fonts(cx) {
             eprintln!("could not register bundled fonts: {error:#}");
@@ -308,6 +334,9 @@ struct StartupOptions {
     library: Option<PathBuf>,
     dump: bool,
     add: Option<String>,
+    tool: Option<String>,
+    tool_args: String,
+    list_tools: bool,
 }
 
 impl StartupOptions {
@@ -316,11 +345,25 @@ impl StartupOptions {
             library: None,
             dump: false,
             add: None,
+            tool: None,
+            tool_args: "{}".to_string(),
+            list_tools: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--dump" => options.dump = true,
+                "--list-tools" => options.list_tools = true,
+                "--tool" => {
+                    if let Some(name) = args.next() {
+                        options.tool = Some(name);
+                    }
+                }
+                "--args" => {
+                    if let Some(value) = args.next() {
+                        options.tool_args = value;
+                    }
+                }
                 "--add" => {
                     if let Some(identifier) = args.next() {
                         options.add = Some(identifier);
@@ -351,11 +394,14 @@ impl StartupOptions {
 fn print_help() {
     println!(
         "OpenLiterature - 基于 Rust 与 GPUI 的本地文献管理器\n\n\
-         用法: openliterature [--library <路径>] [--add <标识>] [--dump]\n\n\
+         用法: openliterature [--library <路径>] [--add <标识>] [--dump] [--tool <名称> --args <JSON>] [--list-tools]\n\n\
          选项:\n  \
          --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
          --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
          --dump            在终端打印书库摘要后退出\n  \
+         --list-tools      列出 agent 工具后退出\n  \
+         --tool <名称>     直接执行一个 agent 工具后退出（结果以 JSON 打印）\n  \
+         --args <JSON>     传给 --tool 的参数对象\n  \
          --help            显示此帮助"
     );
 }
@@ -1202,6 +1248,39 @@ impl OpenLiterature {
                 let _ = entity.update(cx, |this, cx| this.persist_open_notes(cx));
                 true
             });
+        }
+
+        // Recurring monitors run while the window is open. The scheduler only
+        // queues a prompt; the agent panel submits it on its next idle render.
+        {
+            let agent = agent.clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let now = crate::agent::scheduler::now();
+                    let Some(schedule) = crate::agent::scheduler::due(now) else {
+                        continue;
+                    };
+                    let prompt = schedule.prompt.clone();
+                    let id = schedule.id.clone();
+                    let agent = agent.clone();
+                    let queued = this
+                        .update(cx, |app, cx| {
+                            app.show_details = true;
+                            agent.update(cx, |panel, cx| {
+                                panel.queue_scheduled(prompt, cx);
+                            });
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if queued {
+                        crate::agent::scheduler::mark_run(&id, now);
+                    }
+                }
+            })
+            .detach();
         }
 
         Self {

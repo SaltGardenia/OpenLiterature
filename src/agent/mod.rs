@@ -2,7 +2,10 @@
 
 pub mod config;
 pub mod llm;
+pub mod mcp;
 pub mod panel;
+pub mod scheduler;
+pub mod skills;
 pub mod tools;
 
 use serde::{Deserialize, Serialize};
