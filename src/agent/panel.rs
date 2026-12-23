@@ -42,6 +42,7 @@ const COMPACT_MIN_MESSAGES: usize = 10;
 pub enum AgentEvent {
     LibraryChanged,
     OpenSettings,
+    OpenModels,
     CloseSidebar,
 }
 
@@ -1471,18 +1472,17 @@ impl AgentPanel {
         let base_input =
             cx.new(|cx| TextInput::with_content("https://api.example.com/v1", base_url, cx));
         let key_input = cx.new(|cx| {
-            TextInput::with_content(
-                if index.is_some() {
-                    tr!(
-                        "留空则保持现有密钥，输入新值则替换",
-                        "Leave blank to keep the saved key"
-                    )
-                } else {
-                    tr!("API Key（本地服务可留空）", "API key")
-                },
-                "",
-                cx,
-            )
+            let placeholder = if index.is_some() {
+                tr!(
+                    "留空则保持现有密钥，输入新值则替换",
+                    "Leave blank to keep the saved key"
+                )
+            } else {
+                tr!("API Key（本地服务可留空）", "API key")
+            };
+            let mut input = TextInput::with_content(placeholder, "", cx);
+            input.set_masked(true, cx);
+            input
         });
         let models_input = cx.new(|cx| {
             TextInput::with_content(
@@ -1620,7 +1620,17 @@ impl AgentPanel {
             return;
         };
         let id = provider.id.clone();
+        let editing = self.provider_form.as_ref().and_then(|form| form.editing);
         self.config.remove_provider(&id);
+        if let Some(editing) = editing {
+            if editing == index {
+                self.provider_form = None;
+            } else if editing > index {
+                if let Some(form) = &mut self.provider_form {
+                    form.editing = Some(editing - 1);
+                }
+            }
+        }
         if self
             .context_limit_form
             .as_ref()
@@ -1840,7 +1850,7 @@ impl AgentPanel {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model_menu = false;
                         this.history_menu = false;
-                        cx.emit(AgentEvent::OpenSettings);
+                        cx.emit(AgentEvent::OpenModels);
                     }))
                     .child(ui::icon("settings", 12., theme::colors().muted)),
             )
@@ -1954,7 +1964,7 @@ impl AgentPanel {
                     .cursor_pointer()
                     .hover(|style| style.opacity(0.9))
                     .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(AgentEvent::OpenSettings);
+                        cx.emit(AgentEvent::OpenModels);
                     }))
                     .child(ui::icon("settings", 12., theme::colors().bg))
                     .child(
@@ -1962,7 +1972,7 @@ impl AgentPanel {
                             .text_size(px(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().bg))
-                            .child(tr!("配置供应商", "Configure a provider")),
+                            .child(tr!("配置模型", "Configure models")),
                     ),
             );
         }
@@ -2829,8 +2839,8 @@ impl AgentPanel {
                             .line_height(px(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
-                                "还没有供应商。请到设置页添加，或从 ZCode 导入 mavis。",
-                                "No providers yet. Add one in Settings or import from ZCode."
+                                "还没有供应商。请到“设置 → 模型”添加，或从 ZCode 导入。",
+                                "No providers yet. Add one in Settings → Models, or import from ZCode."
                             )),
                     )
                     .child(
@@ -2846,7 +2856,7 @@ impl AgentPanel {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.model_menu = false;
-                                cx.emit(AgentEvent::OpenSettings);
+                                cx.emit(AgentEvent::OpenModels);
                             }))
                             .child(
                                 div()
@@ -2951,14 +2961,14 @@ impl AgentPanel {
                 .hover(|style| style.bg(rgb(theme::colors().hover)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.model_menu = false;
-                    cx.emit(AgentEvent::OpenSettings);
+                    cx.emit(AgentEvent::OpenModels);
                 }))
                 .child(ui::icon("settings", 10., theme::colors().muted))
                 .child(
                     div()
                         .text_size(px(9.5))
                         .text_color(rgb(theme::colors().muted))
-                        .child(tr!("管理供应商…", "Manage providers…")),
+                        .child(tr!("管理模型…", "Manage models…")),
                 ),
         );
         let backdrop = div().absolute().top_0().left_0().size_full().child(
@@ -2996,321 +3006,24 @@ impl AgentPanel {
     // Settings section
 
     pub fn render_settings_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let provider_count = self.config.providers.len().to_string();
         let mut section = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(ui::section_label(tr!("AGENT 供应商", "AGENT PROVIDERS")))
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
-                    .text_color(rgb(theme::colors().muted))
-                    .child(tr!(
-                        "右侧栏的文献 agent 通过 OpenAI 兼容接口工作。供应商与模型保存在本机配置中；可从 ZCode 导入现有供应商。",
-                        "The sidebar agent uses OpenAI-compatible chat completions. Providers and models are stored in the local config; existing ZCode providers can be imported."
-                    )),
-            );
-        if let Some(form) = &self.provider_form {
-            let editing = form.editing.is_some();
-            let mut panel = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p(px(10.))
-                .rounded(px(7.))
-                .bg(rgb(theme::colors().panel_alt))
-                .border_1()
-                .border_color(rgb(theme::colors().accent))
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "enter" => {
-                            let in_model_input = this.provider_form.as_ref().is_some_and(|form| {
-                                form.model_input
-                                    .read(cx)
-                                    .focus_handle(cx)
-                                    .is_focused(window)
-                            });
-                            if in_model_input {
-                                this.add_provider_model(window, cx);
-                            } else {
-                                this.save_provider_form(cx);
-                            }
-                            cx.stop_propagation();
-                        }
-                        "escape" => {
-                            this.provider_form = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                        _ => {}
-                    }
-                }))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(theme::semibold())
-                        .text_color(rgb(theme::colors().text_strong))
-                        .child(if editing {
-                            tr!("编辑供应商", "Edit provider")
-                        } else {
-                            tr!("添加供应商", "Add provider")
-                        }),
-                )
-                .child(self.provider_field(tr!("名称", "NAME"), form.name.clone()))
-                .child(self.provider_field(tr!("Base URL", "BASE URL"), form.base_url.clone()))
-                .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
-                .child(self.provider_models_field(form, cx));
-            if let Some(error) = &form.error {
-                panel = panel.child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(rgb(theme::colors().red))
-                        .child(error.clone()),
-                );
-            }
-            panel = panel.child(
-                div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .id("agent-provider-save")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.))
-                            .bg(rgb(theme::colors().accent))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_provider_form(cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().bg))
-                                    .child(tr!("保存", "Save")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("agent-provider-cancel")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(theme::colors().border))
-                            .bg(rgb(theme::colors().panel))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.provider_form = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme::colors().text))
-                                    .child(tr!("取消", "Cancel")),
-                            ),
-                    ),
-            );
-            section = section.child(panel);
-        } else {
-            for (index, provider) in self.config.providers.iter().enumerate() {
-                let provider_active = self.config.active_provider.as_deref() == Some(&provider.id);
-                let active_model = self.config.active_model.clone();
-                let mut card = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p(px(10.))
-                    .rounded(px(7.))
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(if provider_active {
-                        theme::colors().accent
-                    } else {
-                        theme::colors().border
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ui::icon(
-                                "sparkles",
-                                13.,
-                                if provider_active {
-                                    theme::colors().accent
-                                } else {
-                                    theme::colors().muted
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child(provider.name.clone()),
-                            )
-                            .when(provider_active, |row| {
-                                row.child(ui::chip(tr!("默认", "DEFAULT"), theme::colors().accent))
-                            })
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("agent-provider-edit-{index}").into(),
-                                    ))
-                                    .size(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .tooltip(ui::tooltip(tr!("编辑供应商", "Edit provider")))
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_provider_form(Some(index), cx);
-                                    }))
-                                    .child(ui::icon("pencil", 10., theme::colors().muted)),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("agent-provider-delete-{index}").into(),
-                                    ))
-                                    .size(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .tooltip(ui::tooltip(tr!("删除供应商", "Delete provider")))
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_provider(index, cx);
-                                    }))
-                                    .child(ui::icon("trash", 10., theme::colors().muted)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(provider.base_url.clone()),
-                    );
-                if provider.models.is_empty() {
-                    card = card.child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().faint))
-                            .child(tr!("未配置模型", "No models")),
-                    );
-                } else {
-                    let mut models = div().flex().flex_wrap().gap_1();
-                    for model in &provider.models {
-                        let selected =
-                            provider_active && active_model.as_deref() == Some(model.as_str());
-                        let provider_id = provider.id.clone();
-                        let model_name = model.clone();
-                        models = models.child(
-                            div()
-                                .id(ElementId::Name(
-                                    format!("agent-settings-model-{}-{model}", provider.id).into(),
-                                ))
-                                .h(px(22.))
-                                .px(px(7.))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .rounded(px(4.))
-                                .bg(rgb(if selected {
-                                    theme::colors().selection
-                                } else {
-                                    theme::colors().elevated
-                                }))
-                                .border_1()
-                                .border_color(rgb(if selected {
-                                    theme::colors().accent
-                                } else {
-                                    theme::colors().border
-                                }))
-                                .cursor_pointer()
-                                .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_model(&provider_id, &model_name, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(9.))
-                                        .font_family(theme::MONO)
-                                        .text_color(rgb(if selected {
-                                            theme::colors().accent
-                                        } else {
-                                            theme::colors().text
-                                        }))
-                                        .child(model.clone()),
-                                )
-                                .when(selected, |row| {
-                                    row.child(ui::icon("check", 9., theme::colors().accent))
-                                }),
-                        );
-                    }
-                    card = card.child(models);
-                }
-                if provider_active {
-                    if let Some(model) = active_model.as_deref() {
-                        if provider.models.iter().any(|candidate| candidate == model) {
-                            card = card.child(self.context_limit_row(provider, model, cx));
-                        }
-                    }
-                }
-                section = section.child(card);
-            }
-            section = section.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("agent-provider-add")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(theme::colors().border))
-                            .bg(rgb(theme::colors().panel_alt))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_provider_form(None, cx);
-                            }))
-                            .child(ui::icon("plus", 10., theme::colors().muted))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme::colors().text))
-                                    .child(tr!("添加供应商", "Add provider")),
-                            ),
-                    )
+                    .child(ui::section_label(tr!("供应商", "PROVIDERS")))
+                    .child(ui::chip(&provider_count, theme::colors().faint))
+                    .child(div().flex_1())
                     .child(
                         div()
                             .id("agent-provider-import")
-                            .h(px(28.))
-                            .px(px(10.))
+                            .h(px(26.))
+                            .px(px(9.))
                             .flex()
                             .items_center()
                             .gap_1()
@@ -3326,13 +3039,67 @@ impl AgentPanel {
                             .child(ui::icon("download", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme::colors().text))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().muted))
                                     .child(tr!("从 ZCode 导入", "Import from ZCode")),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "使用 OpenAI 兼容接口。添加供应商后，可在下方选择当前模型。",
+                        "OpenAI-compatible endpoints. Add a provider, then choose the active model below."
+                    )),
+            );
+
+        let form = self.provider_form.as_ref();
+        for (index, provider) in self.config.providers.iter().enumerate() {
+            if let Some(form) = form.filter(|form| form.editing == Some(index)) {
+                section = section.child(self.provider_form_card(form, cx));
+            } else {
+                section = section.child(self.provider_card(index, provider, cx));
+            }
+        }
+        if let Some(form) = form.filter(|form| form.editing.is_none()) {
+            section = section.child(self.provider_form_card(form, cx));
+        } else if form.is_none() {
+            section = section.child(
+                div()
+                    .id("agent-provider-add")
+                    .h(px(42.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme::colors().hover))
+                            .border_color(rgb(theme::colors().accent))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_provider_form(None, cx);
+                    }))
+                    .child(ui::icon("plus", 12., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("添加供应商", "Add provider")),
+                    ),
             );
         }
+
         section = section.child(
             div()
                 .flex()
@@ -3375,6 +3142,425 @@ impl AgentPanel {
             );
         }
         section.into_any_element()
+    }
+
+    fn provider_card(
+        &self,
+        index: usize,
+        provider: &config::ProviderConfig,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let provider_active = self.config.active_provider.as_deref() == Some(&provider.id);
+        let active_model = self.config.active_model.clone();
+        let model_count = format!("{} {}", provider.models.len(), tr!("个模型", "models"));
+        let key_configured = !provider.api_key.trim().is_empty();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(if provider_active {
+                theme::colors().accent
+            } else {
+                theme::colors().border
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(provider.name.clone()),
+                                    )
+                                    .when(provider_active, |row| {
+                                        row.child(ui::chip(
+                                            tr!("使用中", "ACTIVE"),
+                                            theme::colors().accent,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(model_count),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ui::icon("network", 10., theme::colors().muted))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(8.5))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(provider.base_url.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(div().size(px(6.)).rounded_full().bg(rgb(
+                                                if key_configured {
+                                                    theme::colors().green
+                                                } else {
+                                                    theme::colors().faint
+                                                },
+                                            )))
+                                            .child(
+                                                div()
+                                                    .text_size(px(8.5))
+                                                    .text_color(rgb(theme::colors().faint))
+                                                    .child(if key_configured {
+                                                        tr!("密钥已保存", "Key saved")
+                                                    } else {
+                                                        tr!("未设置密钥", "No key")
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("agent-provider-edit-{index}").into(),
+                                    ))
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_provider_form(Some(index), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("编辑", "Edit")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("agent-provider-delete-{index}").into(),
+                                    ))
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_provider(index, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().red))
+                                            .child(tr!("删除", "Delete")),
+                                    ),
+                            ),
+                    ),
+            );
+
+        if provider.models.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(10.))
+                    .py(px(9.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("未配置模型", "No models configured")),
+            );
+        } else {
+            let mut models = div().flex().flex_wrap().gap_1();
+            for model in &provider.models {
+                let selected = provider_active && active_model.as_deref() == Some(model.as_str());
+                let provider_id = provider.id.clone();
+                let model_name = model.clone();
+                models = models.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("agent-settings-model-{}-{model}", provider.id).into(),
+                        ))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(5.))
+                        .bg(rgb(if selected {
+                            theme::colors().selection
+                        } else {
+                            theme::colors().elevated
+                        }))
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_model(&provider_id, &model_name, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(if selected {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(model.clone()),
+                        )
+                        .when(selected, |row| {
+                            row.child(ui::icon("check", 9., theme::colors().accent))
+                        }),
+                );
+            }
+            card = card.child(models);
+        }
+        if provider_active {
+            if let Some(model) = active_model.as_deref() {
+                if provider.models.iter().any(|candidate| candidate == model) {
+                    card = card.child(self.context_limit_row(provider, model, cx));
+                }
+            }
+        }
+        card
+    }
+
+    fn provider_form_card(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
+        let editing = form.editing.is_some();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        let in_model_input = this.provider_form.as_ref().is_some_and(|form| {
+                            form.model_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window)
+                        });
+                        if in_model_input {
+                            this.add_provider_model(window, cx);
+                        } else {
+                            this.save_provider_form(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.provider_form = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(if editing {
+                                tr!("编辑供应商", "Edit provider")
+                            } else {
+                                tr!("添加供应商", "Add provider")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(if editing {
+                                tr!(
+                                    "修改接口地址、密钥或模型列表。",
+                                    "Change the endpoint, key or model list."
+                                )
+                            } else {
+                                tr!(
+                                    "填写 OpenAI 兼容接口地址与密钥，再添加至少一个模型。",
+                                    "Enter an OpenAI-compatible endpoint and key, then add at least one model."
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.provider_field(tr!("名称", "NAME"), form.name.clone())),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            self.provider_field(tr!("Base URL", "BASE URL"), form.base_url.clone()),
+                        ),
+                    ),
+            )
+            .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .line_height(px(13.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(if editing {
+                        tr!(
+                            "密钥只保存在本机；留空不会改动现有密钥。",
+                            "The key stays on this machine; leave the field blank to keep it."
+                        )
+                    } else {
+                        tr!(
+                            "本地服务可留空。密钥只保存在本机，不会写入工作区。",
+                            "Optional for local servers. The key stays on this machine."
+                        )
+                    }),
+            )
+            .child(ui::divider())
+            .child(self.provider_models_field(form, cx));
+
+        if let Some(error) = &form.error {
+            panel = panel.child(
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().red))
+                    .text_size(px(9.))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().red))
+                    .child(error.clone()),
+            );
+        }
+
+        panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pt(px(2.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!(
+                            "保存后可在供应商卡片中切换模型。",
+                            "After saving, switch models from the provider card."
+                        )),
+                )
+                .child(
+                    div()
+                        .id("agent-provider-cancel")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .bg(rgb(theme::colors().panel))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.provider_form = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(tr!("取消", "Cancel")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("agent-provider-save")
+                        .h(px(30.))
+                        .px(px(14.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(rgb(theme::colors().accent))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_provider_form(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(theme::colors().bg))
+                                .child(tr!("保存供应商", "Save provider")),
+                        ),
+                ),
+        )
     }
 
     fn context_limit_row(
@@ -3594,99 +3780,64 @@ impl AgentPanel {
     }
 
     fn provider_models_field(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(ui::section_label(tr!("模型列表", "MODELS")))
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .text_color(rgb(theme::colors().faint))
-                            .child(form.models.len().to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .h(px(30.))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .items_center()
-                            .px(px(8.))
-                            .rounded(px(5.))
-                            .bg(rgb(theme::colors().bg))
-                            .border_1()
-                            .border_color(rgb(theme::colors().border))
-                            .child(form.model_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("agent-provider-add-model")
-                            .h(px(30.))
-                            .px(px(9.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded(px(5.))
-                            .bg(rgb(theme::colors().accent))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .tooltip(ui::tooltip(tr!(
-                                "添加模型，不会影响已有模型",
-                                "Add a model without replacing the existing ones"
-                            )))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_provider_model(window, cx);
-                            }))
-                            .child(ui::icon("plus", 9., theme::colors().bg))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(theme::colors().bg))
-                                    .child(tr!("添加模型", "Add model")),
-                            ),
-                    ),
-            );
+        let model_count = form.models.len().to_string();
+        let mut section = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::section_label(tr!("模型", "MODELS")))
+                .child(ui::chip(&model_count, theme::colors().faint))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!("至少添加一个", "At least one")),
+                ),
+        );
+
         if form.models.is_empty() {
             section = section.child(
                 div()
-                    .text_size(px(9.))
-                    .text_color(rgb(theme::colors().faint))
-                    .child(tr!(
-                        "还没有模型。一个供应商可以添加多个模型，至少添加一个后才能保存。",
-                        "No models yet. A provider can own many models; add at least one to save."
-                    )),
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(12.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(theme::colors().border))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .line_height(px(14.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "还没有模型。在下方输入模型 ID 后点击添加。",
+                                "No models yet. Enter a model id below and add it."
+                            )),
+                    ),
             );
         } else {
             for (index, model) in form.models.iter().enumerate() {
                 section = section.child(
                     div()
-                        .h(px(27.))
-                        .px(px(8.))
+                        .h(px(32.))
+                        .px(px(10.))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .rounded(px(5.))
+                        .rounded(px(6.))
                         .bg(rgb(theme::colors().bg))
                         .border_1()
                         .border_color(rgb(theme::colors().border_soft))
+                        .child(ui::icon("sparkles", 10., theme::colors().muted))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.5))
+                                .text_size(px(10.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().text))
                                 .child(model.clone()),
@@ -3696,11 +3847,11 @@ impl AgentPanel {
                                 .id(ElementId::Name(
                                     format!("agent-provider-model-remove-{index}").into(),
                                 ))
-                                .size(px(20.))
+                                .size(px(24.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded_sm()
+                                .rounded(px(4.))
                                 .cursor_pointer()
                                 .tooltip(ui::tooltip(tr!("移除该模型", "Remove this model")))
                                 .hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -3712,7 +3863,52 @@ impl AgentPanel {
                 );
             }
         }
-        section
+
+        section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .h(px(32.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::colors().bg))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .child(form.model_input.clone()),
+                )
+                .child(
+                    div()
+                        .id("agent-provider-add-model")
+                        .h(px(32.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .bg(rgb(theme::colors().panel))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_provider_model(window, cx);
+                        }))
+                        .child(ui::icon("plus", 10., theme::colors().muted))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(tr!("添加模型", "Add model")),
+                        ),
+                ),
+        )
     }
 
     fn provider_field(&self, label: &str, input: gpui::Entity<TextInput>) -> Div {
@@ -3723,7 +3919,8 @@ impl AgentPanel {
             .child(ui::section_label(label))
             .child(
                 div()
-                    .h(px(30.))
+                    .h(px(32.))
+                    .w_full()
                     .flex()
                     .items_center()
                     .px(px(8.))
