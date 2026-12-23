@@ -553,6 +553,7 @@ enum PageKind {
     Prompts,
     Ccfddl,
     Coolpaper,
+    HuggingFace,
     Settings,
     Item(i64),
     Note { item_id: i64, path: PathBuf },
@@ -566,6 +567,7 @@ enum PageKind {
 enum WebPageKind {
     Ccfddl,
     Coolpaper,
+    HuggingFace,
 }
 
 impl WebPageKind {
@@ -573,6 +575,7 @@ impl WebPageKind {
         match self {
             Self::Ccfddl => "ccfddl",
             Self::Coolpaper => "coolpaper",
+            Self::HuggingFace => "Hugging Face",
         }
     }
 
@@ -580,6 +583,7 @@ impl WebPageKind {
         match self {
             Self::Ccfddl => "globe",
             Self::Coolpaper => "newspaper",
+            Self::HuggingFace => "smile",
         }
     }
 
@@ -587,6 +591,7 @@ impl WebPageKind {
         match self {
             Self::Ccfddl => ui::web_page::CCFDDL_URL,
             Self::Coolpaper => ui::coolpaper::URL,
+            Self::HuggingFace => ui::huggingface::URL,
         }
     }
 }
@@ -1431,6 +1436,8 @@ struct OpenLiterature {
     ccfddl_error: Option<String>,
     coolpaper_page: Option<WebPage>,
     coolpaper_error: Option<String>,
+    huggingface_page: Option<WebPage>,
+    huggingface_error: Option<String>,
     search_menu_open: bool,
     expanded_dirs: HashSet<PathBuf>,
     selected_dir: PathBuf,
@@ -1935,6 +1942,8 @@ impl OpenLiterature {
             ccfddl_error: None,
             coolpaper_page: None,
             coolpaper_error: None,
+            huggingface_page: None,
+            huggingface_error: None,
             search_menu_open: false,
             expanded_dirs,
             selected_dir,
@@ -2173,6 +2182,7 @@ impl OpenLiterature {
         match kind {
             WebPageKind::Ccfddl => self.ccfddl_page.as_ref(),
             WebPageKind::Coolpaper => self.coolpaper_page.as_ref(),
+            WebPageKind::HuggingFace => self.huggingface_page.as_ref(),
         }
     }
 
@@ -2180,6 +2190,7 @@ impl OpenLiterature {
         match kind {
             WebPageKind::Ccfddl => self.ccfddl_error.as_ref(),
             WebPageKind::Coolpaper => self.coolpaper_error.as_ref(),
+            WebPageKind::HuggingFace => self.huggingface_error.as_ref(),
         }
     }
 
@@ -2196,10 +2207,11 @@ impl OpenLiterature {
         let script = match kind {
             WebPageKind::Ccfddl => None,
             WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
+            WebPageKind::HuggingFace => Some(ui::huggingface::SCRIPT),
         };
         match WebPage::new(window, cx, kind.url(), script) {
             Ok(page) => {
-                let messages = (kind == WebPageKind::Coolpaper).then(|| page.messages());
+                let messages = (kind != WebPageKind::Ccfddl).then(|| page.messages());
                 match kind {
                     WebPageKind::Ccfddl => {
                         self.ccfddl_page = Some(page);
@@ -2209,14 +2221,19 @@ impl OpenLiterature {
                         self.coolpaper_page = Some(page);
                         self.coolpaper_error = None;
                     }
+                    WebPageKind::HuggingFace => {
+                        self.huggingface_page = Some(page);
+                        self.huggingface_error = None;
+                    }
                 }
                 if let Some(messages) = messages {
-                    self.listen_to_coolpaper(messages, cx);
+                    self.listen_to_page(kind, messages, cx);
                 }
             }
             Err(error) => match kind {
                 WebPageKind::Ccfddl => self.ccfddl_error = Some(error.to_string()),
                 WebPageKind::Coolpaper => self.coolpaper_error = Some(error.to_string()),
+                WebPageKind::HuggingFace => self.huggingface_error = Some(error.to_string()),
             },
         }
     }
@@ -2231,6 +2248,7 @@ impl OpenLiterature {
         let page_kind = match kind {
             WebPageKind::Ccfddl => PageKind::Ccfddl,
             WebPageKind::Coolpaper => PageKind::Coolpaper,
+            WebPageKind::HuggingFace => PageKind::HuggingFace,
         };
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
@@ -2269,24 +2287,25 @@ impl OpenLiterature {
         self.set_status(message, cx);
     }
 
-    /// Handles messages posted by the papers.cool script. Imports run on the
+    /// Handles messages posted by an embedded paper page. Imports run on the
     /// background executor so a slow PDF download never blocks the UI.
-    fn listen_to_coolpaper(
+    fn listen_to_page(
         &self,
+        kind: WebPageKind,
         messages: async_channel::Receiver<String>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
             while let Ok(raw) = messages.recv().await {
-                let Some(event) = ui::coolpaper::Event::parse(&raw) else {
+                let Some(message) = ui::web_page::PageMessage::parse(&raw) else {
                     continue;
                 };
-                let _ = this.update(cx, |this, cx| match event {
-                    ui::coolpaper::Event::Import {
+                let _ = this.update(cx, |this, cx| match message {
+                    ui::web_page::PageMessage::Import {
                         id, branch, url, ..
-                    } => this.start_coolpaper_import(id, branch, url, cx),
-                    ui::coolpaper::Event::OpenExternal { url } => {
-                        if ui::coolpaper::is_web_url(&url) {
+                    } => this.start_page_import(kind, id, branch, url, cx),
+                    ui::web_page::PageMessage::OpenExternal { url } => {
+                        if ui::web_page::is_web_url(&url) {
                             cx.open_url(&url);
                         }
                     }
@@ -2296,8 +2315,9 @@ impl OpenLiterature {
         .detach();
     }
 
-    fn start_coolpaper_import(
+    fn start_page_import(
         &mut self,
+        kind: WebPageKind,
         id: String,
         branch: String,
         url: String,
@@ -2352,8 +2372,8 @@ impl OpenLiterature {
                     }
                 };
                 this.set_status(message.clone(), cx);
-                if let Some(page) = &this.coolpaper_page {
-                    page.evaluate_script(&ui::coolpaper::import_result_script(&id, ok, &message));
+                if let Some(page) = this.web_page(kind) {
+                    page.evaluate_script(&ui::web_page::import_result_script(&id, ok, &message));
                 }
                 cx.notify();
             });
@@ -2717,6 +2737,7 @@ impl OpenLiterature {
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Ccfddl => "ccfddl".to_string(),
             PageKind::Coolpaper => "coolpaper".to_string(),
+            PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Item(item_id) => self
                 .library
@@ -2768,6 +2789,7 @@ impl OpenLiterature {
             PageKind::Prompts => "sparkles",
             PageKind::Ccfddl => "globe",
             PageKind::Coolpaper => "newspaper",
+            PageKind::HuggingFace => "smile",
             PageKind::Settings => "settings",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
@@ -6272,6 +6294,11 @@ impl OpenLiterature {
                 .iter()
                 .any(|tab| tab.id == id && tab.kind == PageKind::Coolpaper)
         });
+        let huggingface_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::HuggingFace)
+        });
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -6465,6 +6492,51 @@ impl OpenLiterature {
                                         theme::colors().muted
                                     }))
                                     .child("coolpaper"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("open-huggingface")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(if huggingface_active {
+                                rgb(theme::colors().active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!(
+                                "打开 Hugging Face 每日论文",
+                                "Open Hugging Face daily papers"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
+                            }))
+                            .child(ui::icon(
+                                "smile",
+                                12.,
+                                if huggingface_active {
+                                    theme::colors().text_strong
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_family(theme::MONO)
+                                    .font_weight(theme::medium())
+                                    .text_color(rgb(if huggingface_active {
+                                        theme::colors().text_strong
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child("Hugging Face daily paper"),
                             ),
                     ),
             )
@@ -8072,11 +8144,16 @@ impl OpenLiterature {
             matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _))) && !overlays;
         let coolpaper_visible =
             matches!(active.as_ref(), Some((PageKind::Coolpaper, _, _, _))) && !overlays;
+        let huggingface_visible =
+            matches!(active.as_ref(), Some((PageKind::HuggingFace, _, _, _))) && !overlays;
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
         if let Some(page) = &self.coolpaper_page {
             page.set_visible(coolpaper_visible);
+        }
+        if let Some(page) = &self.huggingface_page {
+            page.set_visible(huggingface_visible);
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -8103,6 +8180,9 @@ impl OpenLiterature {
                 .into_any_element(),
             Some((PageKind::Coolpaper, _, _, _)) => self
                 .render_web_page(cx, coolpaper_visible, WebPageKind::Coolpaper)
+                .into_any_element(),
+            Some((PageKind::HuggingFace, _, _, _)) => self
+                .render_web_page(cx, huggingface_visible, WebPageKind::HuggingFace)
                 .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _)) => self
                 .render_item_page(item_id, window, cx)
@@ -9317,6 +9397,11 @@ impl OpenLiterature {
                         WebPageKind::Coolpaper => tr!(
                             "论文推荐页面正在加载，每篇论文旁会显示「导入」按钮。",
                             "Paper recommendations are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::HuggingFace => tr!(
+                            "每日论文页面正在加载，每篇论文旁会显示「导入」按钮。",
+                            "Daily papers are loading. Each paper will get an Import button."
                         )
                         .to_string(),
                     },
