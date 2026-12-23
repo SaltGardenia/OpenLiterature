@@ -96,11 +96,13 @@ pub fn import_with_pdf(
             }
         }
     };
-    if let Some(bytes) = &pdf_bytes {
-        if !bytes.starts_with(b"%PDF") {
-            bail!("下载到的文件不是 PDF：{}", paper.pdf_url);
+    let pdf_bytes = match pdf_bytes {
+        Some(bytes) if !bytes.starts_with(b"%PDF") => {
+            pdf_error = Some(format!("下载到的文件不是 PDF：{}", paper.pdf_url));
+            None
         }
-    }
+        bytes => bytes,
+    };
 
     let key = unique_key(root, &paper)?;
     let folder = root.join("items").join(&key);
