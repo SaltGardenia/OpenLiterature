@@ -1,0 +1,34 @@
+name: ci
+
+# Release builds run on Windows, macOS and Linux only after a version PR is
+# merged, which is too late to catch platform-only compile errors. This check
+# compiles the Windows target on every dev PR; macOS and Linux are covered by
+# the local test command and the release matrix.
+on:
+  pull_request:
+    branches: [dev]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build-check:
+    # release-please PRs are authored by github-actions[bot]; GitHub parks
+    # their pull_request runs as action_required until a human approves them.
+    # Their content is version metadata only, so skip the duplicate check.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check Windows build
+        run: cargo check --locked --bin openliterature
