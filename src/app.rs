@@ -7083,7 +7083,8 @@ impl OpenLiterature {
         }
 
         let mut header = div()
-            .h(px(36.))
+            // Keep the divider level with the workspace tab bar's bottom edge.
+            .h(theme::TAB_BAR_H)
             .flex()
             .items_center()
             .justify_between()
