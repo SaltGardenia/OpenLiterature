@@ -82,15 +82,21 @@
     return "";
   };
 
-  var style = document.createElement("style");
-  style.textContent =
-    ".openlit-hf-actions{margin:-4px 0 8px;display:flex;align-items:center;gap:8px;}" +
-    ".openlit-hf-actions .openlit-import{appearance:none;border:1px solid #f59e0b;background:transparent;color:#b45309;border-radius:6px;padding:2px 8px;font-size:12px;line-height:18px;font-weight:600;cursor:pointer;white-space:nowrap;font-family:inherit;}" +
-    ".openlit-hf-actions .openlit-import:hover{background:#fef3c7;}" +
-    '.openlit-hf-actions .openlit-import[data-state="pending"]{border-color:#9ca3af;color:#6b7280;cursor:default;background:transparent;}' +
-    '.openlit-hf-actions .openlit-import[data-state="done"]{border-color:#86efac;color:#15803d;cursor:default;background:transparent;}' +
-    "@media (prefers-color-scheme: dark){.openlit-hf-actions .openlit-import{color:#fbbf24;border-color:#b45309;}.openlit-hf-actions .openlit-import:hover{background:#422006;}.openlit-hf-actions .openlit-import[data-state=done]{color:#4ade80;border-color:#166534;}}";
-  (document.head || document.documentElement).appendChild(style);
+  // WebView2 runs the injected script before the document element exists, so
+  // the stylesheet is installed only once the DOM is ready.
+  var installStyle = function () {
+    var root = document.head || document.documentElement;
+    if (!root) return;
+    var style = document.createElement("style");
+    style.textContent =
+      ".openlit-hf-actions{margin:-4px 0 8px;display:flex;align-items:center;gap:8px;}" +
+      ".openlit-hf-actions .openlit-import{appearance:none;border:1px solid #f59e0b;background:transparent;color:#b45309;border-radius:6px;padding:2px 8px;font-size:12px;line-height:18px;font-weight:600;cursor:pointer;white-space:nowrap;font-family:inherit;}" +
+      ".openlit-hf-actions .openlit-import:hover{background:#fef3c7;}" +
+      '.openlit-hf-actions .openlit-import[data-state="pending"]{border-color:#9ca3af;color:#6b7280;cursor:default;background:transparent;}' +
+      '.openlit-hf-actions .openlit-import[data-state="done"]{border-color:#86efac;color:#15803d;cursor:default;background:transparent;}' +
+      "@media (prefers-color-scheme: dark){.openlit-hf-actions .openlit-import{color:#fbbf24;border-color:#b45309;}.openlit-hf-actions .openlit-import:hover{background:#422006;}.openlit-hf-actions .openlit-import[data-state=done]{color:#4ade80;border-color:#166534;}}";
+    root.appendChild(style);
+  };
 
   var paperId = function (href) {
     var path;
@@ -162,6 +168,7 @@
   };
 
   var start = function () {
+    installStyle();
     indexLinks();
     decorateAll();
     if (window.MutationObserver) {
