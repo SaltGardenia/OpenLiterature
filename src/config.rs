@@ -87,6 +87,45 @@ impl ShortcutConfig {
     }
 }
 
+/// Better BibTeX-style export preferences. These live in the workspace config
+/// so every library keeps its own citation-key formula and auto-export target.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BibtexConfig {
+    pub formula: String,
+    pub lowercase_keys: bool,
+    pub biblatex: bool,
+    pub escape_latex: bool,
+    pub include_abstract: bool,
+    pub include_notes: bool,
+    pub include_files: bool,
+    pub include_tags: bool,
+    /// File name inside `<library>/exports`.
+    pub filename: String,
+    /// Rewrite the export whenever the library changes.
+    pub auto_update: bool,
+    /// Scope of the auto-export, e.g. `all` or `collection:12`.
+    pub auto_scope: String,
+}
+
+impl Default for BibtexConfig {
+    fn default() -> Self {
+        Self {
+            formula: "auth.lower + shorttitle(3, 3) + year".into(),
+            lowercase_keys: true,
+            biblatex: false,
+            escape_latex: true,
+            include_abstract: false,
+            include_notes: false,
+            include_files: false,
+            include_tags: true,
+            filename: "library.bib".into(),
+            auto_update: false,
+            auto_scope: "all".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -108,6 +147,7 @@ pub struct Config {
     pub default_note_template: String,
     #[serde(default, skip_serializing_if = "ShortcutConfig::is_empty")]
     pub shortcuts: ShortcutConfig,
+    pub bibtex: BibtexConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -741,6 +781,12 @@ pub fn save_default_note_template(root: &Path, template: Option<&str>) -> Result
 pub fn save_shortcuts(shortcuts: &ShortcutConfig) -> Result<()> {
     let mut config = load();
     config.shortcuts = shortcuts.clone();
+    save(&config)
+}
+
+pub fn save_bibtex(bibtex: &BibtexConfig) -> Result<()> {
+    let mut config = load();
+    config.bibtex = bibtex.clone();
     save(&config)
 }
 
