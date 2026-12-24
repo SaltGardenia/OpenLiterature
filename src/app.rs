@@ -30,11 +30,12 @@ use crate::{
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
     i18n::{self, item_type_label, tr},
-    net, pdf_translate, theme,
+    net, pdf, pdf_full_translate, pdf_translate, theme,
     ui::{
         self,
         bib_export::{BibExportEvent, BibExportPage},
         citation_graph::{CitationGraphEvent, CitationGraphPage},
+        full_translate_page::{FullTranslatePage, FullTranslatePageEvent},
         graph_view::{GraphEvent, GraphView},
         library_stats::{LibraryStatsEvent, LibraryStatsPage},
         note_workspace::{NoteEvent, NoteWorkspace},
@@ -568,6 +569,7 @@ enum PageKind {
     CitationGraph,
     BibExport,
     Translate,
+    FullTranslate,
     Templates,
     Prompts,
     Models,
@@ -703,7 +705,11 @@ impl TopMenu {
                 TopMenuAction::Graph,
                 TopMenuAction::CitationGraph,
             ],
-            Self::Tools => &[TopMenuAction::ExportBib, TopMenuAction::Translate],
+            Self::Tools => &[
+                TopMenuAction::ExportBib,
+                TopMenuAction::Translate,
+                TopMenuAction::FullTranslate,
+            ],
             Self::Agent => &[
                 TopMenuAction::Prompts,
                 TopMenuAction::Skills,
@@ -726,6 +732,7 @@ enum TopMenuAction {
     CitationGraph,
     ExportBib,
     Translate,
+    FullTranslate,
     Prompts,
     Skills,
     Mcp,
@@ -743,6 +750,7 @@ impl TopMenuAction {
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
+            Self::FullTranslate => tr!("全篇翻译", "Whole-document translation"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
@@ -1306,6 +1314,10 @@ enum TabContent {
         entity: Entity<TranslatePage>,
         _subscription: gpui::Subscription,
     },
+    FullTranslate {
+        entity: Entity<FullTranslatePage>,
+        _subscription: gpui::Subscription,
+    },
 }
 
 struct Tab {
@@ -1425,6 +1437,11 @@ struct TreeMenu {
 struct TabMenu {
     position: gpui::Point<gpui::Pixels>,
     tab_id: u64,
+}
+
+struct GetTranslationMenu {
+    position: gpui::Point<gpui::Pixels>,
+    item_id: i64,
 }
 
 struct MetadataFetch {
@@ -1702,6 +1719,7 @@ struct OpenLiterature {
     template_rename: Option<TemplateRename>,
     prompt_edit: Option<PromptEdit>,
     tree_menu: Option<TreeMenu>,
+    get_translation_menu: Option<GetTranslationMenu>,
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
     settings_section: SettingsSection,
@@ -1757,23 +1775,36 @@ struct OpenLiterature {
     /// Version from an update the user asked to install, loaded from the
     /// machine-local notice file so the badge survives the relaunch.
     update_installed_notice: Option<String>,
-    /// Free PDF translations started from the item page, keyed by item id.
+    /// PDF translations started from the item page, keyed by item id.
     pdf_translation: HashMap<i64, PdfTranslationJob>,
+    /// A generated translation PDF to open once the workspace can access a window.
+    pending_pdf_open: Option<(i64, PathBuf)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdfTranslationEngine {
+    PdfTranslator,
+    YouyaYi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PdfTranslationPhase {
+    Preparing,
     Uploading,
     Inspecting,
     Queued { position: u64, total: u64 },
     Translating { percent: u8 },
+    TranslatingPage { page: usize, total: usize },
+    Rendering,
     Downloading,
     Done,
     Failed,
+    QuotaExhausted,
 }
 
 #[derive(Clone, Debug)]
 struct PdfTranslationJob {
+    engine: PdfTranslationEngine,
     generation: u64,
     file_index: usize,
     file_count: usize,
@@ -1785,7 +1816,9 @@ impl PdfTranslationJob {
     fn active(&self) -> bool {
         !matches!(
             self.phase,
-            PdfTranslationPhase::Done | PdfTranslationPhase::Failed
+            PdfTranslationPhase::Done
+                | PdfTranslationPhase::Failed
+                | PdfTranslationPhase::QuotaExhausted
         )
     }
 }
@@ -2293,6 +2326,7 @@ impl OpenLiterature {
             template_rename: None,
             prompt_edit: None,
             tree_menu: None,
+            get_translation_menu: None,
             settings_path_input,
             settings_path_error: None,
             settings_section: SettingsSection::General,
@@ -2337,6 +2371,7 @@ impl OpenLiterature {
             update_auto_checked: false,
             update_installed_notice: update::load_installed_notice(),
             pdf_translation: HashMap::new(),
+            pending_pdf_open: None,
         };
         app.update_bibtex_auto_export();
         app.spawn_sync_loop(cx);
@@ -2640,6 +2675,43 @@ impl OpenLiterature {
             id,
             kind: PageKind::Translate,
             content: Some(TabContent::Translate {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_full_translate_tab(&mut self, cx: &mut Context<Self>) {
+        let existing = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::FullTranslate { entity, .. }) => Some((tab.id, entity.clone())),
+            _ => None,
+        });
+        if let Some((id, entity)) = existing {
+            entity.update(cx, |page, cx| page.refresh_agent(cx));
+            self.active_tab = Some(id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| FullTranslatePage::new(cx));
+        let subscription =
+            cx.subscribe(
+                &entity,
+                |this, _, event: &FullTranslatePageEvent, cx| match event {
+                    FullTranslatePageEvent::OpenModels => {
+                        this.open_agent_tool_page(AgentToolPage::Models, cx)
+                    }
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::FullTranslate,
+            content: Some(TabContent::FullTranslate {
                 entity,
                 _subscription: subscription,
             }),
@@ -3595,6 +3667,7 @@ impl OpenLiterature {
             | Some(TabContent::CitationGraph { .. })
             | Some(TabContent::BibExport { .. })
             | Some(TabContent::Translate { .. })
+            | Some(TabContent::FullTranslate { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -3720,6 +3793,7 @@ impl OpenLiterature {
             PageKind::CitationGraph => tr!("引用关系图", "Citation graph").to_string(),
             PageKind::BibExport => tr!("导出 BibTeX", "Export BibTeX").to_string(),
             PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
+            PageKind::FullTranslate => tr!("全篇翻译", "Whole-document translation").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -3788,6 +3862,7 @@ impl OpenLiterature {
             PageKind::CitationGraph => "network",
             PageKind::BibExport => "download",
             PageKind::Translate => "globe",
+            PageKind::FullTranslate => "book-open",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -5871,6 +5946,192 @@ impl OpenLiterature {
         self.open_note_path(item_id, path, window, cx);
     }
 
+    /// Translate every source PDF in an item folder with YouyaTranslate and
+    /// write bilingual/translated PDFs next to the originals.
+    fn start_full_translation(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if self
+            .pdf_translation
+            .get(&item_id)
+            .is_some_and(PdfTranslationJob::active)
+        {
+            return;
+        }
+        let settings = config::load().full_translate;
+        if let Err(error) = pdf_full_translate::validate(&settings) {
+            self.set_status(format!("{error:#}"), cx);
+            self.open_full_translate_tab(cx);
+            return;
+        }
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let pdfs = scan_item_files(&item.folder)
+            .into_iter()
+            .filter(|path| pdf_translate::is_source_pdf(path))
+            .collect::<Vec<_>>();
+        if pdfs.is_empty() {
+            self.set_status(
+                tr!(
+                    "这个文件夹中没有可翻译的 PDF",
+                    "No PDFs to translate in this folder"
+                ),
+                cx,
+            );
+            return;
+        }
+        let generation = self
+            .pdf_translation
+            .get(&item_id)
+            .map(|job| job.generation)
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let file_count = pdfs.len();
+        self.pdf_translation.insert(
+            item_id,
+            PdfTranslationJob {
+                engine: PdfTranslationEngine::YouyaYi,
+                generation,
+                file_index: 1,
+                file_count,
+                phase: PdfTranslationPhase::Preparing,
+                error: None,
+            },
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            macro_rules! fail {
+                ($message:expr) => {{
+                    let _ = this.update(cx, |this, cx| {
+                        this.fail_pdf_translation(item_id, generation, $message, cx);
+                    });
+                    return;
+                }};
+            }
+            let mut first_output: Option<PathBuf> = None;
+            for (index, pdf) in pdfs.iter().enumerate() {
+                let file_index = index + 1;
+                macro_rules! set_phase {
+                    ($phase:expr) => {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.set_pdf_translation_phase(
+                                    item_id, generation, file_index, file_count, $phase, cx,
+                                );
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    };
+                }
+                let page_count = cx
+                    .background_executor()
+                    .spawn({
+                        let pdf = pdf.clone();
+                        async move { pdf::page_count(&pdf) }
+                    })
+                    .await;
+                let page_count = match page_count {
+                    Ok(count) => count,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                if page_count == 0 {
+                    fail!(tr!("PDF 没有页面", "The PDF has no pages").to_string());
+                }
+                let mut pages = Vec::with_capacity(page_count);
+                for page in 0..page_count {
+                    set_phase!(PdfTranslationPhase::TranslatingPage {
+                        page: page + 1,
+                        total: page_count,
+                    });
+                    let source = cx
+                        .background_executor()
+                        .spawn({
+                            let pdf = pdf.clone();
+                            async move { pdf::page_markdown(&pdf, page) }
+                        })
+                        .await;
+                    let source = match source {
+                        Ok(text) => text,
+                        Err(error) => fail!(format!("{error:#}")),
+                    };
+                    if source.trim().is_empty() {
+                        pages.push(pdf_full_translate::PageTranslation {
+                            page,
+                            source,
+                            translated: String::new(),
+                            skipped: false,
+                        });
+                        continue;
+                    }
+                    if settings.skip_references && pdf_full_translate::is_references_page(&source) {
+                        pages.push(pdf_full_translate::PageTranslation {
+                            page,
+                            source,
+                            translated: String::new(),
+                            skipped: true,
+                        });
+                        continue;
+                    }
+                    let translated = cx
+                        .background_executor()
+                        .spawn({
+                            let settings = settings.clone();
+                            let source = source.clone();
+                            async move { pdf_full_translate::translate_page(&settings, &source) }
+                        })
+                        .await;
+                    let translated = match translated {
+                        Ok(text) => text,
+                        Err(error) => fail!(format!("{error:#}")),
+                    };
+                    pages.push(pdf_full_translate::PageTranslation {
+                        page,
+                        source,
+                        translated,
+                        skipped: false,
+                    });
+                }
+                set_phase!(PdfTranslationPhase::Rendering);
+                let outputs = cx
+                    .background_executor()
+                    .spawn({
+                        let pdf = pdf.clone();
+                        let pages = pages.clone();
+                        let settings = settings.clone();
+                        async move { pdf_full_translate::write_outputs(&pdf, &pages, &settings) }
+                    })
+                    .await;
+                let outputs = match outputs {
+                    Ok(outputs) => outputs,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                if first_output.is_none() {
+                    first_output = outputs.bilingual.clone().or(outputs.mono.clone());
+                }
+            }
+            let open_path = if settings.auto_open {
+                first_output.clone()
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.finish_pdf_translation(item_id, generation, file_count, cx);
+                if let Some(path) = open_path {
+                    this.pending_pdf_open = Some((item_id, path));
+                }
+                this.reload_silent(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Send every source PDF in the item folder through the free
     /// pdftranslator.org guest pipeline, one at a time, and save the English
     /// and bilingual results next to each paper.
@@ -5915,6 +6176,7 @@ impl OpenLiterature {
         self.pdf_translation.insert(
             item_id,
             PdfTranslationJob {
+                engine: PdfTranslationEngine::PdfTranslator,
                 generation,
                 file_index: 1,
                 file_count,
@@ -5999,7 +6261,18 @@ impl OpenLiterature {
                     .await;
                 let submitted = match submitted {
                     Ok(submitted) => submitted,
-                    Err(error) => fail!(format!("{error:#}")),
+                    Err(error) => {
+                        if let Some(quota) = pdf_translate::quota_exceeded(&error) {
+                            let quota = quota.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.quota_exhausted_pdf_translation(
+                                    item_id, generation, quota, cx,
+                                );
+                            });
+                            return;
+                        }
+                        fail!(format!("{error:#}"))
+                    }
                 };
                 set_phase!(match submitted.queue_position {
                     Some(position) if position > 0 => PdfTranslationPhase::Queued {
@@ -6120,6 +6393,63 @@ impl OpenLiterature {
         }
     }
 
+    fn quota_exhausted_pdf_translation(
+        &mut self,
+        item_id: i64,
+        generation: u64,
+        quota: pdf_translate::QuotaExceeded,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = if quota.page_count > quota.free_pages {
+            tr!(
+                format!(
+                    "pdftranslator 每月免费 {} 页，本月额度已用完；下月重置。本文件 {} 页，超出 {} 页需 {} 积分，可改用「有鸭译」。",
+                    quota.free_pages,
+                    quota.page_count,
+                    quota.page_count.saturating_sub(quota.free_pages),
+                    quota.required_credits
+                ),
+                format!(
+                    "pdftranslator offers {} free pages per month and this month's allowance is used up; it resets next month. This file has {} pages; the extra {} pages need {} credits. Try YouyaTranslate instead.",
+                    quota.free_pages,
+                    quota.page_count,
+                    quota.page_count.saturating_sub(quota.free_pages),
+                    quota.required_credits
+                )
+            )
+        } else {
+            tr!(
+                format!(
+                    "pdftranslator 每月免费 {} 页，本月额度已用完；下月重置。本文件 {} 页未超出免费页数，但本月免费额度已用尽，可改用「有鸭译」。",
+                    quota.free_pages, quota.page_count
+                ),
+                format!(
+                    "pdftranslator offers {} free pages per month and this month's allowance is used up; it resets next month. This file has {} pages, within the free allowance, but no free pages remain this month. Try YouyaTranslate instead.",
+                    quota.free_pages, quota.page_count
+                )
+            )
+        }
+        .to_string();
+        let mut updated = false;
+        if let Some(job) = self.pdf_translation.get_mut(&item_id)
+            && job.generation == generation
+        {
+            job.phase = PdfTranslationPhase::QuotaExhausted;
+            job.error = Some(detail.clone());
+            updated = true;
+        }
+        if updated {
+            self.set_status(
+                tr!(
+                    format!("本月额度已用完：{detail}"),
+                    format!("Monthly quota used up: {detail}")
+                ),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
     fn fail_pdf_translation(
         &mut self,
         item_id: i64,
@@ -6128,22 +6458,22 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         let mut updated = false;
+        let mut engine = PdfTranslationEngine::PdfTranslator;
         if let Some(job) = self.pdf_translation.get_mut(&item_id)
             && job.generation == generation
         {
+            engine = job.engine;
             job.phase = PdfTranslationPhase::Failed;
             job.error = Some(message.clone());
             updated = true;
         }
         if updated {
-            self.set_status(
-                format!(
-                    "{}：{}",
-                    tr!("PDF 翻译失败", "PDF translation failed"),
-                    message
-                ),
-                cx,
-            );
+            let prefix = if engine == PdfTranslationEngine::YouyaYi {
+                tr!("全篇翻译失败", "Whole-document translation failed")
+            } else {
+                tr!("PDF 翻译失败", "PDF translation failed")
+            };
+            self.set_status(format!("{prefix}：{message}"), cx);
         }
     }
 
@@ -6155,15 +6485,32 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         let mut finished = false;
+        let mut engine = PdfTranslationEngine::PdfTranslator;
         if let Some(job) = self.pdf_translation.get_mut(&item_id)
             && job.generation == generation
         {
+            engine = job.engine;
             job.phase = PdfTranslationPhase::Done;
             job.error = None;
             finished = true;
         }
         if finished {
-            let message = if file_count > 1 {
+            let message = if engine == PdfTranslationEngine::YouyaYi {
+                if file_count > 1 {
+                    tr!(
+                        format!("有鸭译完成：已生成 {file_count} 个 PDF 的双语/纯译版本"),
+                        format!(
+                            "YouyaTranslate finished: bilingual/translated PDFs for {file_count} files"
+                        )
+                    )
+                } else {
+                    tr!(
+                        "有鸭译完成：双语对照与纯译文 PDF 已保存",
+                        "YouyaTranslate finished: bilingual and translated PDFs were saved"
+                    )
+                    .to_string()
+                }
+            } else if file_count > 1 {
                 tr!(
                     format!("已翻译 {file_count} 个 PDF，英文版与中英对照版已保存"),
                     format!(
@@ -8006,7 +8353,10 @@ impl OpenLiterature {
                 kind,
                 Some(PageKind::Graph | PageKind::LibraryStats | PageKind::CitationGraph)
             ),
-            TopMenu::Tools => matches!(kind, Some(PageKind::BibExport | PageKind::Translate)),
+            TopMenu::Tools => matches!(
+                kind,
+                Some(PageKind::BibExport | PageKind::Translate | PageKind::FullTranslate)
+            ),
             TopMenu::Agent => matches!(
                 kind,
                 Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
@@ -8049,6 +8399,7 @@ impl OpenLiterature {
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
             TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
             TopMenuAction::Translate => self.open_translate_tab(cx),
+            TopMenuAction::FullTranslate => self.open_full_translate_tab(cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
@@ -8331,6 +8682,9 @@ impl Render for OpenLiterature {
         }
         if self.tree_menu.is_some() {
             root = root.child(self.render_tree_menu(cx));
+        }
+        if self.get_translation_menu.is_some() {
+            root = root.child(self.render_get_translation_menu(window, cx));
         }
         if self.columns_menu.is_some() {
             root = root.child(self.render_columns_menu(cx));
@@ -8891,6 +9245,123 @@ impl OpenLiterature {
                             .text_size(px(10.5))
                             .text_color(rgb(theme::colors().text))
                             .child(action.label()),
+                    ),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    fn render_get_translation_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = &self.get_translation_menu else {
+            return div().into_any_element();
+        };
+        let width = 268.0;
+        let window_width = f32::from(window.bounds().size.width);
+        let window_height = f32::from(window.bounds().size.height);
+        let left = (f32::from(menu.position.x) - width + 8.0)
+            .clamp(8.0, (window_width - width - 8.0).max(8.0));
+        let top = if f32::from(menu.position.y) + 112.0 > window_height {
+            (f32::from(menu.position.y) - 108.0).max(8.0)
+        } else {
+            f32::from(menu.position.y) + 4.0
+        };
+        let item_id = menu.item_id;
+        let mut panel = div()
+            .id("get-translation-menu")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(7.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.get_translation_menu = None;
+                cx.notify();
+            }));
+        for (index, (icon, title, detail, full)) in [
+            (
+                "book-open",
+                tr!("有鸭译", "YouyaTranslate"),
+                tr!(
+                    "保留原文版式 · 生成双语与纯译 PDF",
+                    "Keep the original layout · bilingual and translated PDFs"
+                ),
+                true,
+            ),
+            (
+                "globe",
+                tr!(
+                    "pdftranslator（每月免费 30 页）",
+                    "pdftranslator (30 free pages / month)"
+                ),
+                tr!(
+                    "云端免费翻译 · 英文版与中英对照版",
+                    "Free cloud translation · English and bilingual PDFs"
+                ),
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("get-translation-menu-item", index))
+                    .mx(px(4.))
+                    .p(px(8.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.get_translation_menu = None;
+                        if full {
+                            this.start_full_translation(item_id, cx);
+                        } else {
+                            this.start_pdf_translation(item_id, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .mt(px(1.))
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .child(ui::icon(icon, 11., theme::colors().accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(8.))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(detail),
+                            ),
                     ),
             );
         }
@@ -10185,6 +10656,9 @@ impl OpenLiterature {
     }
 
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some((item_id, path)) = self.pending_pdf_open.take() {
+            self.open_pdf_path(item_id, path, window, cx);
+        }
         let stats_entity = self.active_tab.and_then(|id| {
             self.tabs
                 .iter()
@@ -10218,6 +10692,15 @@ impl OpenLiterature {
                 .find(|tab| tab.id == id)
                 .and_then(|tab| match &tab.content {
                     Some(TabContent::Translate { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let full_translate_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::FullTranslate { entity, .. }) => Some(entity.clone()),
                     _ => None,
                 })
         });
@@ -10323,6 +10806,17 @@ impl OpenLiterature {
                 None => div().into_any_element(),
             },
             Some((PageKind::Translate, _, _, _, _)) => match translate_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::FullTranslate, _, _, _, _)) => match full_translate_entity {
                 Some(page) => div()
                     .flex()
                     .flex_col()
@@ -13165,6 +13659,7 @@ impl OpenLiterature {
             let color = match job.phase {
                 PdfTranslationPhase::Done => theme::colors().green,
                 PdfTranslationPhase::Failed => theme::colors().red,
+                PdfTranslationPhase::QuotaExhausted => theme::colors().orange,
                 _ => theme::colors().accent,
             };
             let badge = div()
@@ -13177,11 +13672,19 @@ impl OpenLiterature {
                 .child(pdf_translation_label(job));
             let hint = job.error.clone().or_else(|| {
                 job.active().then(|| {
-                    tr!(
-                        "正在通过 pdftranslator.org 免费翻译，排队位置会实时更新",
-                        "Free translation via pdftranslator.org; the queue position updates live"
-                    )
-                    .to_string()
+                    if job.engine == PdfTranslationEngine::YouyaYi {
+                        tr!(
+                            "有鸭译正在本地排版并逐页翻译，进度会实时更新",
+                            "YouyaTranslate is translating page by page and laying out the result locally"
+                        )
+                        .to_string()
+                    } else {
+                        tr!(
+                            "正在通过 pdftranslator.org 免费翻译，排队位置会实时更新",
+                            "Free translation via pdftranslator.org; the queue position updates live"
+                        )
+                        .to_string()
+                    }
                 })
             });
             match hint {
@@ -13221,19 +13724,32 @@ impl OpenLiterature {
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .opacity(if translation_active { 0.55 } else { 1.0 })
                         .tooltip(ui::tooltip(tr!(
-                            "把文件夹中的英文 PDF 发送到 pdftranslator.org，完成后下载英文版和中英对照版",
-                            "Send the folder's English PDFs to pdftranslator.org and save the English and bilingual results"
+                            "选择有鸭译全篇翻译，或使用 pdftranslator 的每月免费额度",
+                            "Choose YouyaTranslate or pdftranslator's monthly free pages"
                         )))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_pdf_translation(item_id, cx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            let open = this
+                                .get_translation_menu
+                                .as_ref()
+                                .is_some_and(|menu| menu.item_id == item_id);
+                            this.get_translation_menu = if open {
+                                None
+                            } else {
+                                Some(GetTranslationMenu {
+                                    position: event.position(),
+                                    item_id,
+                                })
+                            };
+                            cx.notify();
                         }))
                         .child(ui::icon("sparkles", 11., theme::colors().purple))
                         .child(
                             div()
                                 .text_size(px(9.))
                                 .text_color(rgb(theme::colors().text))
-                                .child(tr!("获取免费 PDF 翻译", "FREE PDF TRANSLATION")),
-                        ),
+                                .child(tr!("获取翻译", "GET TRANSLATION")),
+                        )
+                        .child(ui::icon("chevron-down", 8., theme::colors().muted)),
                 )
                 .child(
                     div()
@@ -17825,6 +18341,9 @@ fn pdf_translation_label(job: &PdfTranslationJob) -> String {
         String::new()
     };
     match job.phase {
+        PdfTranslationPhase::Preparing => {
+            format!("{prefix}{}", tr!("准备中…", "Preparing…"))
+        }
         PdfTranslationPhase::Uploading => {
             format!("{prefix}{}", tr!("上传中…", "Uploading…"))
         }
@@ -17843,11 +18362,23 @@ fn pdf_translation_label(job: &PdfTranslationJob) -> String {
         PdfTranslationPhase::Translating { percent } => {
             format!("{prefix}{} {percent}%", tr!("翻译", "Translating"))
         }
+        PdfTranslationPhase::TranslatingPage { page, total } => {
+            format!(
+                "{prefix}{} {page}/{total}",
+                tr!("翻译页面", "Translating page")
+            )
+        }
+        PdfTranslationPhase::Rendering => {
+            format!("{prefix}{}", tr!("排版输出…", "Building PDF…"))
+        }
         PdfTranslationPhase::Downloading => {
             format!("{prefix}{}", tr!("下载中…", "Downloading…"))
         }
         PdfTranslationPhase::Done => tr!("已完成", "Done").to_string(),
         PdfTranslationPhase::Failed => tr!("翻译失败", "Translation failed").to_string(),
+        PdfTranslationPhase::QuotaExhausted => {
+            tr!("本月额度已用完", "Monthly quota used up").to_string()
+        }
     }
 }
 
@@ -18073,6 +18604,7 @@ mod shortcut_tests {
     #[test]
     fn translation_label_shows_queue_position_and_progress() {
         let job = PdfTranslationJob {
+            engine: PdfTranslationEngine::PdfTranslator,
             generation: 1,
             file_index: 2,
             file_count: 3,
@@ -18099,6 +18631,13 @@ mod shortcut_tests {
         };
         let label = pdf_translation_label(&job);
         assert!(!label.contains('/'), "{label}");
+
+        let job = PdfTranslationJob {
+            phase: PdfTranslationPhase::QuotaExhausted,
+            ..job
+        };
+        let label = pdf_translation_label(&job);
+        assert!(label.contains("额度"), "{label}");
     }
 
     #[test]

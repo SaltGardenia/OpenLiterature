@@ -56,6 +56,9 @@ pub fn is_source_pdf(path: &Path) -> bool {
     lower.ends_with(".pdf")
         && !lower.starts_with(OUTPUT_PREFIX_LOWER)
         && !lower.ends_with("_dual.pdf")
+        && !name.starts_with(crate::pdf_full_translate::OUTPUT_PREFIX)
+        && !lower.ends_with("(双语对照).pdf")
+        && !lower.ends_with("(纯译文).pdf")
 }
 
 #[derive(Clone)]
@@ -173,6 +176,9 @@ impl Client {
                 "translation_style": "general",
             }),
         )?;
+        if let Some(quota) = quota_from_quote(&quote) {
+            return Err(quota.into());
+        }
         if !quote.can_submit {
             let reasons = quote.block_reasons.join("、");
             bail!(
@@ -442,11 +448,57 @@ struct InspectionData {
 struct QuoteData {
     quote_id: String,
     #[serde(default)]
+    page_count: u64,
+    #[serde(default)]
+    free_pages: u64,
+    #[serde(default)]
     total_credits: u64,
     #[serde(default)]
     can_submit: bool,
     #[serde(default)]
     block_reasons: Vec<String>,
+}
+
+/// The guest monthly free page allowance is exhausted. This is a terminal but
+/// non-error state: the service did not fail, it simply will not translate for
+/// free until the allowance resets.
+#[derive(Clone, Debug)]
+pub struct QuotaExceeded {
+    pub page_count: u64,
+    pub free_pages: u64,
+    pub required_credits: u64,
+}
+
+impl std::fmt::Display for QuotaExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "pdftranslator 本月免费额度已用完（每月免费 {} 页，本文件 {} 页）",
+            self.free_pages, self.page_count
+        )
+    }
+}
+
+impl std::error::Error for QuotaExceeded {}
+
+pub fn quota_exceeded(error: &anyhow::Error) -> Option<&QuotaExceeded> {
+    error.downcast_ref::<QuotaExceeded>()
+}
+
+fn quota_from_quote(quote: &QuoteData) -> Option<QuotaExceeded> {
+    if quote
+        .block_reasons
+        .iter()
+        .any(|reason| reason.to_ascii_uppercase().contains("QUOTA"))
+    {
+        Some(QuotaExceeded {
+            page_count: quote.page_count,
+            free_pages: quote.free_pages,
+            required_credits: quote.total_credits,
+        })
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -749,6 +801,34 @@ mod tests {
             second.file_name().and_then(|name| name.to_str()),
             Some("PDFTranslator.org_paper (2).pdf")
         );
+    }
+
+    #[test]
+    fn monthly_quota_block_reason_is_not_a_generic_failure() {
+        let quote: QuoteData = serde_json::from_value(json!({
+            "quote_id": "q",
+            "page_count": 36,
+            "free_pages": 30,
+            "translation_credit_pages": 6,
+            "total_credits": 60,
+            "available_credits": 0,
+            "credit_shortfall": 60,
+            "can_submit": false,
+            "block_reasons": ["MONTHLY_QUOTA_EXCEEDED"]
+        }))
+        .unwrap();
+        let quota = quota_from_quote(&quote).expect("quota should be recognized");
+        assert_eq!(quota.page_count, 36);
+        assert_eq!(quota.free_pages, 30);
+        assert_eq!(quota.required_credits, 60);
+
+        let quote: QuoteData = serde_json::from_value(json!({
+            "quote_id": "q",
+            "total_credits": 0,
+            "can_submit": true
+        }))
+        .unwrap();
+        assert!(quota_from_quote(&quote).is_none());
     }
 
     #[test]
