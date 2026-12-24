@@ -85,6 +85,42 @@ impl Default for UpdateState {
     }
 }
 
+/// Badge shown next to the title-bar settings button. It covers both an update
+/// that is currently available/downloaded and the one-shot notice written when
+/// the user starts installing an update (so the next launch can still point at
+/// the About page).
+pub fn badge_visible(phase: UpdatePhase, installed_notice: Option<&str>) -> bool {
+    installed_notice.is_some()
+        || matches!(
+            phase,
+            UpdatePhase::Available | UpdatePhase::Downloading | UpdatePhase::Ready
+        )
+}
+
+const INSTALLED_NOTICE_FILE: &str = "update-installed-notice";
+
+fn installed_notice_path() -> PathBuf {
+    crate::config::app_config_dir().join(INSTALLED_NOTICE_FILE)
+}
+
+/// Version of the update the user asked to install, kept until the About page
+/// is opened after the relaunch.
+pub fn load_installed_notice() -> Option<String> {
+    let version = fs::read_to_string(installed_notice_path()).ok()?;
+    let version = version.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+pub fn save_installed_notice(version: &str) {
+    let directory = crate::config::app_config_dir();
+    let _ = fs::create_dir_all(&directory);
+    let _ = fs::write(directory.join(INSTALLED_NOTICE_FILE), version.trim());
+}
+
+pub fn clear_installed_notice() {
+    let _ = fs::remove_file(installed_notice_path());
+}
+
 #[derive(Clone, Debug)]
 pub struct Asset {
     pub name: String,
@@ -541,6 +577,18 @@ mod tests {
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.1.1"));
         assert!(is_newer("1.0.0", "1.0.0-beta.1"));
+    }
+
+    #[test]
+    fn update_badge_covers_available_and_installed_states() {
+        assert!(badge_visible(UpdatePhase::Available, None));
+        assert!(badge_visible(UpdatePhase::Downloading, None));
+        assert!(badge_visible(UpdatePhase::Ready, None));
+        assert!(badge_visible(UpdatePhase::UpToDate, Some("0.4.3")));
+        assert!(!badge_visible(UpdatePhase::UpToDate, None));
+        assert!(!badge_visible(UpdatePhase::Checking, None));
+        assert!(!badge_visible(UpdatePhase::Error, None));
+        assert!(!badge_visible(UpdatePhase::Installing, None));
     }
 
     #[test]

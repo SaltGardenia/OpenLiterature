@@ -1574,6 +1574,9 @@ struct OpenLiterature {
     update: update::UpdateState,
     update_generation: u64,
     update_auto_checked: bool,
+    /// Version from an update the user asked to install, loaded from the
+    /// machine-local notice file so the badge survives the relaunch.
+    update_installed_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2102,6 +2105,7 @@ impl OpenLiterature {
             update: update::UpdateState::new(),
             update_generation: 0,
             update_auto_checked: false,
+            update_installed_notice: update::load_installed_notice(),
         };
         app.spawn_sync_loop(cx);
         app.maybe_auto_sync(cx);
@@ -6260,6 +6264,7 @@ impl OpenLiterature {
     #[cfg(target_os = "macos")]
     fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_section = SettingsSection::About;
+        self.acknowledge_update_notice(cx);
         self.open_settings(window, cx);
     }
 
@@ -7115,6 +7120,46 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .pr(px(8.))
+                    .when(
+                        update::badge_visible(
+                            self.update.phase,
+                            self.update_installed_notice.as_deref(),
+                        ),
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("titlebar-update-badge")
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .bg(rgba((theme::colors().accent << 8) | 0x20))
+                                    .border_1()
+                                    .border_color(rgba((theme::colors().accent << 8) | 0x50))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.85))
+                                    .tooltip(ui::tooltip(tr!(
+                                        "有更新，点击查看关于页",
+                                        "Update — open About"
+                                    )))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.acknowledge_update_notice(cx);
+                                        this.settings_section = SettingsSection::About;
+                                        this.open_settings(window, cx);
+                                    }))
+                                    .child(ui::icon("download", 9., theme::colors().accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().accent))
+                                            .child(tr!("有更新", "Update")),
+                                    ),
+                            )
+                        },
+                    )
                     .child(self.icon_button(
                         "open-settings",
                         "settings",
@@ -13041,6 +13086,9 @@ impl OpenLiterature {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = section;
+                        if section == SettingsSection::About {
+                            this.acknowledge_update_notice(cx);
+                        }
                         cx.notify();
                     }))
                     .child(ui::icon(
@@ -13263,6 +13311,13 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn acknowledge_update_notice(&mut self, cx: &mut Context<Self>) {
+        if self.update_installed_notice.take().is_some() {
+            update::clear_installed_notice();
+            cx.notify();
+        }
+    }
+
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.update.downloaded_path.clone() else {
             self.update.phase = update::UpdatePhase::Error;
@@ -13278,6 +13333,10 @@ impl OpenLiterature {
         self.update.message = tr!("正在启动安装程序…", "Launching the installer…").to_string();
         match update::install(&path) {
             Ok(quit) => {
+                if let Some(version) = self.update.latest.clone() {
+                    update::save_installed_notice(&version);
+                    self.update_installed_notice = Some(version);
+                }
                 if quit {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
