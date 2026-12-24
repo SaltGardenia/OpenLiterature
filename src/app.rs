@@ -2185,6 +2185,26 @@ impl OpenLiterature {
         app
     }
 
+    /// Keep the sidebar's single-item selection in step with the active item
+    /// tab. Multi-selection is only meaningful while navigating the tree, so a
+    /// tab switch collapses it to the item that became active.
+    fn select_tree_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let Some(folder) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| item.folder.clone())
+        else {
+            return;
+        };
+        self.tree_selection.clear();
+        self.tree_selection.insert(folder.clone());
+        self.tree_anchor = Some(folder.clone());
+        self.selected_dir = folder;
+        self.sync_agent_references(cx);
+    }
+
     fn open_item_tab(&mut self, item_id: i64, cx: &mut Context<Self>) {
         if let Some(tab) = self
             .tabs
@@ -2193,9 +2213,7 @@ impl OpenLiterature {
         {
             self.active_tab = Some(tab.id);
             self.selected = Some(item_id);
-            if let Some(item) = self.library.items.iter().find(|item| item.id == item_id) {
-                self.selected_dir = item.folder.clone();
-            }
+            self.select_tree_item(item_id, cx);
             self.search_menu_open = false;
             cx.notify();
             return;
@@ -2209,9 +2227,7 @@ impl OpenLiterature {
         });
         self.active_tab = Some(id);
         self.selected = Some(item_id);
-        if let Some(item) = self.library.items.iter().find(|item| item.id == item_id) {
-            self.selected_dir = item.folder.clone();
-        }
+        self.select_tree_item(item_id, cx);
         self.search_menu_open = false;
         cx.notify();
     }
@@ -3157,6 +3173,18 @@ impl OpenLiterature {
                 .get(index)
                 .or_else(|| self.tabs.get(index.saturating_sub(1)))
                 .map(|tab| tab.id);
+            if let Some(item_id) = self.active_tab.and_then(|active| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == active)
+                    .and_then(|tab| match tab.kind {
+                        PageKind::Item(item_id) => Some(item_id),
+                        _ => None,
+                    })
+            }) {
+                self.selected = Some(item_id);
+                self.select_tree_item(item_id, cx);
+            }
         }
         cx.notify();
     }
@@ -9767,6 +9795,7 @@ impl OpenLiterature {
                             if let PageKind::Item(item_id) = kind {
                                 this.selected = Some(item_id);
                                 this.reset_detail_scroll();
+                                this.select_tree_item(item_id, cx);
                             }
                             if let Some(page) = WebPageKind::from_page_kind(&kind) {
                                 this.last_web_page = Some(page);
