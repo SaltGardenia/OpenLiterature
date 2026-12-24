@@ -11085,6 +11085,57 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    /// Toggle for a long author list. The expanded control is rendered above
+    /// the list so it stays reachable without scrolling to the bottom.
+    fn authors_toggle(
+        &self,
+        item_id: i64,
+        author_count: usize,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = if expanded {
+            tr!("收起作者列表", "Collapse authors").to_string()
+        } else if i18n::is_zh() {
+            format!("展开全部 {author_count} 位作者")
+        } else {
+            format!("Show all {author_count} authors")
+        };
+        div()
+            .id(ElementId::Name(format!("authors-toggle-{item_id}").into()))
+            .h(px(20.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(9.5))
+            .text_color(rgb(theme::colors().accent))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .tooltip(ui::tooltip(if expanded {
+                tr!("折叠作者列表", "Collapse the author list")
+            } else {
+                tr!("展开完整作者列表", "Show the full author list")
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_authors.insert(item_id) {
+                    this.expanded_authors.remove(&item_id);
+                }
+                cx.notify();
+            }))
+            .child(ui::icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().accent,
+            ))
+            .child(label)
+    }
+
     fn render_item_page(
         &mut self,
         item_id: i64,
@@ -11309,62 +11360,25 @@ impl OpenLiterature {
                         .child(item.title.clone()),
                     cx,
                 ),
-            )
-            .child(
-                self.editable_field(
-                    item_id,
-                    EditField::Authors,
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(17.))
-                        .text_color(rgb(theme::colors().text))
-                        .child(authors_text),
-                    cx,
-                ),
             );
-        if author_count > AUTHOR_PREVIEW_LIMIT {
-            let label = if authors_expanded {
-                tr!("收起作者列表", "Collapse authors").to_string()
-            } else if i18n::is_zh() {
-                format!("展开全部 {author_count} 位作者")
-            } else {
-                format!("Show all {author_count} authors")
-            };
-            inner = inner.child(
+        let show_authors_toggle = author_count > AUTHOR_PREVIEW_LIMIT;
+        if show_authors_toggle && authors_expanded {
+            inner = inner.child(self.authors_toggle(item_id, author_count, true, cx));
+        }
+        inner = inner.child(
+            self.editable_field(
+                item_id,
+                EditField::Authors,
                 div()
-                    .id(ElementId::Name(format!("authors-toggle-{item_id}").into()))
-                    .h(px(20.))
-                    .px(px(4.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().accent))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .tooltip(ui::tooltip(if authors_expanded {
-                        tr!("折叠作者列表", "Collapse the author list")
-                    } else {
-                        tr!("展开完整作者列表", "Show the full author list")
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.expanded_authors.insert(item_id) {
-                            this.expanded_authors.remove(&item_id);
-                        }
-                        cx.notify();
-                    }))
-                    .child(ui::icon(
-                        if authors_expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        9.,
-                        theme::colors().accent,
-                    ))
-                    .child(label),
-            );
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(authors_text),
+                cx,
+            ),
+        );
+        if show_authors_toggle && !authors_expanded {
+            inner = inner.child(self.authors_toggle(item_id, author_count, false, cx));
         }
 
         let editors = item.editors();
