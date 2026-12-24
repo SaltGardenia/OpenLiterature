@@ -82,8 +82,9 @@ pub struct NoteWorkspace {
     /// is open so toggling back resumes at the same place.
     last_active_offset: usize,
     mode: NoteMode,
-    /// The right pane of the split reading page: rendered Markdown without the
-    /// editing toolbar, so the pane cannot drift from the PDF it belongs to.
+    /// The right pane of the split reading page: a slim header instead of the
+    /// full note toolbar, so the pane stays tied to the PDF. The header keeps a
+    /// compact read/edit switch and autosave status.
     reading_only: bool,
     dirty: bool,
     save_error: Option<String>,
@@ -177,7 +178,7 @@ impl NoteWorkspace {
     }
 
     /// Markdown pane of the split reading page. It starts in the rendered view
-    /// and has no editing toolbar; use the note tab to edit.
+    /// with a slim header that can switch to editing in place.
     pub fn new_reading(
         item: &Item,
         note_path: PathBuf,
@@ -292,6 +293,12 @@ impl NoteWorkspace {
         }
         self.markdown = markdown;
         self.reparse_blocks();
+        // An active editor holds the old block source; drop it when the file
+        // changed underneath the reading pane so the next click reloads the
+        // block from the new document instead of editing stale text.
+        if self.mode == NoteMode::Edit {
+            self.active_block = None;
+        }
         cx.notify();
     }
 
@@ -385,15 +392,26 @@ impl NoteWorkspace {
         cx.notify();
     }
 
-    /// Slim header for the read-only pane of the split reading page. It matches
-    /// the PDF toolbar height so both panes start content on the same line.
-    fn reading_header(&self) -> impl IntoElement {
+    /// Slim header for the Markdown pane of the split reading page. It matches
+    /// the PDF toolbar height so both panes start content on the same line, and
+    /// keeps a compact read/edit switch while the PDF stays visible.
+    fn reading_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let file_name = self
             .note_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("notes.md")
             .to_string();
+        let saved_label = if self.dirty {
+            tr!("未保存", "Unsaved")
+        } else {
+            tr!("已保存", "Saved")
+        };
+        let saved_color = if self.dirty {
+            theme::colors().yellow
+        } else {
+            theme::colors().faint
+        };
         div()
             .h(px(42.))
             .flex()
@@ -429,17 +447,60 @@ impl NoteWorkspace {
             )
             .child(
                 div()
-                    .h(px(20.))
-                    .px(px(6.))
+                    .flex_shrink_0()
+                    .text_size(px(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(saved_color))
+                    .child(saved_label),
+            )
+            .child(self.mode_switch(cx))
+    }
+
+    /// Compact two-state switch shared by the normal note toolbar and the slim
+    /// reading-page header.
+    fn mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p(px(2.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .children([NoteMode::Edit, NoteMode::Read].into_iter().map(|mode| {
+                let active = self.mode == mode;
+                div()
+                    .id(gpui::ElementId::named_usize("note-mode", mode as usize))
+                    .h(px(22.))
+                    .px(px(11.))
                     .flex()
                     .items_center()
                     .rounded(px(4.))
-                    .bg(rgba((theme::colors().green << 8) | 0x18))
-                    .text_size(px(9.))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().green))
-                    .child(tr!("只读", "Read only")),
-            )
+                    .bg(if active {
+                        rgb(theme::colors().elevated)
+                    } else {
+                        rgb(theme::colors().panel_alt)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(theme::colors().border)
+                    } else {
+                        rgb(theme::colors().panel_alt)
+                    })
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .text_color(rgb(if active {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_mode(mode, window, cx);
+                    }))
+                    .child(mode.label())
+            }))
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -518,49 +579,7 @@ impl NoteWorkspace {
                             )),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p(px(2.))
-                    .rounded(px(5.))
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .children([NoteMode::Edit, NoteMode::Read].into_iter().map(|mode| {
-                        let active = self.mode == mode;
-                        div()
-                            .id(gpui::ElementId::named_usize("note-mode", mode as usize))
-                            .h(px(22.))
-                            .px(px(11.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(4.))
-                            .bg(if active {
-                                rgb(theme::colors().elevated)
-                            } else {
-                                rgb(theme::colors().panel_alt)
-                            })
-                            .border_1()
-                            .border_color(if active {
-                                rgb(theme::colors().border)
-                            } else {
-                                rgb(theme::colors().panel_alt)
-                            })
-                            .cursor_pointer()
-                            .text_size(px(10.))
-                            .text_color(rgb(if active {
-                                theme::colors().text_strong
-                            } else {
-                                theme::colors().muted
-                            }))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_mode(mode, window, cx);
-                            }))
-                            .child(mode.label())
-                    })),
-            )
+            .child(self.mode_switch(cx))
             .child(
                 div()
                     .text_size(px(9.))
@@ -799,7 +818,7 @@ impl Render for NoteWorkspace {
             .text_color(rgb(theme::colors().text))
             .font(theme::sans_font());
         if self.reading_only {
-            layout = layout.child(self.reading_header());
+            layout = layout.child(self.reading_header(cx));
         } else {
             layout = layout.child(self.toolbar(cx));
         }
