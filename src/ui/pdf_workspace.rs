@@ -35,6 +35,8 @@ const ANNOTATION_COLORS: [u32; 8] = [
 #[derive(Clone, Debug)]
 pub enum PdfEvent {
     Closed,
+    /// Open the split reading page for this PDF's library item.
+    OpenReadingMode,
     /// The reader's current sentence selection changed. `None` clears the
     /// inline reference offered above the agent composer.
     SelectionChanged {
@@ -225,6 +227,9 @@ pub struct PdfWorkspace {
     item_title: String,
     folder: PathBuf,
     pdf_path: PathBuf,
+    /// Set when this reader is the left pane of the split reading page; the
+    /// toolbar then omits the entry to another reading page.
+    reading_mode: bool,
     pages: Vec<PageView>,
     page: usize,
     mode: ReadMode,
@@ -311,6 +316,7 @@ impl PdfWorkspace {
             item_title: item.title.clone(),
             folder: item.folder.clone(),
             pdf_path,
+            reading_mode: false,
             pages,
             page: 0,
             mode: ReadMode::Page,
@@ -341,6 +347,29 @@ impl PdfWorkspace {
         workspace.enqueue_page(0);
         workspace.pump_render(cx);
         workspace
+    }
+
+    /// Left pane of the split reading page: the normal reader without the
+    /// button that would open another reading page.
+    pub fn new_reading(
+        item: &Item,
+        pdf_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workspace = Self::new(item, pdf_path, window, cx);
+        workspace.enter_reading(cx);
+        workspace
+    }
+
+    /// Move an already-open PDF tab into the split reading page. The page and
+    /// annotations stay in memory, so annotating in one view cannot overwrite
+    /// the other view's stale copy.
+    pub fn enter_reading(&mut self, cx: &mut Context<Self>) {
+        self.reading_mode = true;
+        // A split pane is narrower than a full PDF tab; fit the page width.
+        self.zoom = 1.0;
+        cx.notify();
     }
 
     fn render_scale(&self) -> f32 {
@@ -1083,33 +1112,44 @@ impl PdfWorkspace {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(theme::colors().text))
+                            .when(self.reading_mode, |label| label.hidden())
                             .child(tr!("返回", "Back")),
                     ),
             )
-            .child(ui::icon("file-text", 13., theme::colors().red))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .when(self.reading_mode, |header| header.hidden())
+                    .child(ui::icon("file-text", 13., theme::colors().red))
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(self.item_title.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(file_name),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(self.item_title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(8.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(file_name),
+                            ),
                     ),
             )
+            .when(self.reading_mode, |toolbar| toolbar.child(div().flex_1()))
             .child(
                 div()
                     .flex()
@@ -1120,6 +1160,7 @@ impl PdfWorkspace {
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(theme::colors().border))
+                    .when(self.reading_mode, |group| group.hidden())
                     .child(
                         div()
                             .id("pdf-mode-page")
@@ -1294,6 +1335,7 @@ impl PdfWorkspace {
                     .child(
                         div()
                             .id("pdf-zoom-reset")
+                            .when(self.reading_mode, |reset| reset.hidden())
                             .h(px(22.))
                             .px(px(6.))
                             .flex()
@@ -1308,6 +1350,37 @@ impl PdfWorkspace {
                             .child(ui::icon("refresh", 11., theme::colors().muted)),
                     ),
             )
+            .when(!self.reading_mode, |toolbar| {
+                toolbar.child(
+                    div()
+                        .id("pdf-reading-mode")
+                        .h(px(24.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_sm()
+                        .bg(rgba((theme::colors().accent << 8) | 0x18))
+                        .border_1()
+                        .border_color(rgba((theme::colors().accent << 8) | 0x45))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba((theme::colors().accent << 8) | 0x28)))
+                        .tooltip(ui::tooltip(tr!(
+                            "左侧 PDF、右侧 Markdown 并排阅读",
+                            "Read the PDF and Markdown side by side"
+                        )))
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(PdfEvent::OpenReadingMode);
+                        }))
+                        .child(ui::icon("columns", 12., theme::colors().accent))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(rgb(theme::colors().accent))
+                                .child(tr!("阅读模式", "Reading")),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("pdf-external")
@@ -1381,11 +1454,12 @@ impl PdfWorkspace {
     fn tools_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let style_label = self.style.label();
         let mut bar = div()
-            .h(px(34.))
+            .min_h(px(34.))
             .flex()
             .items_center()
             .gap_1()
             .px(px(10.))
+            .when(self.reading_mode, |bar| bar.flex_wrap().py(px(4.)))
             .bg(rgb(theme::colors().panel))
             .border_b_1()
             .border_color(rgb(theme::colors().border_soft))

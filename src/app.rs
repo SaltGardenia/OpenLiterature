@@ -35,6 +35,7 @@ use crate::{
         graph_view::{GraphEvent, GraphView},
         note_workspace::{NoteEvent, NoteWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
+        reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
         web_page::WebPage,
     },
@@ -557,9 +558,20 @@ enum PageKind {
     PapersWithCode,
     Settings,
     Item(i64),
-    Note { item_id: i64, path: PathBuf },
+    Note {
+        item_id: i64,
+        path: PathBuf,
+    },
     Template(PathBuf),
-    Pdf { item_id: i64, path: PathBuf },
+    Pdf {
+        item_id: i64,
+        path: PathBuf,
+    },
+    Reading {
+        item_id: i64,
+        pdf: PathBuf,
+        note: PathBuf,
+    },
     Image(PathBuf),
 }
 
@@ -1114,6 +1126,10 @@ enum TabContent {
         entity: Entity<PdfWorkspace>,
         _subscription: gpui::Subscription,
     },
+    Reading {
+        entity: Entity<ReadingWorkspace>,
+        _subscription: gpui::Subscription,
+    },
     Graph {
         entity: Entity<GraphView>,
         _subscription: gpui::Subscription,
@@ -1530,6 +1546,12 @@ struct OpenLiterature {
     sync_generation: u64,
     ui: config::UiConfig,
     pending_graph_note: Option<PathBuf>,
+    /// Item whose split reading page a PDF or note toolbar asked to open. The
+    /// event handler has no window, so the render pass opens the page.
+    pending_reading_mode: Option<i64>,
+    /// Last tab drawn by the render pass. Re-entering a reading tab refreshes
+    /// its Markdown pane from disk.
+    rendered_active_tab: Option<u64>,
     columns: Vec<ColumnState>,
     table_scroll: ScrollHandle,
     column_resize: Option<ColumnResize>,
@@ -2053,6 +2075,8 @@ impl OpenLiterature {
             sync_generation: 0,
             ui,
             pending_graph_note: None,
+            pending_reading_mode: None,
+            rendered_active_tab: Some(1),
             columns: load_columns(),
             table_scroll: ScrollHandle::new(),
             column_resize: None,
@@ -2554,6 +2578,7 @@ impl OpenLiterature {
                     NoteEvent::Closed => {
                         this.close_tab_for_note_entity(workspace.entity_id(), cx);
                     }
+                    NoteEvent::OpenReadingMode => {}
                     NoteEvent::Saved { .. } => {
                         this.set_status(tr!("模板已保存", "Template saved"), cx);
                     }
@@ -2647,41 +2672,28 @@ impl OpenLiterature {
         };
         let workspace =
             cx.new(|cx| NoteWorkspace::new_at_path(&item, note_path.clone(), window, cx));
-        let subscription =
-            cx.subscribe(
-                &workspace,
-                |this, workspace, event: &NoteEvent, cx| match event {
-                    NoteEvent::Closed => {
-                        this.close_tab_for_note_entity(workspace.entity_id(), cx);
-                    }
-                    NoteEvent::Saved {
-                        item_id,
-                        note_path,
-                        markdown,
-                    } => {
-                        if let Some(item) = this
-                            .library
-                            .items
-                            .iter_mut()
-                            .find(|item| item.id == *item_id)
-                        {
-                            let is_notes_md = item
-                                .note_path
-                                .as_deref()
-                                .is_some_and(|path| path == note_path.as_path());
-                            if is_notes_md {
-                                if let Some(note) = item.notes.first_mut() {
-                                    note.text = markdown.clone();
-                                }
-                            }
-                        }
-                        this.set_status(tr!("笔记已保存", "Note saved"), cx);
-                    }
-                    NoteEvent::Error(error) => {
-                        this.set_status(error.clone(), cx);
-                    }
-                },
-            );
+        let subscription = cx.subscribe(
+            &workspace,
+            move |this, workspace, event: &NoteEvent, cx| match event {
+                NoteEvent::Closed => {
+                    this.close_tab_for_note_entity(workspace.entity_id(), cx);
+                }
+                NoteEvent::OpenReadingMode => {
+                    this.pending_reading_mode = Some(item_id);
+                    cx.notify();
+                }
+                NoteEvent::Saved {
+                    item_id,
+                    note_path,
+                    markdown,
+                } => {
+                    this.note_saved(*item_id, note_path, markdown, cx);
+                }
+                NoteEvent::Error(error) => {
+                    this.set_status(error.clone(), cx);
+                }
+            },
+        );
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
@@ -2719,6 +2731,20 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        // The reading page already owns the only reader for this PDF.
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.kind,
+                PageKind::Reading { pdf, .. } if pdf == &pdf_path
+            )
+        }) {
+            self.active_tab = Some(tab.id);
+            self.show_sidebar = false;
+            self.show_details = false;
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
         let Some(item) = self
             .library
             .items
@@ -2729,12 +2755,137 @@ impl OpenLiterature {
             return;
         };
         let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), window, cx));
+        let subscription = cx.subscribe(
+            &workspace,
+            move |this, workspace, event: &PdfEvent, cx| match event {
+                PdfEvent::Closed => this.close_tab_for_pdf_entity(workspace.entity_id(), cx),
+                PdfEvent::OpenReadingMode => {
+                    this.pending_reading_mode = Some(item_id);
+                    cx.notify();
+                }
+                PdfEvent::SelectionChanged {
+                    text,
+                    page,
+                    title,
+                    path,
+                } => this.set_pdf_selection_reference(
+                    text.clone(),
+                    *page,
+                    title.clone(),
+                    path.clone(),
+                    cx,
+                ),
+                PdfEvent::AskAi {
+                    text,
+                    page,
+                    title,
+                    path,
+                } => this.ask_ai_about_pdf_selection(
+                    text.clone(),
+                    *page,
+                    title.clone(),
+                    path.clone(),
+                    cx,
+                ),
+            },
+        );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Pdf {
+                item_id,
+                path: pdf_path,
+            },
+            content: Some(TabContent::Pdf {
+                entity: workspace,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    /// Open the split reading page: the PDF on the left and the item's
+    /// Markdown note on the right. Both sidebars step aside so the panes get
+    /// the full width; the usual toggles bring them back.
+    fn open_reading_mode(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(pdf_path) = item_pdf_path(&item) else {
+            self.set_status(
+                tr!(
+                    "该条目没有 PDF，无法进入阅读模式",
+                    "This item has no PDF to read"
+                ),
+                cx,
+            );
+            return;
+        };
+        let note_path = item
+            .note_path
+            .clone()
+            .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
+            .unwrap_or_else(|| item.folder.join("notes.md"));
+        self.show_sidebar = false;
+        self.show_details = false;
+        // A PDF tab and the reading page must not hold two separate PDF states:
+        // annotating in one would overwrite the other's stale copy. Move the
+        // open reader into the split page instead.
+        let existing_pdf = self
+            .tabs
+            .iter()
+            .position(|tab| {
+                matches!(
+                    &tab.kind,
+                    PageKind::Pdf { item_id: tab_item, path }
+                        if *tab_item == item_id && path == &pdf_path
+                )
+            })
+            .and_then(|index| {
+                let tab = self.tabs.remove(index);
+                match tab.content {
+                    Some(TabContent::Pdf { entity, .. }) => Some(entity),
+                    _ => None,
+                }
+            });
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.kind
+                == PageKind::Reading {
+                    item_id,
+                    pdf: pdf_path.clone(),
+                    note: note_path.clone(),
+                }
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let workspace = if let Some(pdf) = existing_pdf {
+            pdf.update(cx, |pdf, cx| pdf.enter_reading(cx));
+            cx.new(|cx| ReadingWorkspace::with_pdf(&item, pdf, note_path.clone(), window, cx))
+        } else {
+            cx.new(|cx| {
+                ReadingWorkspace::new(&item, pdf_path.clone(), note_path.clone(), window, cx)
+            })
+        };
         let subscription =
             cx.subscribe(
                 &workspace,
-                |this, workspace, event: &PdfEvent, cx| match event {
-                    PdfEvent::Closed => this.close_tab_for_pdf_entity(workspace.entity_id(), cx),
-                    PdfEvent::SelectionChanged {
+                |this, workspace, event: &ReadingEvent, cx| match event {
+                    ReadingEvent::Closed => {
+                        this.close_tab_for_reading_entity(workspace.entity_id(), cx);
+                    }
+                    ReadingEvent::SelectionChanged {
                         text,
                         page,
                         title,
@@ -2746,7 +2897,7 @@ impl OpenLiterature {
                         path.clone(),
                         cx,
                     ),
-                    PdfEvent::AskAi {
+                    ReadingEvent::AskAi {
                         text,
                         page,
                         title,
@@ -2758,17 +2909,24 @@ impl OpenLiterature {
                         path.clone(),
                         cx,
                     ),
+                    ReadingEvent::NoteSaved {
+                        item_id,
+                        note_path,
+                        markdown,
+                    } => this.note_saved(*item_id, note_path, markdown, cx),
+                    ReadingEvent::NoteError(error) => this.set_status(error.clone(), cx),
                 },
             );
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
             id,
-            kind: PageKind::Pdf {
+            kind: PageKind::Reading {
                 item_id,
-                path: pdf_path,
+                pdf: pdf_path,
+                note: note_path,
             },
-            content: Some(TabContent::Pdf {
+            content: Some(TabContent::Reading {
                 entity: workspace,
                 _subscription: subscription,
             }),
@@ -2846,6 +3004,14 @@ impl OpenLiterature {
             return;
         };
         let tab = self.tabs.remove(index);
+        if matches!(
+            &tab.content,
+            Some(TabContent::Pdf { .. }) | Some(TabContent::Reading { .. })
+        ) && self.pdf_selection_reference.is_some()
+        {
+            self.pdf_selection_reference = None;
+            self.sync_agent_references(cx);
+        }
         if WebPageKind::from_page_kind(&tab.kind) == self.last_web_page {
             self.last_web_page = self
                 .tabs
@@ -2862,6 +3028,10 @@ impl OpenLiterature {
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
+            }
+            Some(TabContent::Reading { entity, .. }) => {
+                let note = entity.read(cx).note().clone();
+                note.update(cx, |note, cx| note.save(cx));
             }
             Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
         }
@@ -2897,6 +3067,44 @@ impl OpenLiterature {
             matches!(
                 &tab.content,
                 Some(TabContent::Pdf { entity, .. }) if entity.entity_id() == entity_id
+            )
+        }) {
+            let id = tab.id;
+            if self.pdf_selection_reference.is_some() {
+                self.pdf_selection_reference = None;
+                self.sync_agent_references(cx);
+            }
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    /// Apply a note saved by either the note tab or the reading page's Markdown
+    /// pane to the in-memory library, then report it in the status bar.
+    fn note_saved(
+        &mut self,
+        item_id: i64,
+        note_path: &Path,
+        markdown: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self
+            .library
+            .items
+            .iter_mut()
+            .find(|item| item.id == item_id)
+            && item.note_path.as_deref() == Some(note_path)
+            && let Some(note) = item.notes.first_mut()
+        {
+            note.text = markdown.to_string();
+        }
+        self.set_status(tr!("笔记已保存", "Note saved"), cx);
+    }
+
+    fn close_tab_for_reading_entity(&mut self, entity_id: gpui::EntityId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.content,
+                Some(TabContent::Reading { entity, .. }) if entity.entity_id() == entity_id
             )
         }) {
             let id = tab.id;
@@ -2970,6 +3178,13 @@ impl OpenLiterature {
                 .and_then(|name| name.to_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| "PDF".to_string()),
+            PageKind::Reading { item_id, .. } => self
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == *item_id)
+                .map(|item| format!("{} · {}", tr!("阅读模式", "Reading"), item.title))
+                .unwrap_or_else(|| tr!("阅读模式", "Reading").to_string()),
         }
     }
 
@@ -2990,6 +3205,7 @@ impl OpenLiterature {
             PageKind::Template(_) => "file-text",
             PageKind::Image(_) => "file",
             PageKind::Pdf { .. } => "file-text",
+            PageKind::Reading { .. } => "columns",
         }
     }
 
@@ -6270,6 +6486,20 @@ impl OpenLiterature {
         for workspace in workspaces {
             workspace.update(cx, |workspace, cx| workspace.save(cx));
         }
+        let reading: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Reading { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+            .collect();
+        for workspace in reading {
+            workspace.update(cx, |workspace, cx| {
+                let note = workspace.note().clone();
+                note.update(cx, |note, cx| note.save(cx));
+            });
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -6296,6 +6526,23 @@ impl Render for OpenLiterature {
         }
         if let Some(path) = self.pending_graph_note.take() {
             self.open_graph_note(path, window, cx);
+        }
+        if let Some(item_id) = self.pending_reading_mode.take() {
+            self.open_reading_mode(item_id, window, cx);
+        }
+        if self.rendered_active_tab != self.active_tab {
+            self.rendered_active_tab = self.active_tab;
+            if let Some(reading) = self.active_tab.and_then(|id| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .and_then(|tab| match &tab.content {
+                        Some(TabContent::Reading { entity, .. }) => Some(entity.clone()),
+                        _ => None,
+                    })
+            }) {
+                reading.update(cx, |workspace, cx| workspace.reload_note(cx));
+            }
         }
         let selected_meta = self
             .selected_item()
@@ -8451,7 +8698,11 @@ impl OpenLiterature {
                     Some(TabContent::Graph { entity, .. }) => Some(entity.clone()),
                     _ => None,
                 };
-                (tab.kind.clone(), note, pdf, graph)
+                let reading = match &tab.content {
+                    Some(TabContent::Reading { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                (tab.kind.clone(), note, pdf, graph, reading)
             })
         });
         let mut workspace = div()
@@ -8464,13 +8715,15 @@ impl OpenLiterature {
         workspace = workspace.child(self.render_tab_bar(cx));
         let overlays = self.has_modal_overlay();
         let ccfddl_visible =
-            matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _))) && !overlays;
+            matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _, _))) && !overlays;
         let coolpaper_visible =
-            matches!(active.as_ref(), Some((PageKind::Coolpaper, _, _, _))) && !overlays;
+            matches!(active.as_ref(), Some((PageKind::Coolpaper, _, _, _, _))) && !overlays;
         let huggingface_visible =
-            matches!(active.as_ref(), Some((PageKind::HuggingFace, _, _, _))) && !overlays;
-        let papers_with_code_visible =
-            matches!(active.as_ref(), Some((PageKind::PapersWithCode, _, _, _))) && !overlays;
+            matches!(active.as_ref(), Some((PageKind::HuggingFace, _, _, _, _))) && !overlays;
+        let papers_with_code_visible = matches!(
+            active.as_ref(),
+            Some((PageKind::PapersWithCode, _, _, _, _))
+        ) && !overlays;
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
@@ -8484,11 +8737,11 @@ impl OpenLiterature {
             page.set_visible(papers_with_code_visible);
         }
         let content: AnyElement = match active {
-            Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
-            Some((PageKind::Library, _, _, _)) => {
+            Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
+            Some((PageKind::Library, _, _, _, _)) => {
                 self.render_library_page(window, cx).into_any_element()
             }
-            Some((PageKind::Graph, _, _, Some(graph))) => div()
+            Some((PageKind::Graph, _, _, Some(graph), _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -8496,29 +8749,31 @@ impl OpenLiterature {
                 .h_full()
                 .child(graph)
                 .into_any_element(),
-            Some((PageKind::Settings, _, _, _)) => self.render_settings_page(cx).into_any_element(),
-            Some((PageKind::Templates, _, _, _)) => {
+            Some((PageKind::Settings, _, _, _, _)) => {
+                self.render_settings_page(cx).into_any_element()
+            }
+            Some((PageKind::Templates, _, _, _, _)) => {
                 self.render_templates_page(window, cx).into_any_element()
             }
-            Some((PageKind::Prompts, _, _, _)) => {
+            Some((PageKind::Prompts, _, _, _, _)) => {
                 self.render_prompts_page(window, cx).into_any_element()
             }
-            Some((PageKind::Ccfddl, _, _, _)) => self
+            Some((PageKind::Ccfddl, _, _, _, _)) => self
                 .render_web_page(cx, ccfddl_visible, WebPageKind::Ccfddl)
                 .into_any_element(),
-            Some((PageKind::Coolpaper, _, _, _)) => self
+            Some((PageKind::Coolpaper, _, _, _, _)) => self
                 .render_web_page(cx, coolpaper_visible, WebPageKind::Coolpaper)
                 .into_any_element(),
-            Some((PageKind::HuggingFace, _, _, _)) => self
+            Some((PageKind::HuggingFace, _, _, _, _)) => self
                 .render_web_page(cx, huggingface_visible, WebPageKind::HuggingFace)
                 .into_any_element(),
-            Some((PageKind::PapersWithCode, _, _, _)) => self
+            Some((PageKind::PapersWithCode, _, _, _, _)) => self
                 .render_web_page(cx, papers_with_code_visible, WebPageKind::PapersWithCode)
                 .into_any_element(),
-            Some((PageKind::Item(item_id), _, _, _)) => self
+            Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
-            Some((PageKind::Note { .. }, Some(note), _, _)) => div()
+            Some((PageKind::Note { .. }, Some(note), _, _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -8526,7 +8781,7 @@ impl OpenLiterature {
                 .h_full()
                 .child(note)
                 .into_any_element(),
-            Some((PageKind::Template(_), Some(note), _, _)) => div()
+            Some((PageKind::Template(_), Some(note), _, _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -8534,16 +8789,24 @@ impl OpenLiterature {
                 .h_full()
                 .child(note)
                 .into_any_element(),
-            Some((PageKind::Image(path), _, _, _)) => {
+            Some((PageKind::Image(path), _, _, _, _)) => {
                 self.render_image_page(path.as_path()).into_any_element()
             }
-            Some((PageKind::Pdf { .. }, _, Some(pdf), _)) => div()
+            Some((PageKind::Pdf { .. }, _, Some(pdf), _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
                 .h_full()
                 .child(pdf)
+                .into_any_element(),
+            Some((PageKind::Reading { .. }, _, _, _, Some(reading))) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(reading)
                 .into_any_element(),
             // Closing every tab leaves the workspace intentionally blank. The
             // home page is a normal tab and is only shown while it is open.
@@ -10800,6 +11063,7 @@ impl OpenLiterature {
             .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
             .unwrap_or_else(|| item.folder.join("notes.md"));
         let files = scan_item_files(&item.folder);
+        let reading_pdf = item_pdf_path(&item);
 
         let mut page = div()
             .id("item-page-scroll")
@@ -10903,6 +11167,23 @@ impl OpenLiterature {
                 .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
                 .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx))),
             );
+        if reading_pdf.is_some() {
+            actions = actions.child(
+                action_button(
+                    "open-reading-mode",
+                    tr!("阅读模式", "Reading"),
+                    "columns",
+                    colors.red,
+                )
+                .tooltip(ui::tooltip(tr!(
+                    "左侧 PDF、右侧 Markdown 并排阅读",
+                    "Read the PDF and Markdown side by side"
+                )))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_reading_mode(item_id, window, cx);
+                })),
+            );
+        }
 
         let authors = item.authors();
         let author_count = authors.len();
@@ -15141,6 +15422,25 @@ fn next_markdown_path(folder: &Path) -> PathBuf {
         }
         index += 1;
     }
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+/// First PDF attachment of an item, falling back to files under its folder.
+fn item_pdf_path(item: &Item) -> Option<PathBuf> {
+    item.attachments
+        .iter()
+        .filter_map(|attachment| attachment.path.clone())
+        .find(|path| is_pdf_path(path) && path.is_file())
+        .or_else(|| {
+            scan_item_files(&item.folder)
+                .into_iter()
+                .find(|path| is_pdf_path(path))
+        })
 }
 
 fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
