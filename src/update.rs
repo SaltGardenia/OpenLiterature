@@ -1,9 +1,11 @@
 //! GitHub Releases based updater.
 //!
 //! The release workflow publishes one installer per platform. This module
-//! discovers the latest release, selects the asset for the running platform,
-//! downloads it to the user cache and only then asks the user to launch the
-//! installer. Network access is always done on the background executor.
+//! discovers the latest release, selects the asset for the running platform
+//! and downloads it to the user cache. Installing hands the package to a small
+//! detached helper: the helper waits for this process to exit, installs
+//! silently, then relaunches the app. Network access is always done on the
+//! background executor.
 
 use std::{
     fs,
@@ -12,6 +14,9 @@ use std::{
     process::Command,
     time::Duration,
 };
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::process::Stdio;
 
 use serde_json::Value;
 
@@ -104,11 +109,16 @@ fn installed_notice_path() -> PathBuf {
 }
 
 /// Version of the update the user asked to install, kept until the About page
-/// is opened after the relaunch.
+/// is opened after the relaunch. A failed install relaunches the old version,
+/// so only surface the notice when the running binary really is that version.
 pub fn load_installed_notice() -> Option<String> {
     let version = fs::read_to_string(installed_notice_path()).ok()?;
     let version = version.trim().to_string();
-    (!version.is_empty()).then_some(version)
+    if version.is_empty() || version != current_version() {
+        let _ = fs::remove_file(installed_notice_path());
+        return None;
+    }
+    Some(version)
 }
 
 pub fn save_installed_notice(version: &str) {
@@ -459,49 +469,30 @@ pub fn download(
     Ok(target)
 }
 
-/// Launch the downloaded installer. Returns true when the current process
-/// should exit so the installer can replace the executable.
+/// Hand the downloaded installer to a detached helper. Returns true when the
+/// current process should exit so the helper can replace the running app.
 pub fn install(path: &Path) -> Result<bool, String> {
     if !path.exists() {
         return Err("更新安装包不存在，请重新下载".to_string());
     }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if extension == "msi" {
-            Command::new("msiexec")
-                .arg("/i")
-                .arg(path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|error| format!("启动安装程序失败：{error}"))?;
-        } else {
-            Command::new(path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|error| format!("启动安装程序失败：{error}"))?;
-        }
-        return Ok(true);
-    }
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(path)
-            .spawn()
-            .map_err(|error| format!("打开安装包失败：{error}"))?;
-        return Ok(false);
+        return install_macos(path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        return install_windows(path);
     }
 
     #[cfg(target_os = "linux")]
     {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if extension == "appimage" {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
@@ -520,6 +511,317 @@ pub fn install(path: &Path) -> Result<bool, String> {
     #[allow(unreachable_code)]
     Err("当前系统不支持自动安装，请手动运行下载的安装包".to_string())
 }
+
+/// Locate the `.app` bundle that contains the running executable. Development
+/// builds run straight from `target/`, so they have no bundle to replace.
+#[cfg(target_os = "macos")]
+fn enclosing_app_bundle(executable: &Path) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        })
+        .map(Path::to_path_buf)
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos(path: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension != "dmg" {
+        return Err("macOS 更新安装包不是 DMG，无法自动安装".to_string());
+    }
+    let executable =
+        std::env::current_exe().map_err(|error| format!("无法定位当前应用：{error}"))?;
+    let target = enclosing_app_bundle(&executable).ok_or_else(|| {
+        "当前不是通过 OpenLiterature.app 运行，无法自动替换应用；请使用安装后的应用更新".to_string()
+    })?;
+    let target_parent = target
+        .parent()
+        .ok_or_else(|| "无法确定当前应用所在目录，请重新安装应用后再更新".to_string())?;
+    // Fail before quitting when the app bundle cannot be replaced (for example
+    // a read-only or translocated copy). The helper stages the new bundle in
+    // this same parent, so this probes exactly the permission it needs.
+    tempfile::Builder::new()
+        .prefix(".OpenLiterature-update-check.")
+        .tempdir_in(target_parent)
+        .map_err(|error| format!("没有权限替换当前应用：{error}"))?;
+    let cache_dir = path
+        .parent()
+        .ok_or_else(|| "更新安装包路径无效，请重新下载".to_string())?;
+    let log_path = crate::config::app_config_dir().join("update-install.log");
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建更新日志目录失败：{error}"))?;
+    }
+    let _ = fs::write(&log_path, "");
+
+    let script_path = cache_dir.join(format!("install-macos-{}.sh", std::process::id()));
+    fs::write(&script_path, MACOS_INSTALL_SCRIPT)
+        .map_err(|error| format!("写入安装辅助脚本失败：{error}"))?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("设置安装辅助脚本权限失败：{error}"))?;
+
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg(&script_path)
+        .arg(&log_path)
+        .arg(&target)
+        .arg(path)
+        .arg(std::process::id().to_string())
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Leave the app's process group so quitting the GUI cannot take the
+    // installer helper down with it.
+    command.process_group(0);
+    command
+        .spawn()
+        .map_err(|error| format!("启动安装辅助进程失败：{error}"))?;
+    Ok(true)
+}
+
+/// Runs after the GUI exits. Mounts the DMG without browsing or auto-opening,
+/// stages the new bundle beside the installed one, swaps it in, and relaunches.
+/// The previous bundle is restored and reopened if any step fails.
+#[cfg(target_os = "macos")]
+const MACOS_INSTALL_SCRIPT: &str = r#"#!/bin/sh
+set -u
+
+LOG="$1"
+TARGET="$2"
+DMG="$3"
+APP_PID="$4"
+
+WORK=""
+MOUNT=""
+STAGE_ROOT=""
+STAGE=""
+BACKUP=""
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+cleanup() {
+    if [ -n "$MOUNT" ] && [ -d "$MOUNT" ]; then
+        /usr/bin/hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
+    fi
+    if [ -n "$WORK" ]; then
+        /bin/rm -rf "$WORK"
+    fi
+    if [ -n "$STAGE_ROOT" ]; then
+        /bin/rm -rf "$STAGE_ROOT"
+    fi
+}
+
+relaunch() {
+    if /usr/bin/open "$TARGET" >/dev/null 2>&1; then
+        log "relaunched $TARGET"
+    else
+        log "could not relaunch $TARGET"
+    fi
+}
+
+fail() {
+    log "error: $*"
+    if [ -n "$BACKUP" ] && [ -e "$BACKUP" ] && [ ! -e "$TARGET" ]; then
+        /bin/mv "$BACKUP" "$TARGET" >>"$LOG" 2>&1 || log "could not restore previous app"
+    fi
+    cleanup
+    trap - EXIT
+    relaunch
+    exit 1
+}
+
+trap cleanup EXIT
+
+log "waiting for process $APP_PID to exit"
+while kill -0 "$APP_PID" 2>/dev/null; do
+    /bin/sleep 0.2
+done
+
+WORK=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/openliterature-update.XXXXXX") || fail "could not create temporary directory"
+MOUNT="$WORK/mnt"
+/bin/mkdir -p "$MOUNT" || fail "could not create mount point"
+
+log "mounting $DMG"
+if ! /usr/bin/hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$MOUNT" "$DMG" >>"$LOG" 2>&1; then
+    fail "could not mount update image"
+fi
+
+SOURCE=""
+for candidate in "$MOUNT"/*.app; do
+    if [ -d "$candidate" ]; then
+        SOURCE="$candidate"
+        break
+    fi
+done
+if [ -z "$SOURCE" ]; then
+    fail "no .app bundle found in update image"
+fi
+if [ ! -x "$SOURCE/Contents/MacOS/OpenLiterature" ]; then
+    fail "update bundle has no runnable executable"
+fi
+
+TARGET_PARENT=$(/usr/bin/dirname "$TARGET")
+STAGE_ROOT=$(/usr/bin/mktemp -d "$TARGET_PARENT/.OpenLiterature-update.XXXXXX") || fail "could not create staging directory beside $TARGET"
+STAGE="$STAGE_ROOT/OpenLiterature.app"
+BACKUP="$STAGE_ROOT/previous.app"
+
+log "staging $SOURCE"
+if ! /usr/bin/ditto "$SOURCE" "$STAGE" >>"$LOG" 2>&1; then
+    fail "could not copy update bundle"
+fi
+/usr/bin/xattr -dr com.apple.quarantine "$STAGE" >/dev/null 2>&1 || true
+if [ ! -x "$STAGE/Contents/MacOS/OpenLiterature" ]; then
+    fail "staged bundle has no runnable executable"
+fi
+
+if [ -e "$TARGET" ]; then
+    if ! /bin/mv "$TARGET" "$BACKUP" >>"$LOG" 2>&1; then
+        fail "could not move previous app out of the way"
+    fi
+fi
+if ! /bin/mv "$STAGE" "$TARGET" >>"$LOG" 2>&1; then
+    fail "could not move update into place"
+fi
+
+STAGE=""
+log "installed $TARGET"
+cleanup
+trap - EXIT
+/bin/rm -f "$DMG" >>"$LOG" 2>&1 || true
+/bin/rm -f "$0" >>"$LOG" 2>&1 || true
+relaunch
+exit 0
+"#;
+
+#[cfg(any(target_os = "windows", test))]
+fn powershell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows(path: &Path) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension != "exe" && extension != "msi" {
+        return Err("Windows 更新安装包格式不支持，请重新下载".to_string());
+    }
+    let target = std::env::current_exe().map_err(|error| format!("无法定位当前应用：{error}"))?;
+    let cache_dir = path
+        .parent()
+        .ok_or_else(|| "更新安装包路径无效，请重新下载".to_string())?;
+    let log_path = crate::config::app_config_dir().join("update-install.log");
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建更新日志目录失败：{error}"))?;
+    }
+    let _ = fs::write(&log_path, "");
+
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n$parentPid = {}\n$installer = {}\n$target = {}\n$log = {}\n$useMsi = ${}\n{}",
+        std::process::id(),
+        powershell_literal(&path.to_string_lossy()),
+        powershell_literal(&target.to_string_lossy()),
+        powershell_literal(&log_path.to_string_lossy()),
+        if extension == "msi" { "true" } else { "false" },
+        WINDOWS_INSTALL_BODY,
+    );
+    let script_path = cache_dir.join(format!("install-windows-{}.ps1", std::process::id()));
+    // Windows PowerShell 5.1 treats BOM-less UTF-8 as the local ANSI code page.
+    let mut contents = vec![0xEF, 0xBB, 0xBF];
+    contents.extend_from_slice(script.as_bytes());
+    fs::write(&script_path, contents).map_err(|error| format!("写入安装辅助脚本失败：{error}"))?;
+
+    let powershell = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| {
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|candidate| candidate.exists())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    let mut command = Command::new(powershell);
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map_err(|error| format!("启动安装辅助进程失败：{error}"))?;
+    Ok(true)
+}
+
+/// Wait for the GUI to release the executable, run the installer without any
+/// window, then start the installed executable again. Inno Setup is silent
+/// through `/VERYSILENT`; its `[Run]` entry is still skipped in silent mode so
+/// this helper is the only process that relaunches the app.
+#[cfg(target_os = "windows")]
+const WINDOWS_INSTALL_BODY: &str = r#"
+function Write-InstallLog([string]$Message) {
+    try {
+        Add-Content -LiteralPath $log -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding UTF8
+    } catch {
+    }
+}
+
+try {
+    while (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {
+        Start-Sleep -Milliseconds 200
+    }
+    Write-InstallLog 'starting silent install'
+    if ($useMsi) {
+        $arguments = @('/i', ('"{0}"' -f $installer), '/qn', '/norestart')
+        $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $arguments -Wait -PassThru
+    } else {
+        $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CLOSEAPPLICATIONS')
+        $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+    }
+    Write-InstallLog ("installer exit code " + $process.ExitCode)
+    if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) {
+        throw ("installer exited with " + $process.ExitCode)
+    }
+    Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $target
+    Write-InstallLog 'relaunched'
+} catch {
+    Write-InstallLog ("error: " + $_.Exception.Message)
+    try {
+        Start-Process -FilePath $target
+    } catch {
+        Write-InstallLog ("could not relaunch: " + $_.Exception.Message)
+    }
+}
+"#;
 
 fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
@@ -648,5 +950,28 @@ mod tests {
             Some("OpenLiterature-linux-x64.deb")
         );
         assert!(expected_asset_name_for("macos", "mips").is_none());
+    }
+
+    #[test]
+    fn escapes_powershell_literals() {
+        assert_eq!(
+            powershell_literal(r"C:\Users\O'Brien\OpenLiterature"),
+            r"'C:\Users\O''Brien\OpenLiterature'"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finds_the_enclosing_app_bundle() {
+        assert_eq!(
+            enclosing_app_bundle(Path::new(
+                "/Applications/OpenLiterature.app/Contents/MacOS/OpenLiterature"
+            )),
+            Some(PathBuf::from("/Applications/OpenLiterature.app"))
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new("/Users/me/project/target/release/openliterature")),
+            None
+        );
     }
 }
