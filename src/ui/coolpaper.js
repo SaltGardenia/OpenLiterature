@@ -112,7 +112,7 @@
     var upstream = title.querySelector("a[href]");
     var button = document.createElement("a");
     button.className = "openlit-import notranslate";
-    button.textContent = "[导入]";
+    button.textContent = "[导入OpenLiterature]";
     button.title = "导入到 OpenLiterature";
     button.setAttribute("data-paper-id", panel.id);
     button.setAttribute("data-branch", branch);
