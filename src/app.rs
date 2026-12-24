@@ -22,7 +22,7 @@ use gpui_platform::application;
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
 use crate::{
-    agent::{AgentEvent, AgentPanel, ReferenceTarget},
+    agent::{AgentEvent, AgentPanel, ReferenceTarget, SelectionReference},
     assets, config,
     data::{
         self, library_db, meta,
@@ -35,7 +35,9 @@ use crate::{
         graph_view::{GraphEvent, GraphView},
         note_workspace::{NoteEvent, NoteWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
+        reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
+        web_page::WebPage,
     },
     update,
 };
@@ -154,7 +156,14 @@ pub fn run() {
         let arguments =
             serde_json::from_str(&startup.tool_args).unwrap_or_else(|_| serde_json::json!({}));
         let cancel = AtomicBool::new(false);
-        let outcome = crate::agent::tools::execute(&root, None, &name, &arguments, &cancel);
+        let outcome = crate::agent::tools::execute(
+            &root,
+            None,
+            &name,
+            &arguments,
+            &cancel,
+            crate::agent::permissions::PermissionMode::FullAccess,
+        );
         println!("{}", outcome.content);
         eprintln!("summary={} error={}", outcome.summary, outcome.is_error);
         std::process::exit(if outcome.is_error { 2 } else { 0 });
@@ -550,12 +559,108 @@ enum PageKind {
     Graph,
     Templates,
     Prompts,
+    Ccfddl,
+    Coolpaper,
+    HuggingFace,
+    PapersWithCode,
     Settings,
     Item(i64),
-    Note { item_id: i64, path: PathBuf },
+    Note {
+        item_id: i64,
+        path: PathBuf,
+    },
     Template(PathBuf),
-    Pdf { item_id: i64, path: PathBuf },
+    Pdf {
+        item_id: i64,
+        path: PathBuf,
+    },
+    Reading {
+        item_id: i64,
+        pdf: PathBuf,
+        note: PathBuf,
+    },
     Image(PathBuf),
+}
+
+/// An embedded website shown in a workspace tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebPageKind {
+    Ccfddl,
+    Coolpaper,
+    HuggingFace,
+    PapersWithCode,
+}
+
+impl WebPageKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "ccfddl",
+            Self::Coolpaper => "coolpaper",
+            Self::HuggingFace => "Hugging Face",
+            Self::PapersWithCode => "paper with code",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "CCFDDL",
+            Self::Coolpaper => "CoolPaper",
+            Self::HuggingFace => "Hugging Face",
+            Self::PapersWithCode => "Papers with Code",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "ccfddl",
+            Self::Coolpaper => "coolpaper",
+            Self::HuggingFace => "huggingface",
+            Self::PapersWithCode => "paperswithcode",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        let normalized = key
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "ccfddl" => Some(Self::Ccfddl),
+            "coolpaper" => Some(Self::Coolpaper),
+            "huggingface" | "huggingfacedailypaper" => Some(Self::HuggingFace),
+            "paperswithcode" | "paperwithcode" => Some(Self::PapersWithCode),
+            _ => None,
+        }
+    }
+
+    fn from_page_kind(kind: &PageKind) -> Option<Self> {
+        match kind {
+            PageKind::Ccfddl => Some(Self::Ccfddl),
+            PageKind::Coolpaper => Some(Self::Coolpaper),
+            PageKind::HuggingFace => Some(Self::HuggingFace),
+            PageKind::PapersWithCode => Some(Self::PapersWithCode),
+            _ => None,
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "globe",
+            Self::Coolpaper => "newspaper",
+            Self::HuggingFace => "smile",
+            Self::PapersWithCode => "code",
+        }
+    }
+
+    fn url(self) -> &'static str {
+        match self {
+            Self::Ccfddl => ui::web_page::CCFDDL_URL,
+            Self::Coolpaper => ui::coolpaper::URL,
+            Self::HuggingFace => ui::huggingface::URL,
+            Self::PapersWithCode => ui::papers_with_code::URL,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1037,6 +1142,10 @@ enum TabContent {
         entity: Entity<PdfWorkspace>,
         _subscription: gpui::Subscription,
     },
+    Reading {
+        entity: Entity<ReadingWorkspace>,
+        _subscription: gpui::Subscription,
+    },
     Graph {
         entity: Entity<GraphView>,
         _subscription: gpui::Subscription,
@@ -1321,7 +1430,7 @@ const CORE_COLUMNS: &[ColumnDef] = &[
         key: "tags",
         zh: "标签",
         en: "Tags",
-        width: 110.0,
+        width: 170.0,
         visible: true,
     },
     ColumnDef {
@@ -1393,12 +1502,26 @@ struct OpenLiterature {
     onboarding_error: Option<String>,
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
+    /// Last external page the user opened or viewed. Tool calls fall back to
+    /// it when the active tab is not a web page.
+    last_web_page: Option<WebPageKind>,
     next_tab_id: u64,
+    ccfddl_page: Option<WebPage>,
+    ccfddl_error: Option<String>,
+    coolpaper_page: Option<WebPage>,
+    coolpaper_error: Option<String>,
+    huggingface_page: Option<WebPage>,
+    huggingface_error: Option<String>,
+    papers_with_code_page: Option<WebPage>,
+    papers_with_code_error: Option<String>,
     search_menu_open: bool,
     expanded_dirs: HashSet<PathBuf>,
     selected_dir: PathBuf,
     tree_selection: HashSet<PathBuf>,
     tree_anchor: Option<PathBuf>,
+    /// Sentence selected in the active PDF reader, offered to the agent
+    /// composer alongside the library-tree references.
+    pdf_selection_reference: Option<ReferenceTarget>,
     tree_rows: Vec<TreeRow>,
     tree_dirty: bool,
     tree_scroll: UniformListScrollHandle,
@@ -1438,7 +1561,15 @@ struct OpenLiterature {
     sync_last_attempt: u64,
     sync_generation: u64,
     ui: config::UiConfig,
+    /// Template copied into the note of every item created from now on.
+    default_template: Option<PathBuf>,
     pending_graph_note: Option<PathBuf>,
+    /// Item whose split reading page a PDF or note toolbar asked to open. The
+    /// event handler has no window, so the render pass opens the page.
+    pending_reading_mode: Option<i64>,
+    /// Last tab drawn by the render pass. Re-entering a reading tab refreshes
+    /// its Markdown pane from disk.
+    rendered_active_tab: Option<u64>,
     columns: Vec<ColumnState>,
     table_scroll: ScrollHandle,
     column_resize: Option<ColumnResize>,
@@ -1452,6 +1583,9 @@ struct OpenLiterature {
     update: update::UpdateState,
     update_generation: u64,
     update_auto_checked: bool,
+    /// Version from an update the user asked to install, loaded from the
+    /// machine-local notice file so the badge survives the relaunch.
+    update_installed_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1684,6 +1818,8 @@ impl OpenLiterature {
         let sync_config = initial_config.sync.clone();
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
+        let default_template =
+            resolve_default_template(&library_root, &initial_config.default_note_template);
         let query = String::new();
         let filter = ViewFilter::All;
         let sort = SortMode::Added;
@@ -1864,6 +2000,19 @@ impl OpenLiterature {
             .detach();
         }
 
+        // Page tools enqueue requests from the background executor; this UI
+        // task evaluates them in the embedded page and reports back through
+        // the page's AgentResult IPC message.
+        {
+            let requests = crate::agent::page_bridge::init();
+            cx.spawn(async move |this, cx| {
+                while let Ok(request) = requests.recv().await {
+                    let _ = this.update(cx, |this, cx| this.dispatch_page_request(request, cx));
+                }
+            })
+            .detach();
+        }
+
         let mut app = Self {
             library: loaded.library,
             notice: loaded.notice,
@@ -1893,12 +2042,22 @@ impl OpenLiterature {
             onboarding_error: None,
             tabs,
             active_tab: Some(1),
+            last_web_page: None,
             next_tab_id: 2,
+            ccfddl_page: None,
+            ccfddl_error: None,
+            coolpaper_page: None,
+            coolpaper_error: None,
+            huggingface_page: None,
+            huggingface_error: None,
+            papers_with_code_page: None,
+            papers_with_code_error: None,
             search_menu_open: false,
             expanded_dirs,
             selected_dir,
             tree_selection: HashSet::new(),
             tree_anchor: None,
+            pdf_selection_reference: None,
             tree_rows: Vec::new(),
             tree_dirty: true,
             tree_scroll: UniformListScrollHandle::new(),
@@ -1938,7 +2097,10 @@ impl OpenLiterature {
             sync_last_attempt: 0,
             sync_generation: 0,
             ui,
+            default_template,
             pending_graph_note: None,
+            pending_reading_mode: None,
+            rendered_active_tab: Some(1),
             columns: load_columns(),
             table_scroll: ScrollHandle::new(),
             column_resize: None,
@@ -1952,6 +2114,7 @@ impl OpenLiterature {
             update: update::UpdateState::new(),
             update_generation: 0,
             update_auto_checked: false,
+            update_installed_notice: update::load_installed_notice(),
         };
         app.spawn_sync_loop(cx);
         app.maybe_auto_sync(cx);
@@ -2128,6 +2291,301 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn active_web_page_kind(&self) -> Option<WebPageKind> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.active_tab)?;
+        WebPageKind::from_page_kind(&tab.kind)
+    }
+
+    /// The page tools use the active tab when it is a web page, and otherwise
+    /// remember the last external page the user was viewing.
+    fn current_web_page_kind(&self) -> Option<WebPageKind> {
+        self.active_web_page_kind().or(self.last_web_page)
+    }
+
+    fn dispatch_page_request(
+        &mut self,
+        request: crate::agent::page_bridge::PageRequest,
+        _cx: &mut Context<Self>,
+    ) {
+        let kind = match request.page.as_deref() {
+            Some(page) => WebPageKind::from_key(page),
+            None => self.current_web_page_kind(),
+        };
+        let Some(kind) = kind else {
+            let message = if request.page.is_some() {
+                tr!(
+                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode",
+                    "Unknown external page; expected ccfddl, coolpaper, huggingface or paperswithcode"
+                )
+                .to_string()
+            } else {
+                tr!(
+                    "主工作区当前没有打开外部页面，请先打开 ccfddl、coolpaper、Hugging Face 或 paper with code",
+                    "No external page is open in the workspace; open ccfddl, coolpaper, Hugging Face or paper with code first"
+                )
+                .to_string()
+            };
+            crate::agent::page_bridge::complete(request.id, Err(message));
+            return;
+        };
+        let Some(page) = self.web_page(kind) else {
+            crate::agent::page_bridge::complete(
+                request.id,
+                Err(tr!(
+                    "该页面尚未创建或创建失败，请先在主工作区打开一次",
+                    "The page has not been created or failed to load; open it in the workspace first"
+                )
+                .to_string()),
+            );
+            return;
+        };
+        let script = crate::agent::page_bridge::command_script(request.id, &request.command);
+        page.evaluate_script(&script);
+    }
+
+    fn web_page(&self, kind: WebPageKind) -> Option<&WebPage> {
+        match kind {
+            WebPageKind::Ccfddl => self.ccfddl_page.as_ref(),
+            WebPageKind::Coolpaper => self.coolpaper_page.as_ref(),
+            WebPageKind::HuggingFace => self.huggingface_page.as_ref(),
+            WebPageKind::PapersWithCode => self.papers_with_code_page.as_ref(),
+        }
+    }
+
+    fn web_page_error(&self, kind: WebPageKind) -> Option<&String> {
+        match kind {
+            WebPageKind::Ccfddl => self.ccfddl_error.as_ref(),
+            WebPageKind::Coolpaper => self.coolpaper_error.as_ref(),
+            WebPageKind::HuggingFace => self.huggingface_error.as_ref(),
+            WebPageKind::PapersWithCode => self.papers_with_code_error.as_ref(),
+        }
+    }
+
+    /// Creates the page and its message listener the first time it is opened.
+    /// The web view then keeps its state while the tab is closed.
+    fn ensure_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.web_page(kind).is_some() || !ui::web_page::SUPPORTED {
+            return;
+        }
+        self.create_web_page(kind, window, cx);
+    }
+
+    fn create_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
+        let script = match kind {
+            WebPageKind::Ccfddl => None,
+            WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
+            WebPageKind::HuggingFace => Some(ui::huggingface::SCRIPT),
+            WebPageKind::PapersWithCode => Some(ui::papers_with_code::SCRIPT),
+        };
+        match WebPage::new(window, cx, kind.url(), script) {
+            Ok(page) => {
+                let messages = page.messages();
+                match kind {
+                    WebPageKind::Ccfddl => {
+                        self.ccfddl_page = Some(page);
+                        self.ccfddl_error = None;
+                    }
+                    WebPageKind::Coolpaper => {
+                        self.coolpaper_page = Some(page);
+                        self.coolpaper_error = None;
+                    }
+                    WebPageKind::HuggingFace => {
+                        self.huggingface_page = Some(page);
+                        self.huggingface_error = None;
+                    }
+                    WebPageKind::PapersWithCode => {
+                        self.papers_with_code_page = Some(page);
+                        self.papers_with_code_error = None;
+                    }
+                }
+                self.listen_to_page(kind, messages, cx);
+            }
+            Err(error) => match kind {
+                WebPageKind::Ccfddl => self.ccfddl_error = Some(error.to_string()),
+                WebPageKind::Coolpaper => self.coolpaper_error = Some(error.to_string()),
+                WebPageKind::HuggingFace => self.huggingface_error = Some(error.to_string()),
+                WebPageKind::PapersWithCode => {
+                    self.papers_with_code_error = Some(error.to_string())
+                }
+            },
+        }
+    }
+
+    fn open_web_page_tab(
+        &mut self,
+        kind: WebPageKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_web_page(kind, window, cx);
+        self.last_web_page = Some(kind);
+        let page_kind = match kind {
+            WebPageKind::Ccfddl => PageKind::Ccfddl,
+            WebPageKind::Coolpaper => PageKind::Coolpaper,
+            WebPageKind::HuggingFace => PageKind::HuggingFace,
+            WebPageKind::PapersWithCode => PageKind::PapersWithCode,
+        };
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: page_kind,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn retry_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
+        if !ui::web_page::SUPPORTED {
+            self.open_web_page_externally(kind, cx);
+            return;
+        }
+        self.create_web_page(kind, window, cx);
+        cx.notify();
+    }
+
+    fn open_web_page_externally(&mut self, kind: WebPageKind, cx: &mut Context<Self>) {
+        cx.open_url(kind.url());
+        let message = if i18n::is_zh() {
+            format!("已在默认浏览器中打开 {}", kind.name())
+        } else {
+            format!("Opened {} in the default browser", kind.name())
+        };
+        self.set_status(message, cx);
+    }
+
+    /// Handles messages posted by an embedded paper page. Imports run on the
+    /// background executor so a slow PDF download never blocks the UI.
+    fn listen_to_page(
+        &self,
+        kind: WebPageKind,
+        messages: async_channel::Receiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(raw) = messages.recv().await {
+                let Some(message) = ui::web_page::PageMessage::parse(&raw) else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| match message {
+                    ui::web_page::PageMessage::Import {
+                        id,
+                        branch,
+                        url,
+                        code_url,
+                        project_url,
+                        ..
+                    } => this.start_page_import(kind, id, branch, url, code_url, project_url, cx),
+                    ui::web_page::PageMessage::OpenExternal { url } => {
+                        if ui::web_page::is_web_url(&url) {
+                            cx.open_url(&url);
+                        }
+                    }
+                    ui::web_page::PageMessage::AgentResult { id, ok, result } => {
+                        let value = serde_json::from_str(&result)
+                            .unwrap_or(serde_json::Value::String(result));
+                        crate::agent::page_bridge::complete(
+                            id,
+                            if ok {
+                                Ok(value)
+                            } else {
+                                Err(value.as_str().unwrap_or("页面脚本执行失败").to_string())
+                            },
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_page_import(
+        &mut self,
+        kind: WebPageKind,
+        id: String,
+        branch: String,
+        url: String,
+        code_url: String,
+        project_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.library_root.clone();
+        let task_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    data::import::import_coolpaper(
+                        &root,
+                        &branch,
+                        &task_id,
+                        &url,
+                        &code_url,
+                        &project_url,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (ok, message) = match result {
+                    Ok(data::import::CoolPaperImport::Imported(summary)) => {
+                        this.apply_default_note_template(&summary.folder);
+                        this.schedule_reload(cx);
+                        let message = if i18n::is_zh() {
+                            match &summary.pdf_error {
+                                Some(error) => {
+                                    format!("已导入《{}》（PDF 未下载：{error}）", summary.title)
+                                }
+                                None => format!("已导入《{}》", summary.title),
+                            }
+                        } else {
+                            match &summary.pdf_error {
+                                Some(error) => format!(
+                                    "Imported “{}” (PDF not downloaded: {error})",
+                                    summary.title
+                                ),
+                                None => format!("Imported “{}”", summary.title),
+                            }
+                        };
+                        (true, message)
+                    }
+                    Ok(data::import::CoolPaperImport::AlreadyInLibrary { title }) => {
+                        let message = if i18n::is_zh() {
+                            format!("《{title}》已在书库中")
+                        } else {
+                            format!("“{title}” is already in the library")
+                        };
+                        (true, message)
+                    }
+                    Err(error) => {
+                        let message = if i18n::is_zh() {
+                            format!("导入失败：{error:#}")
+                        } else {
+                            format!("Import failed: {error:#}")
+                        };
+                        (false, message)
+                    }
+                };
+                this.set_status(message.clone(), cx);
+                if let Some(page) = this.web_page(kind) {
+                    page.evaluate_script(&ui::web_page::import_result_script(&id, ok, &message));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_template(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self
             .tabs
@@ -2146,6 +2604,7 @@ impl OpenLiterature {
                     NoteEvent::Closed => {
                         this.close_tab_for_note_entity(workspace.entity_id(), cx);
                     }
+                    NoteEvent::OpenReadingMode => {}
                     NoteEvent::Saved { .. } => {
                         this.set_status(tr!("模板已保存", "Template saved"), cx);
                     }
@@ -2239,41 +2698,28 @@ impl OpenLiterature {
         };
         let workspace =
             cx.new(|cx| NoteWorkspace::new_at_path(&item, note_path.clone(), window, cx));
-        let subscription =
-            cx.subscribe(
-                &workspace,
-                |this, workspace, event: &NoteEvent, cx| match event {
-                    NoteEvent::Closed => {
-                        this.close_tab_for_note_entity(workspace.entity_id(), cx);
-                    }
-                    NoteEvent::Saved {
-                        item_id,
-                        note_path,
-                        markdown,
-                    } => {
-                        if let Some(item) = this
-                            .library
-                            .items
-                            .iter_mut()
-                            .find(|item| item.id == *item_id)
-                        {
-                            let is_notes_md = item
-                                .note_path
-                                .as_deref()
-                                .is_some_and(|path| path == note_path.as_path());
-                            if is_notes_md {
-                                if let Some(note) = item.notes.first_mut() {
-                                    note.text = markdown.clone();
-                                }
-                            }
-                        }
-                        this.set_status(tr!("笔记已保存", "Note saved"), cx);
-                    }
-                    NoteEvent::Error(error) => {
-                        this.set_status(error.clone(), cx);
-                    }
-                },
-            );
+        let subscription = cx.subscribe(
+            &workspace,
+            move |this, workspace, event: &NoteEvent, cx| match event {
+                NoteEvent::Closed => {
+                    this.close_tab_for_note_entity(workspace.entity_id(), cx);
+                }
+                NoteEvent::OpenReadingMode => {
+                    this.pending_reading_mode = Some(item_id);
+                    cx.notify();
+                }
+                NoteEvent::Saved {
+                    item_id,
+                    note_path,
+                    markdown,
+                } => {
+                    this.note_saved(*item_id, note_path, markdown, cx);
+                }
+                NoteEvent::Error(error) => {
+                    this.set_status(error.clone(), cx);
+                }
+            },
+        );
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
@@ -2296,7 +2742,7 @@ impl OpenLiterature {
         &mut self,
         item_id: i64,
         pdf_path: PathBuf,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.iter().find(|tab| {
@@ -2311,6 +2757,20 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        // The reading page already owns the only reader for this PDF.
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.kind,
+                PageKind::Reading { pdf, .. } if pdf == &pdf_path
+            )
+        }) {
+            self.active_tab = Some(tab.id);
+            self.show_sidebar = false;
+            self.show_details = false;
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
         let Some(item) = self
             .library
             .items
@@ -2320,12 +2780,41 @@ impl OpenLiterature {
         else {
             return;
         };
-        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), cx));
-        let subscription = cx.subscribe(&workspace, |this, workspace, event: &PdfEvent, cx| {
-            if matches!(event, PdfEvent::Closed) {
-                this.close_tab_for_pdf_entity(workspace.entity_id(), cx);
-            }
-        });
+        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), window, cx));
+        let subscription = cx.subscribe(
+            &workspace,
+            move |this, workspace, event: &PdfEvent, cx| match event {
+                PdfEvent::Closed => this.close_tab_for_pdf_entity(workspace.entity_id(), cx),
+                PdfEvent::OpenReadingMode => {
+                    this.pending_reading_mode = Some(item_id);
+                    cx.notify();
+                }
+                PdfEvent::SelectionChanged {
+                    text,
+                    page,
+                    title,
+                    path,
+                } => this.set_pdf_selection_reference(
+                    text.clone(),
+                    *page,
+                    title.clone(),
+                    path.clone(),
+                    cx,
+                ),
+                PdfEvent::AskAi {
+                    text,
+                    page,
+                    title,
+                    path,
+                } => this.ask_ai_about_pdf_selection(
+                    text.clone(),
+                    *page,
+                    title.clone(),
+                    path.clone(),
+                    cx,
+                ),
+            },
+        );
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
@@ -2335,6 +2824,135 @@ impl OpenLiterature {
                 path: pdf_path,
             },
             content: Some(TabContent::Pdf {
+                entity: workspace,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    /// Open the split reading page: the PDF on the left and the item's
+    /// Markdown note on the right. Both sidebars step aside so the panes get
+    /// the full width; the usual toggles bring them back.
+    fn open_reading_mode(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(pdf_path) = item_pdf_path(&item) else {
+            self.set_status(
+                tr!(
+                    "该条目没有 PDF，无法进入阅读模式",
+                    "This item has no PDF to read"
+                ),
+                cx,
+            );
+            return;
+        };
+        let note_path = item
+            .note_path
+            .clone()
+            .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
+            .unwrap_or_else(|| item.folder.join("notes.md"));
+        self.show_sidebar = false;
+        self.show_details = false;
+        // A PDF tab and the reading page must not hold two separate PDF states:
+        // annotating in one would overwrite the other's stale copy. Move the
+        // open reader into the split page instead.
+        let existing_pdf = self
+            .tabs
+            .iter()
+            .position(|tab| {
+                matches!(
+                    &tab.kind,
+                    PageKind::Pdf { item_id: tab_item, path }
+                        if *tab_item == item_id && path == &pdf_path
+                )
+            })
+            .and_then(|index| {
+                let tab = self.tabs.remove(index);
+                match tab.content {
+                    Some(TabContent::Pdf { entity, .. }) => Some(entity),
+                    _ => None,
+                }
+            });
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.kind
+                == PageKind::Reading {
+                    item_id,
+                    pdf: pdf_path.clone(),
+                    note: note_path.clone(),
+                }
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let workspace = if let Some(pdf) = existing_pdf {
+            pdf.update(cx, |pdf, cx| pdf.enter_reading(cx));
+            cx.new(|cx| ReadingWorkspace::with_pdf(&item, pdf, note_path.clone(), window, cx))
+        } else {
+            cx.new(|cx| {
+                ReadingWorkspace::new(&item, pdf_path.clone(), note_path.clone(), window, cx)
+            })
+        };
+        let subscription =
+            cx.subscribe(
+                &workspace,
+                |this, workspace, event: &ReadingEvent, cx| match event {
+                    ReadingEvent::Closed => {
+                        this.close_tab_for_reading_entity(workspace.entity_id(), cx);
+                    }
+                    ReadingEvent::SelectionChanged {
+                        text,
+                        page,
+                        title,
+                        path,
+                    } => this.set_pdf_selection_reference(
+                        text.clone(),
+                        *page,
+                        title.clone(),
+                        path.clone(),
+                        cx,
+                    ),
+                    ReadingEvent::AskAi {
+                        text,
+                        page,
+                        title,
+                        path,
+                    } => this.ask_ai_about_pdf_selection(
+                        text.clone(),
+                        *page,
+                        title.clone(),
+                        path.clone(),
+                        cx,
+                    ),
+                    ReadingEvent::NoteSaved {
+                        item_id,
+                        note_path,
+                        markdown,
+                    } => this.note_saved(*item_id, note_path, markdown, cx),
+                    ReadingEvent::NoteError(error) => this.set_status(error.clone(), cx),
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Reading {
+                item_id,
+                pdf: pdf_path,
+                note: note_path,
+            },
+            content: Some(TabContent::Reading {
                 entity: workspace,
                 _subscription: subscription,
             }),
@@ -2412,17 +3030,49 @@ impl OpenLiterature {
             return;
         };
         let tab = self.tabs.remove(index);
+        if matches!(
+            &tab.content,
+            Some(TabContent::Pdf { .. }) | Some(TabContent::Reading { .. })
+        ) && self.pdf_selection_reference.is_some()
+        {
+            self.pdf_selection_reference = None;
+            self.sync_agent_references(cx);
+        }
+        if WebPageKind::from_page_kind(&tab.kind) == self.last_web_page {
+            self.last_web_page = self
+                .tabs
+                .iter()
+                .rev()
+                .find_map(|tab| WebPageKind::from_page_kind(&tab.kind));
+        }
         if tab.kind == PageKind::Settings {
             self.settings_open = false;
             self.shortcut_recording = None;
             self.shortcut_error = None;
             self.shortcut_capture = None;
         }
+        let closed_reading = matches!(&tab.content, Some(TabContent::Reading { .. }));
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
+            Some(TabContent::Reading { entity, .. }) => {
+                let note = entity.read(cx).note().clone();
+                note.update(cx, |note, cx| note.save(cx));
+            }
             Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
+        }
+        // Entering the split page hid both sidebars for width. Once the last
+        // reading tab is gone the user is back in the normal library layout, so
+        // restore the sidebars they were using before.
+        if closed_reading
+            && !self
+                .tabs
+                .iter()
+                .any(|tab| matches!(&tab.content, Some(TabContent::Reading { .. })))
+        {
+            self.show_sidebar = true;
+            self.show_details = true;
         }
         if self.tab_menu.as_ref().is_some_and(|menu| menu.tab_id == id) {
             self.tab_menu = None;
@@ -2459,6 +3109,48 @@ impl OpenLiterature {
             )
         }) {
             let id = tab.id;
+            if self.pdf_selection_reference.is_some() {
+                self.pdf_selection_reference = None;
+                self.sync_agent_references(cx);
+            }
+            self.close_tab_inner(id, cx);
+        }
+    }
+
+    /// Apply a note saved by either the note tab or the reading page's Markdown
+    /// pane to the in-memory library, then report it in the status bar.
+    fn note_saved(
+        &mut self,
+        item_id: i64,
+        note_path: &Path,
+        markdown: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self
+            .library
+            .items
+            .iter_mut()
+            .find(|item| item.id == item_id)
+            && item.note_path.as_deref() == Some(note_path)
+            && let Some(note) = item.notes.first_mut()
+        {
+            note.text = markdown.to_string();
+        }
+        self.set_status(tr!("笔记已保存", "Note saved"), cx);
+    }
+
+    fn close_tab_for_reading_entity(&mut self, entity_id: gpui::EntityId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.content,
+                Some(TabContent::Reading { entity, .. }) if entity.entity_id() == entity_id
+            )
+        }) {
+            let id = tab.id;
+            if self.pdf_selection_reference.is_some() {
+                self.pdf_selection_reference = None;
+                self.sync_agent_references(cx);
+            }
             self.close_tab_inner(id, cx);
         }
     }
@@ -2482,6 +3174,10 @@ impl OpenLiterature {
             PageKind::Graph => tr!("关系图", "Graph").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
+            PageKind::Ccfddl => "ccfddl".to_string(),
+            PageKind::Coolpaper => "coolpaper".to_string(),
+            PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
+            PageKind::PapersWithCode => "paper with code".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Item(item_id) => self
                 .library
@@ -2521,6 +3217,13 @@ impl OpenLiterature {
                 .and_then(|name| name.to_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| "PDF".to_string()),
+            PageKind::Reading { item_id, .. } => self
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == *item_id)
+                .map(|item| format!("{} · {}", tr!("阅读模式", "Reading"), item.title))
+                .unwrap_or_else(|| tr!("阅读模式", "Reading").to_string()),
         }
     }
 
@@ -2531,12 +3234,17 @@ impl OpenLiterature {
             PageKind::Graph => "network",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
+            PageKind::Ccfddl => "globe",
+            PageKind::Coolpaper => "newspaper",
+            PageKind::HuggingFace => "smile",
+            PageKind::PapersWithCode => "code",
             PageKind::Settings => "settings",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
             PageKind::Template(_) => "file-text",
             PageKind::Image(_) => "file",
             PageKind::Pdf { .. } => "file-text",
+            PageKind::Reading { .. } => "columns",
         }
     }
 
@@ -2586,6 +3294,7 @@ impl OpenLiterature {
                 this.import_busy = false;
                 match result {
                     Ok(summary) => {
+                        this.apply_default_note_template(&summary.folder);
                         let loaded = data::load(&this.library_root);
                         this.library = loaded.library;
                         this.notice = loaded.notice;
@@ -2631,7 +3340,9 @@ impl OpenLiterature {
     /// active library changes, so fonts, columns and agent providers follow the
     /// folder instead of leaking from the previous library.
     fn reload_workspace_preferences(&mut self, cx: &mut Context<Self>) {
-        let config = config::load();
+        let config = config::load_workspace(&self.library_root);
+        self.default_template =
+            resolve_default_template(&self.library_root, &config.default_note_template);
         self.ui = config.ui;
         self.sync_config = config.sync;
         self.sync_generation = self.sync_generation.wrapping_add(1);
@@ -2854,27 +3565,40 @@ impl OpenLiterature {
         }
         let repository = self.sync_config.repository.clone();
         if repository.trim().is_empty() {
-            self.sync_error = Some(
-                tr!(
-                    "请先填写 GitHub 仓库链接。",
-                    "Enter a GitHub repository URL."
-                )
-                .to_string(),
-            );
-            cx.notify();
+            let message = tr!(
+                "请先填写 GitHub 仓库链接。",
+                "Enter a GitHub repository URL."
+            )
+            .to_string();
+            self.sync_error = Some(message.clone());
+            if manual {
+                self.set_status(message, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
         let token = match config::sync_token(&repository) {
             Ok(Some(token)) if !token.trim().is_empty() => token,
             Ok(_) => {
-                self.sync_error =
-                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
-                cx.notify();
+                let message =
+                    tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string();
+                self.sync_error = Some(message.clone());
+                if manual {
+                    self.set_status(message, cx);
+                } else {
+                    cx.notify();
+                }
                 return;
             }
             Err(error) => {
-                self.sync_error = Some(format!("{error:#}"));
-                cx.notify();
+                let message = format!("{error:#}");
+                self.sync_error = Some(message.clone());
+                if manual {
+                    self.set_status(message, cx);
+                } else {
+                    cx.notify();
+                }
                 return;
             }
         };
@@ -3393,7 +4117,8 @@ impl OpenLiterature {
         let parent = self.creation_parent();
         let result = data::library_db::create_manual_item_in(&root, &parent, &title);
         match result {
-            Ok((key, _folder)) => {
+            Ok((key, folder)) => {
+                self.apply_default_note_template(&folder);
                 let loaded = data::load(&self.library_root);
                 self.library = loaded.library;
                 self.notice = loaded.notice;
@@ -4310,6 +5035,54 @@ impl OpenLiterature {
         }
     }
 
+    /// Choose the template that new items copy into their notes. Clicking the
+    /// template that is already the default clears the choice.
+    fn toggle_default_template(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let next = if self.default_template.as_ref() == Some(&path) {
+            None
+        } else {
+            Some(path)
+        };
+        let stored = next
+            .as_ref()
+            .and_then(|path| workspace_relative(&self.library_root, path));
+        if next.is_some() && stored.is_none() {
+            self.set_status(
+                tr!(
+                    "模板必须位于书库的 templates 文件夹。",
+                    "The template must live in the library's templates folder."
+                ),
+                cx,
+            );
+            return;
+        }
+        match config::save_default_note_template(&self.library_root, stored.as_deref()) {
+            Ok(()) => {
+                let message = if next.is_some() {
+                    tr!("已设为默认模板", "Default template set")
+                } else {
+                    tr!("已取消默认模板", "Default template cleared")
+                };
+                self.default_template = next;
+                self.set_status(message, cx);
+            }
+            Err(error) => self.set_status(format!("{error}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// Copy the chosen template over the skeleton note of a freshly created
+    /// item. The template is written verbatim: placeholders are not filled.
+    fn apply_default_note_template(&self, item_folder: &Path) -> bool {
+        let Some(template) = self.default_template.as_ref() else {
+            return false;
+        };
+        let Ok(content) = fs::read_to_string(template) else {
+            return false;
+        };
+        fs::write(item_folder.join("notes.md"), content).is_ok()
+    }
+
     fn start_template_rename(
         &mut self,
         path: PathBuf,
@@ -4416,6 +5189,19 @@ impl OpenLiterature {
             return;
         }
         self.template_rename = None;
+        if self
+            .default_template
+            .as_ref()
+            .is_some_and(|path| path == &old_path)
+        {
+            self.default_template = Some(new_path.clone());
+            if let Some(relative) = workspace_relative(&self.library_root, &new_path)
+                && let Err(error) =
+                    config::save_default_note_template(&self.library_root, Some(&relative))
+            {
+                self.set_status(format!("{error}"), cx);
+            }
+        }
         self.set_status(tr!("已重命名模板", "Template renamed"), cx);
         cx.notify();
     }
@@ -4626,6 +5412,9 @@ impl OpenLiterature {
 
         match result {
             Ok(created) => {
+                if kind == InlineKind::NewItem {
+                    self.apply_default_note_template(&created);
+                }
                 self.inline_edit = None;
                 self.expanded_dirs.insert(parent.clone());
                 self.selected_dir = if created.is_dir() {
@@ -4811,7 +5600,10 @@ impl OpenLiterature {
                 let mut errors = Vec::new();
                 for result in results {
                     match result {
-                        Ok(summary) => last_folder = Some(summary.folder),
+                        Ok(summary) => {
+                            this.apply_default_note_template(&summary.folder);
+                            last_folder = Some(summary.folder);
+                        }
                         Err(error) => errors.push(format!("{error:#}")),
                     }
                 }
@@ -5454,7 +6246,7 @@ impl OpenLiterature {
 
     fn toggle_or_open_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.active_note() {
-            workspace.update(cx, |workspace, cx| workspace.toggle_mode(cx));
+            workspace.update(cx, |workspace, cx| workspace.toggle_mode(window, cx));
             return;
         }
         self.open_note_for_selected(window, cx);
@@ -5481,6 +6273,7 @@ impl OpenLiterature {
     #[cfg(target_os = "macos")]
     fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_section = SettingsSection::About;
+        self.acknowledge_update_notice(cx);
         self.open_settings(window, cx);
     }
 
@@ -5705,6 +6498,21 @@ impl OpenLiterature {
             "folder-plus" => tr!("新建文件夹", "New folder"),
             _ => tr!("按钮", "Button"),
         };
+        self.icon_button_with_tooltip(id, icon_name, tooltip_text, active, cx, on_click)
+    }
+
+    /// Icon button with an explicit tooltip, for actions whose icon is shared
+    /// with a different default meaning (the sidebar's sync action uses the
+    /// refresh glyph).
+    fn icon_button_with_tooltip(
+        &self,
+        id: impl Into<ElementId>,
+        icon_name: &'static str,
+        tooltip_text: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
         div()
             .id(id)
             .size(px(28.))
@@ -5817,6 +6625,20 @@ impl OpenLiterature {
         for workspace in workspaces {
             workspace.update(cx, |workspace, cx| workspace.save(cx));
         }
+        let reading: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Reading { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+            .collect();
+        for workspace in reading {
+            workspace.update(cx, |workspace, cx| {
+                let note = workspace.note().clone();
+                note.update(cx, |note, cx| note.save(cx));
+            });
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -5844,6 +6666,23 @@ impl Render for OpenLiterature {
         if let Some(path) = self.pending_graph_note.take() {
             self.open_graph_note(path, window, cx);
         }
+        if let Some(item_id) = self.pending_reading_mode.take() {
+            self.open_reading_mode(item_id, window, cx);
+        }
+        if self.rendered_active_tab != self.active_tab {
+            self.rendered_active_tab = self.active_tab;
+            if let Some(reading) = self.active_tab.and_then(|id| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .and_then(|tab| match &tab.content {
+                        Some(TabContent::Reading { entity, .. }) => Some(entity.clone()),
+                        _ => None,
+                    })
+            }) {
+                reading.update(cx, |workspace, cx| workspace.reload_note(cx));
+            }
+        }
         let selected_meta = self
             .selected_item()
             .map(|item| (item.id, item.title.clone()));
@@ -5859,6 +6698,15 @@ impl Render for OpenLiterature {
             agent.set_context(&library_root, selected_meta, library_items, tags, cx)
         });
         if context_changed {
+            cx.notify();
+        }
+        let page_context = self
+            .current_web_page_kind()
+            .map(|kind| format!("{}（{}）", kind.name(), kind.url()));
+        let page_changed = self
+            .agent
+            .update(cx, |agent, cx| agent.set_active_page(page_context, cx));
+        if page_changed {
             cx.notify();
         }
         let mut body = div()
@@ -6025,6 +6873,26 @@ impl OpenLiterature {
             .is_focused(window);
         let search_shortcut =
             self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
+        let ccfddl_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::Ccfddl)
+        });
+        let coolpaper_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::Coolpaper)
+        });
+        let huggingface_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::HuggingFace)
+        });
+        let papers_with_code_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == PageKind::PapersWithCode)
+        });
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -6129,6 +6997,55 @@ impl OpenLiterature {
                         }),
                         cx,
                         |this, _, _, cx| this.open_prompts_tab(cx),
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-ccfddl",
+                        "clock",
+                        tr!(
+                            "打开 ccfddl 会议截止日期",
+                            "Open ccfddl conference deadlines"
+                        ),
+                        ccfddl_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
+                        },
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-coolpaper",
+                        "newspaper",
+                        tr!(
+                            "打开 papers.cool 论文推荐",
+                            "Open papers.cool paper recommendations"
+                        ),
+                        coolpaper_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
+                        },
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-huggingface",
+                        "smile",
+                        tr!(
+                            "打开 Hugging Face 每日论文",
+                            "Open Hugging Face daily papers"
+                        ),
+                        huggingface_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
+                        },
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-papers-with-code",
+                        "code",
+                        tr!("打开 Papers with Code", "Open Papers with Code"),
+                        papers_with_code_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
+                        },
                     )),
             )
             .child(
@@ -6146,7 +7063,7 @@ impl OpenLiterature {
             .child(
                 div()
                     .id("search-box")
-                    .w(px(470.))
+                    .w(px(410.))
                     .h(px(30.))
                     .flex()
                     .items_center()
@@ -6212,6 +7129,46 @@ impl OpenLiterature {
                     .items_center()
                     .gap_1()
                     .pr(px(8.))
+                    .when(
+                        update::badge_visible(
+                            self.update.phase,
+                            self.update_installed_notice.as_deref(),
+                        ),
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("titlebar-update-badge")
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .bg(rgba((theme::colors().accent << 8) | 0x20))
+                                    .border_1()
+                                    .border_color(rgba((theme::colors().accent << 8) | 0x50))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.85))
+                                    .tooltip(ui::tooltip(tr!(
+                                        "有更新，点击查看关于页",
+                                        "Update — open About"
+                                    )))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.acknowledge_update_notice(cx);
+                                        this.settings_section = SettingsSection::About;
+                                        this.open_settings(window, cx);
+                                    }))
+                                    .child(ui::icon("download", 9., theme::colors().accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().accent))
+                                            .child(tr!("有更新", "Update")),
+                                    ),
+                            )
+                        },
+                    )
                     .child(self.icon_button(
                         "open-settings",
                         "settings",
@@ -7129,11 +8086,22 @@ impl OpenLiterature {
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
             ))
-            .child(
-                self.icon_button("sidebar-refresh", "refresh", false, cx, |this, _, _, cx| {
-                    this.reload(cx)
-                }),
-            );
+            .child(self.icon_button_with_tooltip(
+                "sidebar-sync",
+                "refresh",
+                tr!("同步书库", "Sync library"),
+                self.sync_busy,
+                cx,
+                |this, _, window, cx| {
+                    this.start_sync(true, cx);
+                    // A missing repository or token should lead somewhere
+                    // actionable instead of an invisible status message.
+                    if !this.sync_busy && this.sync_error.is_some() {
+                        this.settings_section = SettingsSection::Sync;
+                        this.open_settings(window, cx);
+                    }
+                },
+            ));
         header = header.child(actions);
 
         let tree_root = self.library_root.join("items");
@@ -7385,12 +8353,71 @@ impl OpenLiterature {
                     path: path.clone(),
                     name,
                     is_dir: path.is_dir(),
+                    selection: None,
                 }
             })
             .collect::<Vec<_>>();
         references.sort_by(|left, right| left.name.cmp(&right.name));
+        if let Some(selection) = self.pdf_selection_reference.clone() {
+            references.insert(0, selection);
+        }
         self.agent
             .update(cx, |agent, cx| agent.set_references(references, cx));
+    }
+
+    fn set_pdf_selection_reference(
+        &mut self,
+        text: Option<String>,
+        page: Option<usize>,
+        title: String,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let next = text.filter(|text| !text.trim().is_empty()).map(|text| {
+            let page = page.unwrap_or(1);
+            let mut excerpt = text.chars().take(42).collect::<String>();
+            if text.chars().count() > 42 {
+                excerpt.push('…');
+            }
+            ReferenceTarget {
+                path,
+                name: format!("{} {page} · {excerpt}", tr!("第", "p.")),
+                is_dir: false,
+                selection: Some(SelectionReference { text, title, page }),
+            }
+        });
+        if self.pdf_selection_reference == next {
+            return;
+        }
+        self.pdf_selection_reference = next;
+        self.sync_agent_references(cx);
+    }
+
+    fn ask_ai_about_pdf_selection(
+        &mut self,
+        text: String,
+        page: usize,
+        title: String,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if i18n::is_zh() {
+            format!(
+                "我在论文《{title}》第 {page} 页选中了这句话：\n\n「{text}」\n\n请先用 pdf_search 在这篇论文中检索与这句话相关的上下文，必要时再用 pdf_read 读取该页及相邻页，然后回答：这句话是什么意思？它在论文论证中起什么作用？\n\nPDF 路径：{}",
+                path.display()
+            )
+        } else {
+            format!(
+                "I selected this sentence on page {page} of “{title}”:\n\n“{text}”\n\nFirst search this paper with pdf_search for the surrounding context, then read the page and its neighbours with pdf_read if needed. Answer: what does this sentence mean, and what role does it play in the paper's argument?\n\nPDF path: {}",
+                path.display()
+            )
+        };
+        self.show_details = true;
+        self.pdf_selection_reference = None;
+        self.sync_agent_references(cx);
+        self.agent
+            .update(cx, |agent, cx| agent.ask_about_selection(prompt, cx));
+        cx.notify();
     }
 
     fn rebuild_tree_rows(&mut self) {
@@ -7606,23 +8633,29 @@ impl OpenLiterature {
             let label = drag_label.clone();
             cx.new(move |_| TreeDragChip { label })
         });
-        if is_dir {
-            let target = entry.path.clone();
+        let drop_target = if is_dir {
+            Some(entry.path.clone())
+        } else {
+            entry.path.parent().map(Path::to_path_buf)
+        };
+        if let Some(target) = drop_target.clone() {
+            let row_path = entry.path.clone();
+            let style_path = entry.path.clone();
+            let style_target = target.clone();
+            let root = self.library_root.join("items");
             row = row
-                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .drag_over::<TreeDrag>(move |style, drag, _, _| {
+                    if tree_drop_target(&root, &drag.path, &style_path, &style_target) == root {
+                        style.bg(rgba((theme::colors().accent << 8) | 0x1c))
+                    } else {
+                        style.bg(rgb(theme::colors().selection))
+                    }
+                })
                 .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
                     cx.stop_propagation();
-                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                }));
-        } else if let Some(parent) = entry.path.parent() {
-            // Dropping on a file means "move into its parent folder", matching
-            // file-manager behaviour instead of falling through to the root.
-            let target = parent.to_path_buf();
-            row = row
-                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
-                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
-                    cx.stop_propagation();
-                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                    let root = this.library_root.join("items");
+                    let target = tree_drop_target(&root, &drag.path, &row_path, &target);
+                    this.move_tree_path(drag.path.clone(), target, cx);
                 }));
         }
 
@@ -7635,22 +8668,29 @@ impl OpenLiterature {
                     .border_color(rgb(theme::colors().border_soft)),
             );
         }
-        if is_dir {
-            if !is_item {
-                row = row.child(ui::icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    9.,
-                    theme::colors().faint,
-                ));
-            } else {
-                row = row.child(div().w(px(9.)));
-            }
+        // Keep the chevron/icon/name in a content-width target: dropping on the
+        // name keeps the row's normal folder semantics, while the rest of the
+        // row (edges and trailing blank space) can act as the root target.
+        let label_width = (self.sidebar_width - 57. - entry.depth as f32 * 16.).max(48.);
+        let mut content = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w(px(0.))
+            .flex_shrink_1()
+            .rounded_sm();
+        if is_dir && !is_item {
+            content = content.child(ui::icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().faint,
+            ));
         } else {
-            row = row.child(div().w(px(9.)));
+            content = content.child(div().w(px(9.)));
         }
         let icon_name = if is_item {
             "file-text"
@@ -7659,31 +8699,101 @@ impl OpenLiterature {
         } else {
             "file-text"
         };
-        row.child(ui::icon(
-            icon_name,
-            12.,
-            if active_item {
-                theme::colors().accent
-            } else if is_dir {
-                theme::colors().faint
-            } else {
-                theme::colors().muted
-            },
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(11.))
-                .text_color(rgb(if active_item {
-                    theme::colors().text_strong
+        content = content
+            .child(ui::icon(
+                icon_name,
+                12.,
+                if active_item {
+                    theme::colors().accent
+                } else if is_dir {
+                    theme::colors().faint
                 } else {
-                    theme::colors().text
-                }))
-                .child(entry.display_name.clone()),
-        )
-        .into_any_element()
+                    theme::colors().muted
+                },
+            ))
+            .child(
+                div()
+                    .max_w(px(label_width))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(rgb(if active_item {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(entry.display_name.clone()),
+            );
+        if let Some(target) = drop_target.clone() {
+            content = content
+                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }));
+        }
+        row = row.relative().child(content).child(div().flex_1());
+        if let Some(target) = drop_target {
+            row = row
+                .child(self.tree_edge_drop(entry.path.clone(), target.clone(), true, cx))
+                .child(self.tree_edge_drop(entry.path.clone(), target, false, cx));
+        }
+        row.into_any_element()
+    }
+
+    fn tree_edge_drop(
+        &self,
+        row_path: PathBuf,
+        row_target: PathBuf,
+        top: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let root = self.library_root.join("items");
+        let style_root = root.clone();
+        let style_path = row_path.clone();
+        let style_target = row_target.clone();
+        let drop_path = row_path;
+        let drop_root = root.clone();
+        let drop_target = row_target;
+        div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(5.))
+            .when(top, |band| band.top(px(0.)))
+            .when(!top, |band| band.bottom(px(0.)))
+            .drag_over::<TreeDrag>(move |style, drag, _, _| {
+                if tree_drop_target(&style_root, &drag.path, &style_path, &style_target)
+                    == style_root
+                {
+                    style.bg(rgba((theme::colors().accent << 8) | 0x30))
+                } else {
+                    style.bg(rgba((theme::colors().selection << 8) | 0x40))
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                cx.stop_propagation();
+                let target = tree_drop_target(&drop_root, &drag.path, &drop_path, &drop_target);
+                this.move_tree_path(drag.path.clone(), target, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn has_modal_overlay(&self) -> bool {
+        // The Windows child web view is a native window painted above GPUI, so
+        // it has to step aside while a menu or dialog is on screen.
+        self.palette.is_some()
+            || self.import_open
+            || self.new_item_open
+            || self.fs_dialog.is_some()
+            || self.metadata_fetch.is_some()
+            || self.pending_delete.is_some()
+            || self.tree_menu.is_some()
+            || self.columns_menu.is_some()
+            || self.tag_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.shortcut_recording.is_some()
+            || self.panel_resize.is_some()
+            || self.search_menu_open
     }
 
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -7701,7 +8811,11 @@ impl OpenLiterature {
                     Some(TabContent::Graph { entity, .. }) => Some(entity.clone()),
                     _ => None,
                 };
-                (tab.kind.clone(), note, pdf, graph)
+                let reading = match &tab.content {
+                    Some(TabContent::Reading { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                };
+                (tab.kind.clone(), note, pdf, graph, reading)
             })
         });
         let mut workspace = div()
@@ -7712,12 +8826,35 @@ impl OpenLiterature {
             .h_full()
             .bg(rgb(theme::colors().bg));
         workspace = workspace.child(self.render_tab_bar(cx));
+        let overlays = self.has_modal_overlay();
+        let ccfddl_visible =
+            matches!(active.as_ref(), Some((PageKind::Ccfddl, _, _, _, _))) && !overlays;
+        let coolpaper_visible =
+            matches!(active.as_ref(), Some((PageKind::Coolpaper, _, _, _, _))) && !overlays;
+        let huggingface_visible =
+            matches!(active.as_ref(), Some((PageKind::HuggingFace, _, _, _, _))) && !overlays;
+        let papers_with_code_visible = matches!(
+            active.as_ref(),
+            Some((PageKind::PapersWithCode, _, _, _, _))
+        ) && !overlays;
+        if let Some(page) = &self.ccfddl_page {
+            page.set_visible(ccfddl_visible);
+        }
+        if let Some(page) = &self.coolpaper_page {
+            page.set_visible(coolpaper_visible);
+        }
+        if let Some(page) = &self.huggingface_page {
+            page.set_visible(huggingface_visible);
+        }
+        if let Some(page) = &self.papers_with_code_page {
+            page.set_visible(papers_with_code_visible);
+        }
         let content: AnyElement = match active {
-            Some((PageKind::Home, _, _, _)) => self.render_home_page(cx).into_any_element(),
-            Some((PageKind::Library, _, _, _)) => {
+            Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
+            Some((PageKind::Library, _, _, _, _)) => {
                 self.render_library_page(window, cx).into_any_element()
             }
-            Some((PageKind::Graph, _, _, Some(graph))) => div()
+            Some((PageKind::Graph, _, _, Some(graph), _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -7725,17 +8862,31 @@ impl OpenLiterature {
                 .h_full()
                 .child(graph)
                 .into_any_element(),
-            Some((PageKind::Settings, _, _, _)) => self.render_settings_page(cx).into_any_element(),
-            Some((PageKind::Templates, _, _, _)) => {
+            Some((PageKind::Settings, _, _, _, _)) => {
+                self.render_settings_page(cx).into_any_element()
+            }
+            Some((PageKind::Templates, _, _, _, _)) => {
                 self.render_templates_page(window, cx).into_any_element()
             }
-            Some((PageKind::Prompts, _, _, _)) => {
+            Some((PageKind::Prompts, _, _, _, _)) => {
                 self.render_prompts_page(window, cx).into_any_element()
             }
-            Some((PageKind::Item(item_id), _, _, _)) => self
+            Some((PageKind::Ccfddl, _, _, _, _)) => self
+                .render_web_page(cx, ccfddl_visible, WebPageKind::Ccfddl)
+                .into_any_element(),
+            Some((PageKind::Coolpaper, _, _, _, _)) => self
+                .render_web_page(cx, coolpaper_visible, WebPageKind::Coolpaper)
+                .into_any_element(),
+            Some((PageKind::HuggingFace, _, _, _, _)) => self
+                .render_web_page(cx, huggingface_visible, WebPageKind::HuggingFace)
+                .into_any_element(),
+            Some((PageKind::PapersWithCode, _, _, _, _)) => self
+                .render_web_page(cx, papers_with_code_visible, WebPageKind::PapersWithCode)
+                .into_any_element(),
+            Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
-            Some((PageKind::Note { .. }, Some(note), _, _)) => div()
+            Some((PageKind::Note { .. }, Some(note), _, _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -7743,7 +8894,7 @@ impl OpenLiterature {
                 .h_full()
                 .child(note)
                 .into_any_element(),
-            Some((PageKind::Template(_), Some(note), _, _)) => div()
+            Some((PageKind::Template(_), Some(note), _, _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -7751,16 +8902,24 @@ impl OpenLiterature {
                 .h_full()
                 .child(note)
                 .into_any_element(),
-            Some((PageKind::Image(path), _, _, _)) => {
+            Some((PageKind::Image(path), _, _, _, _)) => {
                 self.render_image_page(path.as_path()).into_any_element()
             }
-            Some((PageKind::Pdf { .. }, _, Some(pdf), _)) => div()
+            Some((PageKind::Pdf { .. }, _, Some(pdf), _, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
                 .h_full()
                 .child(pdf)
+                .into_any_element(),
+            Some((PageKind::Reading { .. }, _, _, _, Some(reading))) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .h_full()
+                .child(reading)
                 .into_any_element(),
             // Closing every tab leaves the workspace intentionally blank. The
             // home page is a normal tab and is only shown while it is open.
@@ -7869,6 +9028,9 @@ impl OpenLiterature {
                             if let PageKind::Item(item_id) = kind {
                                 this.selected = Some(item_id);
                                 this.reset_detail_scroll();
+                            }
+                            if let Some(page) = WebPageKind::from_page_kind(&kind) {
+                                this.last_web_page = Some(page);
                             }
                             this.active_tab = Some(tab_id);
                             this.search_menu_open = false;
@@ -8307,7 +9469,19 @@ impl OpenLiterature {
                     .collect()
             })
             .unwrap_or_default();
-        files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        files.sort_by(|left, right| {
+            let left_default = self
+                .default_template
+                .as_ref()
+                .is_some_and(|path| path == left);
+            let right_default = self
+                .default_template
+                .as_ref()
+                .is_some_and(|path| path == right);
+            right_default
+                .cmp(&left_default)
+                .then_with(|| left.file_name().cmp(&right.file_name()))
+        });
         let template_count = files.len();
         let renaming_path = self
             .template_rename
@@ -8407,6 +9581,11 @@ impl OpenLiterature {
             }
             let open_path = path.clone();
             let rename_path = path.clone();
+            let default_path = path.clone();
+            let is_default = self
+                .default_template
+                .as_ref()
+                .is_some_and(|default| default == &path);
             cards = cards.child(
                 div()
                     .id(ElementId::Name(row_id.clone().into()))
@@ -8453,6 +9632,57 @@ impl OpenLiterature {
                                 this.start_template_rename(rename_path.clone(), window, cx);
                             }))
                             .child(ui::icon("pencil", 11., theme::colors().muted)),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("{row_id}-default-button").into()))
+                            .h(px(22.))
+                            .px(px(6.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(is_default, |button| {
+                                button
+                                    .bg(rgba((theme::colors().accent << 8) | 0x18))
+                                    .border_1()
+                                    .border_color(rgba((theme::colors().accent << 8) | 0x45))
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .tooltip(ui::tooltip(if is_default {
+                                tr!("取消默认模板", "Clear default template")
+                            } else {
+                                tr!("设为默认模板", "Set as default template")
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_default_template(default_path.clone(), cx);
+                            }))
+                            .child(ui::icon(
+                                if is_default { "check" } else { "plus" },
+                                10.,
+                                if is_default {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(if is_default {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child(if is_default {
+                                        tr!("默认", "Default")
+                                    } else {
+                                        tr!("设为默认", "Set default")
+                                    }),
+                            ),
                     ),
             );
         }
@@ -8499,8 +9729,8 @@ impl OpenLiterature {
                                     .text_size(px(10.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
-                                        "模板保存在书库根目录的 templates 文件夹，可直接编辑。",
-                                        "Templates live in the library's templates folder and stay editable."
+                                        "模板保存在书库根目录的 templates 文件夹；设为默认后，新建条目会自动复制它的结构（不填入内容）。",
+                                        "Templates live in the library's templates folder. The default one is copied into every new entry's note without filling it in."
                                     )),
                             ),
                     )
@@ -8891,6 +10121,239 @@ impl OpenLiterature {
             .child(div().h(px(14.)))
             .child(cards)
             .into_any_element()
+    }
+
+    fn render_web_page_toolbar(&self, kind: WebPageKind, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(theme::TAB_BAR_H)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(8.))
+            .bg(rgb(theme::colors().panel))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border))
+            .child(self.icon_button_with_tooltip(
+                ElementId::Name(format!("{}-page-back", kind.key()).into()),
+                "arrow-left",
+                tr!("后退", "Back"),
+                false,
+                cx,
+                move |this, _, _, cx| {
+                    if let Some(page) = this.web_page(kind) {
+                        page.go_back();
+                    }
+                },
+            ))
+            .child(self.icon_button_with_tooltip(
+                ElementId::Name(format!("{}-page-forward", kind.key()).into()),
+                "arrow-right",
+                tr!("前进", "Forward"),
+                false,
+                cx,
+                move |this, _, _, cx| {
+                    if let Some(page) = this.web_page(kind) {
+                        page.go_forward();
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .ml(px(4.))
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(kind.display_name()),
+            )
+    }
+
+    fn render_web_page(
+        &self,
+        cx: &mut Context<Self>,
+        visible: bool,
+        kind: WebPageKind,
+    ) -> AnyElement {
+        let name = kind.name();
+        let page = div()
+            .id(ElementId::Name(format!("{name}-page").into()))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .bg(rgb(theme::colors().bg));
+
+        if let Some(web_page) = self.web_page(kind) {
+            return page
+                .child(self.render_web_page_toolbar(kind, cx))
+                .child(web_page.element(visible))
+                .into_any_element();
+        }
+
+        let (title, detail) = if ui::web_page::SUPPORTED {
+            match self.web_page_error(kind) {
+                Some(error) => (
+                    if i18n::is_zh() {
+                        format!("无法加载 {name}")
+                    } else {
+                        format!("Could not load {name}")
+                    },
+                    format!(
+                        "{}\n{}",
+                        tr!(
+                            "内嵌浏览器启动失败，请在默认浏览器中打开。",
+                            "The embedded browser could not start. Open the site in your default browser instead."
+                        ),
+                        error
+                    ),
+                ),
+                None => (
+                    if i18n::is_zh() {
+                        format!("正在打开 {name}")
+                    } else {
+                        format!("Opening {name}")
+                    },
+                    match kind {
+                        WebPageKind::Ccfddl => tr!(
+                            "会议截止日期页面正在加载。",
+                            "The conference deadline page is loading."
+                        )
+                        .to_string(),
+                        WebPageKind::Coolpaper => tr!(
+                            "论文推荐页面正在加载，每篇论文旁会显示「导入」按钮。",
+                            "Paper recommendations are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::HuggingFace => tr!(
+                            "每日论文页面正在加载，每篇论文旁会显示「导入」按钮。",
+                            "Daily papers are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::PapersWithCode => tr!(
+                            "论文列表正在加载，每篇论文旁会显示「导入」按钮。",
+                            "Papers are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                    },
+                ),
+            }
+        } else {
+            (
+                tr!(
+                    "当前平台不支持内嵌网页",
+                    "Embedded web pages are unavailable"
+                )
+                .to_string(),
+                if i18n::is_zh() {
+                    format!("请在默认浏览器中打开 {name}。")
+                } else {
+                    format!("Open {name} in your default browser instead.")
+                },
+            )
+        };
+
+        let mut actions = div().flex().items_center().gap_2();
+        if ui::web_page::SUPPORTED {
+            actions = actions.child(
+                div()
+                    .id(ElementId::Name(format!("{name}-retry").into()))
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.retry_web_page(kind, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("重试", "Retry")),
+                    ),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id(ElementId::Name(format!("{name}-open-browser").into()))
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .bg(rgb(theme::colors().panel_alt))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_web_page_externally(kind, cx);
+                }))
+                .child(ui::icon("external-link", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("在浏览器中打开", "Open in browser")),
+                ),
+        );
+
+        page.child(
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(52.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(14.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .child(ui::icon(kind.icon(), 24., theme::colors().accent)),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(theme::semibold())
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::colors().text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.))
+                        .text_center()
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(detail),
+                )
+                .child(actions)
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .child(kind.url()),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_image_page(&self, path: &Path) -> AnyElement {
@@ -9284,6 +10747,49 @@ impl OpenLiterature {
                                     } else {
                                         div().into_any_element()
                                     })
+                            } else if key == "tags" {
+                                let mut tags = div()
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px(px(10.))
+                                    .overflow_hidden();
+                                for (tag_index, tag) in item.tags.iter().enumerate() {
+                                    let tag_name = tag.clone();
+                                    let tag_color = this.tag_color_for(tag);
+                                    tags = tags.child(
+                                        ui::tag_chip(tag, tag_color)
+                                            .id(ElementId::Name(
+                                                format!("overview-tag-{index}-{tag_index}").into(),
+                                            ))
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.border_color(rgb(theme::colors().accent))
+                                            })
+                                            .tooltip(ui::tooltip(tr!(
+                                                "按此标签筛选",
+                                                "Filter by this tag"
+                                            )))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.apply_tag_filter(tag_name.clone(), cx);
+                                            })),
+                                    );
+                                }
+                                if item.tags.is_empty() {
+                                    tags = tags.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child("—"),
+                                    );
+                                }
+                                tags
                             } else {
                                 let (text, color, mono) = this.column_cell(item, key, selected);
                                 let empty = text.trim().is_empty();
@@ -9788,6 +11294,57 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    /// Toggle for a long author list. The expanded control is rendered above
+    /// the list so it stays reachable without scrolling to the bottom.
+    fn authors_toggle(
+        &self,
+        item_id: i64,
+        author_count: usize,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = if expanded {
+            tr!("收起作者列表", "Collapse authors").to_string()
+        } else if i18n::is_zh() {
+            format!("展开全部 {author_count} 位作者")
+        } else {
+            format!("Show all {author_count} authors")
+        };
+        div()
+            .id(ElementId::Name(format!("authors-toggle-{item_id}").into()))
+            .h(px(20.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(9.5))
+            .text_color(rgb(theme::colors().accent))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .tooltip(ui::tooltip(if expanded {
+                tr!("折叠作者列表", "Collapse the author list")
+            } else {
+                tr!("展开完整作者列表", "Show the full author list")
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_authors.insert(item_id) {
+                    this.expanded_authors.remove(&item_id);
+                }
+                cx.notify();
+            }))
+            .child(ui::icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().accent,
+            ))
+            .child(label)
+    }
+
     fn render_item_page(
         &mut self,
         item_id: i64,
@@ -9828,6 +11385,7 @@ impl OpenLiterature {
             .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
             .unwrap_or_else(|| item.folder.join("notes.md"));
         let files = scan_item_files(&item.folder);
+        let reading_pdf = item_pdf_path(&item);
 
         let mut page = div()
             .id("item-page-scroll")
@@ -9838,109 +11396,116 @@ impl OpenLiterature {
             .p(px(26.));
         let inner = div().w_full().max_w(px(900.)).flex().flex_col().gap_3();
 
-        let mut actions = div().flex().items_center().gap_1();
-        for (id, label, link) in [
-            ("open-paper-link", "Paper", paper_url),
-            ("open-code-link", "Code", code_url),
-            ("open-project-link", "Project", project_url),
-        ] {
-            if link.is_empty() {
-                continue;
-            }
-            actions = actions.child(
+        let colors = theme::colors();
+        // Each action gets its own icon and hue so the row reads at a glance.
+        let action_button =
+            |id: &'static str, label: &'static str, icon: &'static str, color: u32| {
                 div()
                     .id(id)
                     .h(px(26.))
                     .px(px(8.))
                     .flex()
                     .items_center()
+                    .gap_1()
                     .rounded_sm()
+                    .bg(rgba((color << 8) | 0x14))
                     .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .border_color(rgba((color << 8) | 0x45))
+                    .hover(move |style| style.bg(rgba((color << 8) | 0x24)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_url(link.clone(), cx);
-                    }))
+                    .child(ui::icon(icon, 12., color))
                     .child(
                         div()
                             .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().text))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(color))
                             .child(label),
-                    ),
-            );
+                    )
+            };
+        let mut actions = div().flex().flex_wrap().items_center().gap_1();
+        for (id, label, icon, color, link) in [
+            (
+                "open-paper-link",
+                "Paper",
+                "book-open",
+                colors.accent,
+                paper_url,
+            ),
+            ("open-code-link", "Code", "code", colors.purple, code_url),
+            (
+                "open-project-link",
+                "Project",
+                "globe",
+                colors.orange,
+                project_url,
+            ),
+        ] {
+            if link.is_empty() {
+                continue;
+            }
+            actions = actions.child(action_button(id, label, icon, color).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.open_url(link.clone(), cx);
+                },
+            )));
         }
         actions = actions
             .child(
-                div()
-                    .id("open-note-detail")
-                    .h(px(26.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener({
-                        let note_path = note_path.clone();
-                        move |this, _, window, cx| {
-                            this.open_note_path(item_id, note_path.clone(), window, cx);
-                        }
-                    }))
-                    .child(ui::icon("file-text", 12., theme::colors().accent))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("笔记", "Notes")),
-                    ),
+                action_button(
+                    "open-note-detail",
+                    tr!("笔记", "Notes"),
+                    "file-text",
+                    colors.green,
+                )
+                .on_click(cx.listener({
+                    let note_path = note_path.clone();
+                    move |this, _, window, cx| {
+                        this.open_note_path(item_id, note_path.clone(), window, cx);
+                    }
+                })),
             )
             .child(
-                div()
-                    .id("open-item-folder")
-                    .h(px(26.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener({
-                        let folder = item.folder.clone();
-                        move |this, _, _, cx| {
-                            cx.open_with_system(&folder);
-                            this.set_status(tr!("已打开条目文件夹", "Opened item folder"), cx);
-                        }
-                    }))
-                    .child(ui::icon("folder-open", 12., theme::colors().muted))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("文件夹", "Folder")),
-                    ),
+                action_button(
+                    "open-item-folder",
+                    tr!("文件夹", "Folder"),
+                    "folder-open",
+                    colors.cyan,
+                )
+                .on_click(cx.listener({
+                    let folder = item.folder.clone();
+                    move |this, _, _, cx| {
+                        cx.open_with_system(&folder);
+                        this.set_status(tr!("已打开条目文件夹", "Opened item folder"), cx);
+                    }
+                })),
             )
             .child(
-                div()
-                    .id("copy-citation-detail")
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx)))
-                    .child(ui::icon("copy", 13., theme::colors().muted)),
+                action_button(
+                    "copy-citation-detail",
+                    tr!("复制引用", "Copy citation"),
+                    "copy",
+                    colors.yellow,
+                )
+                .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
+                .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx))),
             );
+        if reading_pdf.is_some() {
+            actions = actions.child(
+                action_button(
+                    "open-reading-mode",
+                    tr!("阅读模式", "Reading"),
+                    "columns",
+                    colors.red,
+                )
+                .tooltip(ui::tooltip(tr!(
+                    "左侧 PDF、右侧 Markdown 并排阅读",
+                    "Read the PDF and Markdown side by side"
+                )))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_reading_mode(item_id, window, cx);
+                })),
+            );
+        }
 
         let authors = item.authors();
         let author_count = authors.len();
@@ -10004,62 +11569,25 @@ impl OpenLiterature {
                         .child(item.title.clone()),
                     cx,
                 ),
-            )
-            .child(
-                self.editable_field(
-                    item_id,
-                    EditField::Authors,
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(17.))
-                        .text_color(rgb(theme::colors().text))
-                        .child(authors_text),
-                    cx,
-                ),
             );
-        if author_count > AUTHOR_PREVIEW_LIMIT {
-            let label = if authors_expanded {
-                tr!("收起作者列表", "Collapse authors").to_string()
-            } else if i18n::is_zh() {
-                format!("展开全部 {author_count} 位作者")
-            } else {
-                format!("Show all {author_count} authors")
-            };
-            inner = inner.child(
+        let show_authors_toggle = author_count > AUTHOR_PREVIEW_LIMIT;
+        if show_authors_toggle && authors_expanded {
+            inner = inner.child(self.authors_toggle(item_id, author_count, true, cx));
+        }
+        inner = inner.child(
+            self.editable_field(
+                item_id,
+                EditField::Authors,
                 div()
-                    .id(ElementId::Name(format!("authors-toggle-{item_id}").into()))
-                    .h(px(20.))
-                    .px(px(4.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().accent))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .tooltip(ui::tooltip(if authors_expanded {
-                        tr!("折叠作者列表", "Collapse the author list")
-                    } else {
-                        tr!("展开完整作者列表", "Show the full author list")
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.expanded_authors.insert(item_id) {
-                            this.expanded_authors.remove(&item_id);
-                        }
-                        cx.notify();
-                    }))
-                    .child(ui::icon(
-                        if authors_expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        9.,
-                        theme::colors().accent,
-                    ))
-                    .child(label),
-            );
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(authors_text),
+                cx,
+            ),
+        );
+        if show_authors_toggle && !authors_expanded {
+            inner = inner.child(self.authors_toggle(item_id, author_count, false, cx));
         }
 
         let editors = item.editors();
@@ -11722,6 +13250,9 @@ impl OpenLiterature {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = section;
+                        if section == SettingsSection::About {
+                            this.acknowledge_update_notice(cx);
+                        }
                         cx.notify();
                     }))
                     .child(ui::icon(
@@ -11944,6 +13475,13 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn acknowledge_update_notice(&mut self, cx: &mut Context<Self>) {
+        if self.update_installed_notice.take().is_some() {
+            update::clear_installed_notice();
+            cx.notify();
+        }
+    }
+
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.update.downloaded_path.clone() else {
             self.update.phase = update::UpdatePhase::Error;
@@ -11959,6 +13497,10 @@ impl OpenLiterature {
         self.update.message = tr!("正在启动安装程序…", "Launching the installer…").to_string();
         match update::install(&path) {
             Ok(quit) => {
+                if let Some(version) = self.update.latest.clone() {
+                    update::save_installed_notice(&version);
+                    self.update_installed_notice = Some(version);
+                }
                 if quit {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
@@ -13046,12 +14588,6 @@ impl OpenLiterature {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_sync_settings(Some(true), true, cx);
                                     })),
-                            )
-                            .child(
-                                button("sync-now", tr!("立即同步", "Sync now"), false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_sync_settings(None, true, cx);
-                                    })),
                             ),
                     )
                     .child(hint(tr!(
@@ -13235,6 +14771,89 @@ impl OpenLiterature {
                                             }),
                                     )
                             })),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("手动同步", "MANUAL SYNC")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(tr!(
+                                                "立即执行一次同步",
+                                                "Run a sync now"
+                                            )),
+                                    )
+                                    .child(hint(tr!(
+                                        "使用已保存的仓库与 token，不受自动同步开关和间隔影响。",
+                                        "Uses the saved repository and token, independent of the automatic sync switch and interval."
+                                    )
+                                    .to_string())),
+                            )
+                            .child(
+                                div()
+                                    .id("sync-manual")
+                                    .h(px(34.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .rounded(px(6.))
+                                    .bg(rgb(if busy {
+                                        theme::colors().panel_alt
+                                    } else {
+                                        theme::colors().accent
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if busy {
+                                        theme::colors().border
+                                    } else {
+                                        theme::colors().accent
+                                    }))
+                                    .when(!busy, |element| {
+                                        element.cursor_pointer().hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_sync(true, cx);
+                                    }))
+                                    .child(ui::icon(
+                                        "refresh",
+                                        12.,
+                                        if busy {
+                                            theme::colors().muted
+                                        } else {
+                                            theme::colors().bg
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(if busy {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().bg
+                                            }))
+                                            .child(if busy {
+                                                tr!("正在同步…", "Syncing…")
+                                            } else {
+                                                tr!("手动同步", "Sync now")
+                                            }),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -14181,6 +15800,25 @@ fn next_markdown_path(folder: &Path) -> PathBuf {
     }
 }
 
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+/// First PDF attachment of an item, falling back to files under its folder.
+fn item_pdf_path(item: &Item) -> Option<PathBuf> {
+    item.attachments
+        .iter()
+        .filter_map(|attachment| attachment.path.clone())
+        .find(|path| is_pdf_path(path) && path.is_file())
+        .or_else(|| {
+            scan_item_files(&item.folder)
+                .into_iter()
+                .find(|path| is_pdf_path(path))
+        })
+}
+
 fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
     fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
         if depth > 2 {
@@ -14285,6 +15923,24 @@ fn prompt_preview(content: &str) -> String {
     preview
 }
 
+/// Resolve the workspace-relative default template stored in config. A missing
+/// file behaves like no default template, so creating items still works after
+/// the template is deleted outside the app.
+fn resolve_default_template(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let path = root.join(relative);
+    path.is_file().then_some(path)
+}
+
+fn workspace_relative(root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(root)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
 fn ensure_default_templates(root: &Path) {
     let dir = root.join("templates");
     if dir.is_dir() {
@@ -14304,6 +15960,20 @@ fn is_image_path(path: &Path) -> bool {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
             )
         })
+}
+
+/// Resolve where a sidebar drop lands. Rows inside the dragged item's current
+/// folder keep their normal target; the blank part of a row outside that folder
+/// means the library root, so users do not have to scroll to the empty space
+/// below the whole tree to move an item out of a folder.
+fn tree_drop_target(root: &Path, source: &Path, row_path: &Path, row_target: &Path) -> PathBuf {
+    if let Some(parent) = source.parent()
+        && parent != root
+        && !row_path.starts_with(parent)
+    {
+        return root.to_path_buf();
+    }
+    row_target.to_path_buf()
 }
 
 fn collect_visible_entries(dir: &Path, expanded: &HashSet<PathBuf>, entries: &mut Vec<PathBuf>) {
@@ -14482,6 +16152,26 @@ mod shortcut_tests {
         )]);
         assert!(
             shortcut_conflict(ShortcutAction::FocusSearch, &quick_open, &overrides, os).is_none()
+        );
+    }
+
+    #[test]
+    fn tree_drop_outside_the_source_folder_targets_the_root() {
+        let root = Path::new("/library/items");
+        let source = Path::new("/library/items/a/item");
+        let sibling = Path::new("/library/items/a/other");
+        let top_folder = Path::new("/library/items/b");
+
+        assert_eq!(tree_drop_target(root, source, top_folder, top_folder), root);
+        assert_eq!(
+            tree_drop_target(root, source, sibling, source.parent().unwrap()),
+            source.parent().unwrap()
+        );
+        // A top-level source keeps the previous folder/file semantics.
+        let top_source = Path::new("/library/items/item");
+        assert_eq!(
+            tree_drop_target(root, top_source, top_folder, top_folder),
+            top_folder
         );
     }
 

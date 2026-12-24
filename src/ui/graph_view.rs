@@ -221,7 +221,7 @@ impl GraphView {
             viewport: Rc::new(Cell::new(None)),
             appearance: Appearance::default(),
             forces,
-            settings_open: true,
+            settings_open: false,
             opacity_slider,
             node_slider,
             link_slider,

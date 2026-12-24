@@ -1,7 +1,12 @@
+pub mod coolpaper;
 pub mod graph_view;
+pub mod huggingface;
 pub mod note_workspace;
+pub mod papers_with_code;
 pub mod pdf_workspace;
+pub mod reading_workspace;
 pub mod text_input;
+pub mod web_page;
 pub mod widgets;
 
 pub use widgets::{chip, divider, dot, icon, keycap, section_label, tag_chip, tooltip};

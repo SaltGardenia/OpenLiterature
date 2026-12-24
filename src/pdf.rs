@@ -21,6 +21,17 @@ use hayro::{
 };
 use serde::{Deserialize, Serialize};
 
+/// One character discovered in the PDF text layer or by OCR. Coordinates are
+/// normalized to the page (`0..1`), with the origin at the top-left.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TextChar {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
 /// A word discovered in the PDF text layer or by OCR. Coordinates are
 /// normalized to the page (`0..1`), with the origin at the top-left.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -30,6 +41,50 @@ pub struct TextWord {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Glyph-level boxes. Empty for legacy callers that only know a word box;
+    /// [`TextWord::ensure_chars`] fills those with evenly divided boxes.
+    #[serde(default)]
+    pub chars: Vec<TextChar>,
+}
+
+impl TextWord {
+    /// Build a word that only has a word-level box, such as an OCR result.
+    pub fn from_box(text: String, x: f32, y: f32, w: f32, h: f32) -> Self {
+        let mut word = Self {
+            text,
+            x,
+            y,
+            w,
+            h,
+            chars: Vec::new(),
+        };
+        word.ensure_chars();
+        word
+    }
+
+    /// Fill in approximate character boxes when only a word box is available.
+    pub fn ensure_chars(&mut self) {
+        if !self.chars.is_empty() {
+            return;
+        }
+        let count = self.text.chars().count();
+        if count == 0 {
+            return;
+        }
+        let width = self.w / count as f32;
+        self.chars = self
+            .text
+            .chars()
+            .enumerate()
+            .map(|(index, character)| TextChar {
+                text: character.to_string(),
+                x: self.x + width * index as f32,
+                y: self.y,
+                w: width,
+                h: self.h,
+            })
+            .collect();
+    }
 }
 
 pub struct RenderedPage {
@@ -278,6 +333,36 @@ struct GlyphBox {
     y: f32,
     size: f32,
     advance: f32,
+    /// Position in the page content stream, used to recover reading order.
+    order: usize,
+}
+
+/// Split a glyph into one box per Unicode character. Ligatures and other
+/// multi-character glyphs share the glyph advance evenly.
+fn glyph_chars(glyph: &GlyphBox) -> Vec<TextChar> {
+    let count = glyph.text.chars().count();
+    if count == 0 {
+        return Vec::new();
+    }
+    let advance = if glyph.advance.is_finite() && glyph.advance > 0.0 {
+        glyph.advance
+    } else {
+        estimate_advance(&glyph.text, glyph.size)
+    };
+    let width = advance / count as f32;
+    let top = glyph.y - glyph.size * 0.8;
+    glyph
+        .text
+        .chars()
+        .enumerate()
+        .map(|(index, character)| TextChar {
+            text: character.to_string(),
+            x: glyph.x + width * index as f32,
+            y: top,
+            w: width,
+            h: glyph.size * 1.15,
+        })
+        .collect()
 }
 
 struct TextDevice {
@@ -327,12 +412,14 @@ impl<'a> Device<'a> for TextDevice {
                     .unwrap_or_else(|| estimate_advance(&text, size)),
                 Glyph::Type3(_) => estimate_advance(&text, size),
             };
+            let order = self.glyphs.len();
             self.glyphs.push(GlyphBox {
                 text,
                 x: origin.x as f32,
                 y: origin.y as f32,
                 size,
                 advance,
+                order,
             });
         }
     }
@@ -623,10 +710,14 @@ pub fn extract_text(pdf_path: &Path, page_index: usize) -> Result<Vec<TextWord>>
             .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let mut words: Vec<TextWord> = Vec::new();
+    // Words are assembled from geometrically sorted glyphs, but returned in
+    // content-stream order. The latter is the reading order for the common
+    // single- and two-column PDF generators, and lets a drag inside one column
+    // stop at that column instead of sweeping across the whole page width.
+    let mut words: Vec<(usize, TextWord)> = Vec::new();
     for glyph in glyphs {
         let mut merged = false;
-        if let Some(word) = words.last_mut() {
+        if let Some((order, word)) = words.last_mut() {
             let baseline = word.y + word.h * 0.8;
             let size = (word.h / 1.15).max(glyph.size * 0.5);
             let same_line = (glyph.y - baseline).abs() <= size * 0.45;
@@ -637,6 +728,7 @@ pub fn extract_text(pdf_path: &Path, page_index: usize) -> Result<Vec<TextWord>>
                 if glyph.text.chars().all(char::is_whitespace) {
                     if !word.text.ends_with(' ') {
                         word.text.push(' ');
+                        word.chars.extend(glyph_chars(&glyph));
                     }
                 } else {
                     let needs_space =
@@ -645,9 +737,11 @@ pub fn extract_text(pdf_path: &Path, page_index: usize) -> Result<Vec<TextWord>>
                         word.text.push(' ');
                     }
                     word.text.push_str(&glyph.text);
+                    word.chars.extend(glyph_chars(&glyph));
                 }
                 word.w = (glyph.x + glyph.advance - word.x).max(0.0);
                 word.h = word.h.max(glyph.size * 1.15);
+                *order = (*order).min(glyph.order);
                 merged = true;
             }
         }
@@ -655,27 +749,65 @@ pub fn extract_text(pdf_path: &Path, page_index: usize) -> Result<Vec<TextWord>>
             if glyph.text.chars().all(char::is_whitespace) {
                 continue;
             }
-            words.push(TextWord {
-                text: glyph.text,
-                x: glyph.x,
-                y: glyph.y - glyph.size * 0.8,
-                w: glyph.advance,
-                h: glyph.size * 1.15,
-            });
+            let chars = glyph_chars(&glyph);
+            words.push((
+                glyph.order,
+                TextWord {
+                    text: glyph.text,
+                    x: glyph.x,
+                    y: glyph.y - glyph.size * 0.8,
+                    w: glyph.advance,
+                    h: glyph.size * 1.15,
+                    chars,
+                },
+            ));
         }
     }
+    words.sort_by_key(|(order, _)| *order);
 
     Ok(words
         .into_iter()
-        .filter(|word| !word.text.trim().is_empty())
-        .map(|word| TextWord {
-            text: word.text,
-            x: (word.x / width).clamp(0.0, 1.0),
-            y: (word.y / height).clamp(0.0, 1.0),
-            w: (word.w / width).clamp(0.0, 1.0),
-            h: (word.h / height).clamp(0.0, 1.0),
+        .filter_map(|(_, word)| {
+            if word.text.trim().is_empty() {
+                return None;
+            }
+            let x = (word.x / width).clamp(0.0, 1.0);
+            let y = (word.y / height).clamp(0.0, 1.0);
+            let w = (word.w / width).clamp(0.0, 1.0);
+            let h = (word.h / height).clamp(0.0, 1.0);
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let chars = word
+                .chars
+                .into_iter()
+                .filter_map(|character| {
+                    let left = (character.x / width).clamp(0.0, 1.0);
+                    let top = (character.y / height).clamp(0.0, 1.0);
+                    let right = ((character.x + character.w) / width).clamp(0.0, 1.0);
+                    let bottom = ((character.y + character.h) / height).clamp(0.0, 1.0);
+                    let cw = right - left;
+                    let ch = bottom - top;
+                    (cw > 0.0 && ch > 0.0).then_some(TextChar {
+                        text: character.text,
+                        x: left,
+                        y: top,
+                        w: cw,
+                        h: ch,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut normalized = TextWord {
+                text: word.text,
+                x,
+                y,
+                w,
+                h,
+                chars,
+            };
+            normalized.ensure_chars();
+            Some(normalized)
         })
-        .filter(|word| word.w > 0.0 && word.h > 0.0)
         .collect())
 }
 
@@ -685,6 +817,7 @@ pub enum AnnotationKind {
     Highlight,
     Underline,
     Wavy,
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +846,16 @@ impl AnnotationStyle {
     }
 }
 
+/// One normalized rectangle of a text annotation. A selection can span several
+/// lines, so an annotation keeps one rectangle per visual line.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct AnnotationRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
 /// A persisted PDF annotation. `x`, `y`, `w` and `h` are normalized to the
 /// page and `color` is `0xRRGGBB`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -726,6 +869,9 @@ pub struct Annotation {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Per-line rectangles. Older annotations only have the bounding box.
+    #[serde(default)]
+    pub rects: Vec<AnnotationRect>,
     /// Text covered by the annotation, when the tool could resolve it.
     #[serde(default)]
     pub text: String,
@@ -735,6 +881,21 @@ pub struct Annotation {
     /// Creation timestamp (ISO-8601 or RFC 3339), when known.
     #[serde(default)]
     pub created: String,
+}
+
+/// The line rectangles of an annotation, falling back to the bounding box of
+/// annotations written before per-line rectangles existed.
+pub fn annotation_rects(annotation: &Annotation) -> Vec<AnnotationRect> {
+    if annotation.rects.is_empty() {
+        vec![AnnotationRect {
+            x: annotation.x,
+            y: annotation.y,
+            w: annotation.w,
+            h: annotation.h,
+        }]
+    } else {
+        annotation.rects.clone()
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -767,4 +928,72 @@ pub fn save_annotations(folder: &Path, annotations: &[Annotation]) -> Result<()>
     let data = serde_json::to_string_pretty(&file)?;
     fs::write(&path, data).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_box_splits_into_character_boxes() {
+        let word = TextWord::from_box("Hi".to_string(), 0.1, 0.2, 0.04, 0.05);
+        assert_eq!(word.chars.len(), 2);
+        assert!((word.chars[0].x - 0.1).abs() < 1e-6);
+        assert!((word.chars[1].x - 0.12).abs() < 1e-6);
+        assert!((word.chars[1].w - 0.02).abs() < 1e-6);
+        assert!((word.chars[0].h - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn note_annotations_round_trip_with_their_comment() {
+        let folder = tempfile::tempdir().unwrap();
+        let note = Annotation {
+            id: 7,
+            page: 2,
+            kind: AnnotationKind::Note,
+            style: AnnotationStyle::Medium,
+            color: 0xffd400,
+            x: 0.4,
+            y: 0.5,
+            w: 0.02,
+            h: 0.02,
+            rects: vec![AnnotationRect {
+                x: 0.4,
+                y: 0.5,
+                w: 0.02,
+                h: 0.02,
+            }],
+            text: String::new(),
+            comment: "remember this".to_string(),
+            created: String::new(),
+        };
+        save_annotations(folder.path(), std::slice::from_ref(&note)).unwrap();
+        let loaded = load_annotations(folder.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].kind, AnnotationKind::Note);
+        assert_eq!(loaded[0].comment, "remember this");
+    }
+
+    #[test]
+    fn old_annotations_fall_back_to_their_bounding_box() {
+        let annotation = Annotation {
+            id: 1,
+            page: 0,
+            kind: AnnotationKind::Highlight,
+            style: AnnotationStyle::Medium,
+            color: 0xffd400,
+            x: 0.1,
+            y: 0.2,
+            w: 0.3,
+            h: 0.04,
+            rects: Vec::new(),
+            text: String::new(),
+            comment: String::new(),
+            created: String::new(),
+        };
+        let rects = annotation_rects(&annotation);
+        assert_eq!(rects.len(), 1);
+        assert!((rects[0].x - 0.1).abs() < 1e-6);
+        assert!((rects[0].w - 0.3).abs() < 1e-6);
+    }
 }

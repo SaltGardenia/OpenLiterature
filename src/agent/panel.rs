@@ -27,7 +27,9 @@ use gpui_component::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ChatMessage, TodoItem, TodoStatus, Usage, config, llm, mcp, skills, tools},
+    agent::{
+        ChatMessage, TodoItem, TodoStatus, Usage, config, llm, mcp, permissions, skills, tools,
+    },
     i18n::tr,
     theme,
     ui::{self, text_input::TextInput},
@@ -101,21 +103,52 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionReference {
+    pub text: String,
+    pub title: String,
+    pub page: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferenceTarget {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// A text selection from the open PDF. Path references insert a library
+    /// token; a selection inserts the quoted sentence itself so the model can
+    /// read it without another tool round.
+    pub selection: Option<SelectionReference>,
 }
 
 impl ReferenceTarget {
-    fn token(&self) -> InlineToken {
+    fn token(&self) -> Option<InlineToken> {
+        if let Some(selection) = &self.selection {
+            let text = normalize_reference_text(&selection.text);
+            if text.is_empty() {
+                return None;
+            }
+            return Some(
+                InlineToken::new(
+                    "selection",
+                    format!(
+                        "「{text}」（《{}》第 {} 页）",
+                        selection.title, selection.page
+                    ),
+                )
+                .with_label(self.name.clone()),
+            );
+        }
         let url = format!(
             "ol://{}",
             self.path.display().to_string().replace('\\', "/")
         );
-        InlineToken::new("reference", url).with_label(self.name.clone())
+        Some(InlineToken::new("reference", url).with_label(self.name.clone()))
     }
+}
+
+fn normalize_reference_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 struct ProviderForm {
@@ -224,6 +257,8 @@ pub struct AgentPanel {
     width: f32,
     selected: Option<i64>,
     selected_title: Option<String>,
+    /// Name and URL of the external page in the active workspace tab, if any.
+    active_page: Option<String>,
     library_items: usize,
     tags: Vec<String>,
     config: config::AgentConfig,
@@ -249,6 +284,14 @@ pub struct AgentPanel {
     /// Window-space bounds of the composer's model pill. The menu attaches to
     /// this instead of floating at a fixed corner of the sidebar.
     model_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Current session's tool permission mode. Defaults to workspace-write and
+    /// is deliberately not persisted as a new-session default.
+    permission: permissions::PermissionMode,
+    permission_menu: bool,
+    permission_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Full access needs an explicit risk acknowledgement before it applies.
+    permission_confirm: bool,
+    permission_acknowledged: bool,
     /// Files and folders selected in the library tree, offered as inline
     /// references in the composer.
     references: Vec<ReferenceTarget>,
@@ -356,6 +399,7 @@ impl AgentPanel {
             width: 400.0,
             selected,
             selected_title,
+            active_page: None,
             library_items,
             tags,
             config,
@@ -379,6 +423,11 @@ impl AgentPanel {
             steps: 0,
             model_menu: false,
             model_button_bounds: Rc::new(Cell::new(None)),
+            permission: permissions::PermissionMode::default(),
+            permission_menu: false,
+            permission_button_bounds: Rc::new(Cell::new(None)),
+            permission_confirm: false,
+            permission_acknowledged: false,
             references: Vec::new(),
             composer_bounds: Rc::new(Cell::new(None)),
             slash_menu: None,
@@ -471,13 +520,7 @@ impl AgentPanel {
     /// Offer the current library-tree selection as inline references above the
     /// composer. The selected paths stay hidden behind their display names.
     pub fn set_references(&mut self, references: Vec<ReferenceTarget>, cx: &mut Context<Self>) {
-        if self.references.len() == references.len()
-            && self
-                .references
-                .iter()
-                .zip(&references)
-                .all(|(left, right)| left.path == right.path && left.name == right.name)
-        {
+        if self.references == references {
             return;
         }
         self.references = references;
@@ -491,8 +534,10 @@ impl AgentPanel {
         let references = self.references.clone();
         self.input.update(cx, |input, cx| {
             for reference in &references {
-                let _ = input.replace_with_token(reference.token(), window, cx);
-                input.insert(" ", window, cx);
+                if let Some(token) = reference.token() {
+                    let _ = input.replace_with_token(token, window, cx);
+                    input.insert(" ", window, cx);
+                }
             }
         });
         self.references.clear();
@@ -740,6 +785,28 @@ impl AgentPanel {
         changed
     }
 
+    /// Record which external page (if any) is in the active workspace tab. The
+    /// page name enters the system prompt so the model knows that "this page"
+    /// refers to the embedded browser rather than a library item.
+    pub fn set_active_page(&mut self, page: Option<String>, cx: &mut Context<Self>) -> bool {
+        if self.active_page == page {
+            return false;
+        }
+        self.active_page = page;
+        cx.notify();
+        true
+    }
+
+    /// Start a fresh conversation with a question produced by the PDF reader
+    /// and submit it as soon as the panel next renders.
+    pub fn ask_about_selection(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.reset_conversation(cx);
+        self.references.clear();
+        self.pending_submit = false;
+        self.pending_scheduled = Some(prompt);
+        cx.notify();
+    }
+
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -802,6 +869,12 @@ impl AgentPanel {
         self.ephemeral_system = None;
         self.slash_menu = None;
         self.history_menu = false;
+        // A new session starts from the safe default instead of inheriting a
+        // wider permission mode from the previous task.
+        self.permission = permissions::PermissionMode::default();
+        self.permission_menu = false;
+        self.permission_confirm = false;
+        self.permission_acknowledged = false;
         self.entries.clear();
         self.todos.clear();
         self.todo_entry = None;
@@ -1250,8 +1323,19 @@ impl AgentPanel {
             (Some(id), Some(title)) => format!("当前打开的条目：{title}（item_id={id}）。"),
             _ => "当前没有打开条目。".to_string(),
         };
-        let mut system =
-            tools::system_prompt(&self.root, &selected_line, self.library_items, &self.tags);
+        let selected_line = match &self.active_page {
+            Some(page) => format!(
+                "{selected_line}主工作区当前打开的外部页面：{page}（可用 workspace_page_read 读取，workspace_page_act 操作）。"
+            ),
+            None => selected_line,
+        };
+        let mut system = tools::system_prompt(
+            &self.root,
+            &selected_line,
+            self.library_items,
+            &self.tags,
+            self.permission,
+        );
         // Compaction stores its summary as a system message. Fold any system
         // messages into the single leading system prompt so providers that
         // reject mid-conversation system turns still work.
@@ -1615,6 +1699,9 @@ impl AgentPanel {
                         .unwrap_or_else(|_| Arc::new(AtomicBool::new(true)));
                     let worker_name = call.name.clone();
                     let worker_args = arguments.clone();
+                    let worker_permission = this
+                        .update(cx, |this, _| this.permission)
+                        .unwrap_or_default();
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
@@ -1624,6 +1711,7 @@ impl AgentPanel {
                                 &worker_name,
                                 &worker_args,
                                 &worker_cancel,
+                                worker_permission,
                             )
                         })
                         .await;
@@ -2049,6 +2137,30 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Apply a permission mode chosen from the composer menu. Full access goes
+    /// through the risk confirmation first; the other modes switch directly.
+    fn choose_permission(&mut self, mode: permissions::PermissionMode, cx: &mut Context<Self>) {
+        self.permission_menu = false;
+        if mode == permissions::PermissionMode::FullAccess
+            && self.permission != permissions::PermissionMode::FullAccess
+        {
+            self.permission_confirm = true;
+            self.permission_acknowledged = false;
+        } else {
+            self.permission = mode;
+            self.permission_confirm = false;
+            self.permission_acknowledged = false;
+        }
+        cx.notify();
+    }
+
+    fn enable_full_access(&mut self, cx: &mut Context<Self>) {
+        self.permission = permissions::PermissionMode::FullAccess;
+        self.permission_confirm = false;
+        self.permission_acknowledged = false;
+        cx.notify();
+    }
+
     fn open_context_limit_form(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
         let Some(provider) = self
             .config
@@ -2194,6 +2306,7 @@ impl AgentPanel {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.history_menu = !this.history_menu;
                         this.model_menu = false;
+                        this.permission_menu = false;
                         this.slash_menu = None;
                         cx.notify();
                     }))
@@ -2212,6 +2325,7 @@ impl AgentPanel {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model_menu = false;
+                        this.permission_menu = false;
                         this.history_menu = false;
                         cx.emit(AgentEvent::OpenModels);
                     }))
@@ -2857,6 +2971,7 @@ impl AgentPanel {
             format!("{} {}", self.references.len(), tr!("个条目", "items"))
         };
         let is_dir = self.references.len() == 1 && self.references[0].is_dir;
+        let is_selection = self.references.len() == 1 && self.references[0].selection.is_some();
         div()
             .mx(px(10.))
             .mb(px(6.))
@@ -2870,7 +2985,13 @@ impl AgentPanel {
             .border_1()
             .border_color(rgb(theme::colors().accent))
             .child(ui::icon(
-                if is_dir { "folder" } else { "file-text" },
+                if is_selection {
+                    "sparkles"
+                } else if is_dir {
+                    "folder"
+                } else {
+                    "file-text"
+                },
                 11.,
                 theme::colors().accent,
             ))
@@ -3004,7 +3125,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .on_children_prepainted({
-                                let bounds = self.model_button_bounds.clone();
+                                let bounds = self.permission_button_bounds.clone();
                                 move |children, _, _| {
                                     if let Some(child) = children.first() {
                                         bounds.set(Some(*child));
@@ -3013,46 +3134,42 @@ impl AgentPanel {
                             })
                             .child(
                                 div()
-                                    .id("agent-model-pill")
-                                    .h(px(22.))
-                                    .max_w(px(230.))
-                                    .px(px(7.))
+                                    .id("agent-permission")
+                                    .size(px(22.))
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .justify_center()
                                     .rounded(px(5.))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
+                                    .tooltip(ui::tooltip(format!(
+                                        "{}：{}",
+                                        tr!("权限模式", "Permission mode"),
+                                        self.permission.label()
+                                    )))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.model_menu = !this.model_menu;
+                                        this.permission_menu = !this.permission_menu;
+                                        this.permission_confirm = false;
+                                        this.model_menu = false;
                                         this.history_menu = false;
                                         this.slash_menu = None;
                                         cx.notify();
                                     }))
                                     .child(ui::icon(
-                                        "sparkles",
-                                        9.,
-                                        if configured {
-                                            theme::colors().accent
-                                        } else {
-                                            theme::colors().yellow
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .text_size(px(8.5))
-                                            .font_family(theme::MONO)
-                                            .text_color(rgb(if configured {
+                                        self.permission.icon(),
+                                        12.,
+                                        match self.permission {
+                                            permissions::PermissionMode::ReadOnly => {
                                                 theme::colors().muted
-                                            } else {
+                                            }
+                                            permissions::PermissionMode::WorkspaceWrite => {
+                                                theme::colors().accent
+                                            }
+                                            permissions::PermissionMode::FullAccess => {
                                                 theme::colors().yellow
-                                            }))
-                                            .child(self.provider_label()),
-                                    )
-                                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                                            }
+                                        },
+                                    )),
                             ),
                     )
                     .child(div().flex_1())
@@ -3107,6 +3224,61 @@ impl AgentPanel {
                                 String::new()
                             })
                     })
+                    .child(
+                        div()
+                            .on_children_prepainted({
+                                let bounds = self.model_button_bounds.clone();
+                                move |children, _, _| {
+                                    if let Some(child) = children.first() {
+                                        bounds.set(Some(*child));
+                                    }
+                                }
+                            })
+                            .child(
+                                div()
+                                    .id("agent-model-pill")
+                                    .h(px(22.))
+                                    .max_w(px(200.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model_menu = !this.model_menu;
+                                        this.permission_menu = false;
+                                        this.history_menu = false;
+                                        this.slash_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(ui::icon(
+                                        "sparkles",
+                                        9.,
+                                        if configured {
+                                            theme::colors().accent
+                                        } else {
+                                            theme::colors().yellow
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(8.5))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(if configured {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().yellow
+                                            }))
+                                            .child(self.provider_label()),
+                                    )
+                                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                            ),
+                    )
                     .child(
                         div()
                             .id("agent-send")
@@ -3644,9 +3816,13 @@ impl AgentPanel {
         match target {
             Some(target) => backdrop.child(
                 anchored()
-                    .anchor(Anchor::BottomLeft)
-                    .attach(target, Anchor::TopLeft)
-                    .offset(point(px(0.), px(-8.)))
+                    .anchor(Anchor::BottomRight)
+                    .attach(target, Anchor::TopRight)
+                    // The pill ends 28px before the row's right edge (24px send
+                    // button + 4px gap). Shift the menu right by that much so its
+                    // 360px width stays inside the 400px panel instead of being
+                    // clipped by the workspace boundary on the left.
+                    .offset(point(px(28.), px(-8.)))
                     .child(menu),
             ),
             None => backdrop.child(
@@ -3656,6 +3832,326 @@ impl AgentPanel {
                     .child(menu),
             ),
         }
+    }
+
+    fn permission_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let current = self.permission;
+        let mut menu = div()
+            .id("agent-permission-menu")
+            .w(px(312.))
+            .flex()
+            .flex_col()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::section_label(tr!("权限模式", "PERMISSION MODE")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("agent-permission-menu-close")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.permission_menu = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            );
+        let mut rows = div().flex().flex_col().gap_1().p(px(7.));
+        for mode in [
+            permissions::PermissionMode::ReadOnly,
+            permissions::PermissionMode::WorkspaceWrite,
+            permissions::PermissionMode::FullAccess,
+        ] {
+            let selected = mode == current;
+            let color = match mode {
+                permissions::PermissionMode::ReadOnly => theme::colors().muted,
+                permissions::PermissionMode::WorkspaceWrite => theme::colors().accent,
+                permissions::PermissionMode::FullAccess => theme::colors().yellow,
+            };
+            rows = rows.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("agent-permission-{}", mode.key()).into(),
+                    ))
+                    .px(px(7.))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .bg(rgb(if selected {
+                        theme::colors().selection
+                    } else {
+                        theme::colors().panel
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_permission(mode, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(rgba((color << 8) | 0x1c))
+                            .child(ui::icon(mode.icon(), 11., color)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(if selected {
+                                        color
+                                    } else {
+                                        theme::colors().text
+                                    }))
+                                    .child(mode.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(8.))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(mode.description()),
+                            ),
+                    )
+                    .when(selected, |row| row.child(ui::icon("check", 10., color))),
+            );
+        }
+        menu = menu.child(rows);
+        let backdrop = div().absolute().top_0().left_0().size_full().child(
+            div()
+                .id("agent-permission-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(rgba(0x00000022))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.permission_menu = false;
+                    cx.notify();
+                })),
+        );
+        let target = self.permission_button_bounds.get();
+        match target {
+            Some(target) => backdrop.child(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .attach(target, Anchor::TopLeft)
+                    .offset(point(px(0.), px(-8.)))
+                    .child(menu),
+            ),
+            None => backdrop.child(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(point(px(16.), px(360.)))
+                    .child(menu),
+            ),
+        }
+    }
+
+    fn permission_confirm_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let acknowledged = self.permission_acknowledged;
+        let card = div()
+            .id("agent-permission-confirm")
+            .w(px(326.))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(10.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("unlock", 15., theme::colors().yellow))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("确认启用完全权限？", "Enable Full access?")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "启用完全权限后，智能体将减少确认步骤，并可直接执行更多操作，包括敏感操作、文件修改、外部命令与 MCP 工具。仅建议在你信任当前任务时使用。",
+                        "Full access reduces confirmation steps and lets the agent perform more actions directly, including sensitive operations, file changes, external commands and MCP tools. Only use it when you trust the current task."
+                    )),
+            )
+            .child(
+                div()
+                    .id("agent-permission-ack")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.permission_acknowledged = !this.permission_acknowledged;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if acknowledged {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border
+                            }))
+                            .bg(rgb(if acknowledged {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().panel
+                            }))
+                            .when(acknowledged, |box_| {
+                                box_.child(ui::icon("check", 9., theme::colors().bg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "我已了解风险，并愿意继续",
+                                "I understand the risks and want to continue"
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("agent-permission-cancel")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.permission_confirm = false;
+                                this.permission_acknowledged = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("取消", "Cancel")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-permission-enable")
+                            .h(px(26.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(rgb(if acknowledged {
+                                theme::colors().red
+                            } else {
+                                theme::colors().active
+                            }))
+                            .when(acknowledged, |button| button.cursor_pointer())
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.permission_acknowledged {
+                                    this.enable_full_access(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(if acknowledged {
+                                        theme::colors().bg
+                                    } else {
+                                        theme::colors().faint
+                                    }))
+                                    .child(tr!("启用完全权限", "Enable Full access")),
+                            ),
+                    ),
+            );
+        div()
+            .id("agent-permission-confirm-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.permission_confirm = false;
+                this.permission_acknowledged = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
     }
 
     // -----------------------------------------------------------------------
@@ -5564,6 +6060,12 @@ impl Render for AgentPanel {
         if self.history_menu {
             panel = panel.child(self.history_popup(cx));
         }
+        if self.permission_menu {
+            panel = panel.child(self.permission_popup(cx));
+        }
+        if self.permission_confirm {
+            panel = panel.child(self.permission_confirm_modal(cx));
+        }
         panel
     }
 }
@@ -6100,6 +6602,41 @@ fn format_tokens(tokens: u64) -> String {
 mod tests {
     use super::*;
     use crate::agent::ToolCall;
+
+    #[test]
+    fn selection_reference_token_carries_the_quote_and_page() {
+        let reference = ReferenceTarget {
+            path: "/tmp/paper.pdf".into(),
+            name: "第 3 页 · 一句选中文字".to_string(),
+            is_dir: false,
+            selection: Some(SelectionReference {
+                text: "The  model\nworks.".to_string(),
+                title: "A Paper".to_string(),
+                page: 3,
+            }),
+        };
+        let token = reference.token().expect("selection token");
+        assert_eq!(
+            token.text().as_ref(),
+            "「The model works.」（《A Paper》第 3 页）"
+        );
+        assert_eq!(token.label().as_ref(), "第 3 页 · 一句选中文字");
+    }
+
+    #[test]
+    fn blank_selection_does_not_produce_a_token() {
+        let reference = ReferenceTarget {
+            path: "/tmp/paper.pdf".into(),
+            name: "空".to_string(),
+            is_dir: false,
+            selection: Some(SelectionReference {
+                text: " \n\t ".to_string(),
+                title: "A Paper".to_string(),
+                page: 1,
+            }),
+        };
+        assert!(reference.token().is_none());
+    }
 
     #[test]
     fn turns_markdown_tables_into_compact_rows() {

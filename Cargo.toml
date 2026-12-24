@@ -30,7 +30,25 @@ ureq = { version = "3", features = ["json", "win-system-proxy"] }
 rust_xlsxwriter = "0.90"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Embedded workspace pages use a WKWebView through GPUI's native view.
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "WKWebView",
+    "WKNavigation",
+    "objc2-app-kit",
+] }
+
 [target.'cfg(windows)'.dependencies]
+wry = { version = "0.58", default-features = false }
 windows = { version = "0.61", features = [
     "Foundation",
     "Globalization",
