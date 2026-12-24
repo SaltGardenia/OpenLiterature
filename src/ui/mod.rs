@@ -1,6 +1,7 @@
 pub mod coolpaper;
 pub mod graph_view;
 pub mod huggingface;
+pub mod library_stats;
 pub mod note_workspace;
 pub mod papers_with_code;
 pub mod pdf_workspace;
