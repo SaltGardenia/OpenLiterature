@@ -1,3 +1,4 @@
+pub mod bibtex;
 pub mod citations;
 pub mod formats;
 pub mod import;

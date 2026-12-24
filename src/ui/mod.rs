@@ -1,3 +1,4 @@
+pub mod bib_export;
 pub mod citation_graph;
 pub mod coolpaper;
 pub mod graph_view;

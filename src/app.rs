@@ -33,6 +33,7 @@ use crate::{
     net, pdf_translate, theme,
     ui::{
         self,
+        bib_export::{BibExportEvent, BibExportPage},
         citation_graph::{CitationGraphEvent, CitationGraphPage},
         graph_view::{GraphEvent, GraphView},
         library_stats::{LibraryStatsEvent, LibraryStatsPage},
@@ -564,6 +565,7 @@ enum PageKind {
     Graph,
     LibraryStats,
     CitationGraph,
+    BibExport,
     Templates,
     Prompts,
     Models,
@@ -677,6 +679,7 @@ impl WebPageKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TopMenu {
     View,
+    Tools,
     Agent,
     Online,
 }
@@ -685,6 +688,7 @@ impl TopMenu {
     fn label(self) -> &'static str {
         match self {
             Self::View => tr!("视图", "View"),
+            Self::Tools => tr!("工具", "Tools"),
             Self::Agent => "Agent",
             Self::Online => tr!("在线文献库", "Online libraries"),
         }
@@ -697,6 +701,7 @@ impl TopMenu {
                 TopMenuAction::Graph,
                 TopMenuAction::CitationGraph,
             ],
+            Self::Tools => &[TopMenuAction::ExportBib],
             Self::Agent => &[
                 TopMenuAction::Prompts,
                 TopMenuAction::Skills,
@@ -717,6 +722,7 @@ enum TopMenuAction {
     LibraryStats,
     Graph,
     CitationGraph,
+    ExportBib,
     Prompts,
     Skills,
     Mcp,
@@ -732,6 +738,7 @@ impl TopMenuAction {
             Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
+            Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
@@ -1285,6 +1292,10 @@ enum TabContent {
     },
     CitationGraph {
         entity: Entity<CitationGraphPage>,
+        _subscription: gpui::Subscription,
+    },
+    BibExport {
+        entity: Entity<BibExportPage>,
         _subscription: gpui::Subscription,
     },
 }
@@ -2319,6 +2330,7 @@ impl OpenLiterature {
             update_installed_notice: update::load_installed_notice(),
             pdf_translation: HashMap::new(),
         };
+        app.update_bibtex_auto_export();
         app.spawn_sync_loop(cx);
         app.maybe_auto_sync(cx);
         apply_shortcut_bindings(cx, &app.base_key_bindings, &app.shortcuts.bindings);
@@ -2541,6 +2553,139 @@ impl OpenLiterature {
             if let Some(TabContent::CitationGraph { entity, .. }) = &tab.content {
                 entity.update(cx, |page, cx| page.set_library(library.clone(), cx));
             }
+        }
+    }
+
+    fn open_bib_export_tab(&mut self, cx: &mut Context<Self>) {
+        let existing = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::BibExport { entity, .. }) => Some((tab.id, entity.clone())),
+            _ => None,
+        });
+        if let Some((id, entity)) = existing {
+            let library = self.library.clone();
+            let filter = self.filter.clone();
+            entity.update(cx, |page, cx| page.set_context(library, filter, cx));
+            self.active_tab = Some(id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let filter = self.filter.clone();
+        let entity = cx.new(|cx| BibExportPage::new(self.library.clone(), filter, cx));
+        let subscription =
+            cx.subscribe(&entity, |this, _, event: &BibExportEvent, cx| match event {
+                BibExportEvent::PinKeys(keys) => this.pin_citation_keys(keys.clone(), cx),
+                BibExportEvent::UnpinKey(item_id) => this.unpin_citation_key(*item_id, cx),
+            });
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::BibExport,
+            content: Some(TabContent::BibExport {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn refresh_bib_export_pages(&mut self, cx: &mut Context<Self>) {
+        let library = self.library.clone();
+        let filter = self.filter.clone();
+        for tab in &self.tabs {
+            if let Some(TabContent::BibExport { entity, .. }) = &tab.content {
+                entity.update(cx, |page, cx| {
+                    page.set_context(library.clone(), filter.clone(), cx)
+                });
+            }
+        }
+    }
+
+    fn pin_citation_keys(&mut self, keys: Vec<(i64, String)>, cx: &mut Context<Self>) {
+        let mut changed = 0usize;
+        let mut failed = 0usize;
+        for (item_id, key) in keys {
+            let Some(item) = self
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == item_id)
+                .cloned()
+            else {
+                continue;
+            };
+            if key.trim().is_empty() {
+                continue;
+            }
+            let mut fields = library_db::ItemFields::from_item(&item);
+            fields
+                .metadata
+                .insert("citationKey".to_string(), key.trim().to_string());
+            match library_db::update_item(&self.library_root, item_id, &item.key, &fields) {
+                Ok(()) => changed += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        if changed > 0 {
+            self.reload_silent(cx);
+        }
+        let message = if failed == 0 {
+            tr!(
+                format!("已固定 {changed} 个引用键"),
+                format!("Pinned {changed} citation keys")
+            )
+        } else {
+            tr!(
+                format!("已固定 {changed} 个引用键，{failed} 个写入失败"),
+                format!("Pinned {changed} citation keys; {failed} failed")
+            )
+        };
+        self.set_status(message, cx);
+    }
+
+    fn unpin_citation_key(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut fields = library_db::ItemFields::from_item(&item);
+        if fields.metadata.remove("citationKey").is_none() {
+            return;
+        }
+        match library_db::update_item(&self.library_root, item_id, &item.key, &fields) {
+            Ok(()) => {
+                self.reload_silent(cx);
+                self.set_status(
+                    tr!("已取消固定引用键", "Citation key unpinned").to_string(),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.set_status(
+                    tr!(
+                        format!("取消固定失败：{error}"),
+                        format!("Could not unpin the key: {error}")
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Rewrite the auto-export target after library changes so the `.bib` file
+    /// stays current even when the export tab is closed.
+    fn update_bibtex_auto_export(&self) {
+        let config = config::load();
+        if config.bibtex.auto_update {
+            let _ = data::bibtex::auto_export(&self.library_root, &self.library, &config.bibtex);
         }
     }
 
@@ -3401,6 +3546,7 @@ impl OpenLiterature {
             Some(TabContent::Graph { .. })
             | Some(TabContent::Stats { .. })
             | Some(TabContent::CitationGraph { .. })
+            | Some(TabContent::BibExport { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -3524,6 +3670,7 @@ impl OpenLiterature {
             PageKind::Graph => tr!("双链关系图", "Backlink graph").to_string(),
             PageKind::LibraryStats => tr!("文献库统计", "Library analytics").to_string(),
             PageKind::CitationGraph => tr!("引用关系图", "Citation graph").to_string(),
+            PageKind::BibExport => tr!("导出 BibTeX", "Export BibTeX").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -3590,6 +3737,7 @@ impl OpenLiterature {
             PageKind::Graph => "network",
             PageKind::LibraryStats => "columns",
             PageKind::CitationGraph => "network",
+            PageKind::BibExport => "download",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -5187,6 +5335,8 @@ impl OpenLiterature {
         self.refilter(cx);
         self.refresh_stats_pages(cx);
         self.refresh_citation_graph_pages(cx);
+        self.refresh_bib_export_pages(cx);
+        self.update_bibtex_auto_export();
         self.set_status(
             if i18n::is_zh() {
                 format!(
@@ -5235,6 +5385,8 @@ impl OpenLiterature {
         self.refilter(cx);
         self.refresh_stats_pages(cx);
         self.refresh_citation_graph_pages(cx);
+        self.refresh_bib_export_pages(cx);
+        self.update_bibtex_auto_export();
     }
 
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -7804,6 +7956,7 @@ impl OpenLiterature {
                 kind,
                 Some(PageKind::Graph | PageKind::LibraryStats | PageKind::CitationGraph)
             ),
+            TopMenu::Tools => matches!(kind, Some(PageKind::BibExport)),
             TopMenu::Agent => matches!(
                 kind,
                 Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
@@ -7844,6 +7997,7 @@ impl OpenLiterature {
             TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
+            TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
@@ -8242,6 +8396,7 @@ impl OpenLiterature {
                 },
             ))
             .child(self.top_menu_button(TopMenu::Online, cx))
+            .child(self.top_menu_button(TopMenu::Tools, cx))
             .child(self.menu_bar_button(
                 "open-settings",
                 tr!("设置", "Settings"),
@@ -9997,6 +10152,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let bib_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::BibExport { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -10077,6 +10241,17 @@ impl OpenLiterature {
                 None => div().into_any_element(),
             },
             Some((PageKind::CitationGraph, _, _, _, _)) => match citation_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::BibExport, _, _, _, _)) => match bib_entity {
                 Some(page) => div()
                     .flex()
                     .flex_col()
