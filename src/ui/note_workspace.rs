@@ -23,6 +23,8 @@ use crate::{data::model::Item, i18n::tr, theme, ui};
 #[derive(Clone, Debug)]
 pub enum NoteEvent {
     Closed,
+    /// Open the split reading page for the note's library item.
+    OpenReadingMode,
     Saved {
         item_id: i64,
         note_path: PathBuf,
@@ -80,6 +82,9 @@ pub struct NoteWorkspace {
     /// is open so toggling back resumes at the same place.
     last_active_offset: usize,
     mode: NoteMode,
+    /// The right pane of the split reading page: rendered Markdown without the
+    /// editing toolbar, so the pane cannot drift from the PDF it belongs to.
+    reading_only: bool,
     dirty: bool,
     save_error: Option<String>,
     save_generation: u64,
@@ -125,6 +130,7 @@ impl NoteWorkspace {
             active_block: None,
             last_active_offset: 0,
             mode: NoteMode::Read,
+            reading_only: false,
             dirty: false,
             save_error: None,
             save_generation: 0,
@@ -162,11 +168,26 @@ impl NoteWorkspace {
             active_block: None,
             last_active_offset: 0,
             mode: NoteMode::Read,
+            reading_only: false,
             dirty: false,
             save_error: None,
             save_generation: 0,
             _active_editor_subscription: active_editor_subscription,
         }
+    }
+
+    /// Markdown pane of the split reading page. It starts in the rendered view
+    /// and has no editing toolbar; use the note tab to edit.
+    pub fn new_reading(
+        item: &Item,
+        note_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workspace = Self::new_at_path(item, note_path, window, cx);
+        workspace.reading_only = true;
+        workspace.mode = NoteMode::Read;
+        workspace
     }
 
     fn subscribe_active_editor(
@@ -257,6 +278,23 @@ impl NoteWorkspace {
         self.blocks = parse_blocks(&self.markdown);
     }
 
+    /// Re-read the note when the reading page becomes active again so edits
+    /// made in a separate note tab are reflected in the right pane.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.dirty {
+            return;
+        }
+        let Ok(markdown) = fs::read_to_string(&self.note_path) else {
+            return;
+        };
+        if markdown == self.markdown {
+            return;
+        }
+        self.markdown = markdown;
+        self.reparse_blocks();
+        cx.notify();
+    }
+
     fn activate_block(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.blocks.is_empty() {
             self.blocks = parse_blocks(&self.markdown);
@@ -345,6 +383,63 @@ impl NoteWorkspace {
             }
         }
         cx.notify();
+    }
+
+    /// Slim header for the read-only pane of the split reading page. It matches
+    /// the PDF toolbar height so both panes start content on the same line.
+    fn reading_header(&self) -> impl IntoElement {
+        let file_name = self
+            .note_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("notes.md")
+            .to_string();
+        div()
+            .h(px(42.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .bg(rgb(theme::colors().panel))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border))
+            .child(ui::icon("file-text", 13., theme::colors().green))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(self.item_title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(8.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(file_name),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(rgba((theme::colors().green << 8) | 0x18))
+                    .text_size(px(9.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().green))
+                    .child(tr!("只读", "Read only")),
+            )
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -473,6 +568,37 @@ impl NoteWorkspace {
                     .text_color(rgb(saved_color))
                     .child(saved_label),
             )
+            .when(self.item_id > 0, |toolbar| {
+                toolbar.child(
+                    div()
+                        .id("note-reading-mode")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_sm()
+                        .bg(rgba((theme::colors().accent << 8) | 0x18))
+                        .border_1()
+                        .border_color(rgba((theme::colors().accent << 8) | 0x45))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba((theme::colors().accent << 8) | 0x28)))
+                        .tooltip(ui::tooltip(tr!(
+                            "左侧 PDF、右侧 Markdown 并排阅读",
+                            "Read the PDF and Markdown side by side"
+                        )))
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(NoteEvent::OpenReadingMode);
+                        }))
+                        .child(ui::icon("columns", 12., theme::colors().accent))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::colors().accent))
+                                .child(tr!("阅读模式", "Reading")),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("note-save")
@@ -671,16 +797,20 @@ impl Render for NoteWorkspace {
             .flex_col()
             .bg(rgb(theme::colors().bg))
             .text_color(rgb(theme::colors().text))
-            .font(theme::sans_font())
-            .child(self.toolbar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(content),
-            );
+            .font(theme::sans_font());
+        if self.reading_only {
+            layout = layout.child(self.reading_header());
+        } else {
+            layout = layout.child(self.toolbar(cx));
+        }
+        layout = layout.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .child(content),
+        );
         if let Some(error) = &self.save_error {
             layout = layout.child(
                 div()
