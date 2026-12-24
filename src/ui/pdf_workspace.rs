@@ -1667,6 +1667,10 @@ impl PdfWorkspace {
                 );
             }
             AnnotationKind::Wavy => {
+                // Keep the wave in a short strip at the bottom of the glyph box.
+                // Text-layer line boxes sit directly against each other, so a
+                // wave placed below the box would overlap the next line; a wave
+                // sized to the full box would climb into the letters.
                 let wave_height = (thickness * 2.2).max(4.0);
                 layer = layer.child(
                     canvas(
@@ -1677,8 +1681,11 @@ impl PdfWorkspace {
                             if width <= 0.0 || height <= 0.0 {
                                 return;
                             }
-                            let amplitude = (wave_height / 2.0).min(3.5);
-                            let mid = f32::from(bounds.origin.y) + height - amplitude - 1.0;
+                            let amplitude = (wave_height - thickness - 1.0).max(0.5) / 2.0;
+                            let mid = f32::from(bounds.origin.y) + height
+                                - amplitude
+                                - thickness / 2.0
+                                - 0.5;
                             let period = (wave_height * 2.0).max(7.0);
                             let mut path = PathBuilder::stroke(px(thickness));
                             let mut x = 0.0;
@@ -1696,7 +1703,10 @@ impl PdfWorkspace {
                         },
                     )
                     .absolute()
-                    .size_full(),
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .h(px(wave_height)),
                 );
             }
             AnnotationKind::Note => {
