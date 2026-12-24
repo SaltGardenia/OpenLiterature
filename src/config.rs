@@ -101,6 +101,11 @@ pub struct Config {
     pub agent: crate::agent::config::AgentConfig,
     pub sync: SyncConfig,
     pub ui: UiConfig,
+    /// Workspace-relative path of the Markdown template copied verbatim into
+    /// the note of every newly created item. Empty keeps the built-in
+    /// skeleton.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_note_template: String,
     #[serde(default, skip_serializing_if = "ShortcutConfig::is_empty")]
     pub shortcuts: ShortcutConfig,
 }
@@ -718,6 +723,21 @@ pub fn save_ui(ui: &UiConfig) -> Result<()> {
     save(&config)
 }
 
+/// Load the config that belongs to an explicit workspace folder. Used for
+/// workspace-scoped choices that must not depend on the currently active root.
+pub fn load_workspace(root: &Path) -> Config {
+    load_from(&workspace_config_path(root))
+}
+
+/// Remember which template new items copy into their notes. `None` clears the
+/// choice and restores the built-in skeleton.
+pub fn save_default_note_template(root: &Path, template: Option<&str>) -> Result<()> {
+    let path = workspace_config_path(root);
+    let mut config = load_from(&path);
+    config.default_note_template = template.unwrap_or("").trim().to_string();
+    write_json_atomic(&path, &config)
+}
+
 pub fn save_shortcuts(shortcuts: &ShortcutConfig) -> Result<()> {
     let mut config = load();
     config.shortcuts = shortcuts.clone();
@@ -811,6 +831,23 @@ mod tests {
         .unwrap();
         let stored = fs::read_to_string(&default_path).unwrap();
         assert!(!stored.contains("shortcuts"));
+    }
+
+    #[test]
+    fn default_note_template_round_trips_in_the_workspace_config() {
+        let sandbox = tempfile::tempdir().unwrap();
+        save_default_note_template(sandbox.path(), Some("templates/Paper.md")).unwrap();
+        assert_eq!(
+            load_workspace(sandbox.path()).default_note_template,
+            "templates/Paper.md"
+        );
+
+        save_default_note_template(sandbox.path(), None).unwrap();
+        assert!(
+            load_workspace(sandbox.path())
+                .default_note_template
+                .is_empty()
+        );
     }
 
     #[test]
