@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -10,9 +10,9 @@ use std::{
 
 use gpui::{
     Action, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
-    ExternalPaths, Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem,
-    PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
+    Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem, PathPromptOptions,
+    Pixels, Render, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
     prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
@@ -562,6 +562,9 @@ enum PageKind {
     Graph,
     Templates,
     Prompts,
+    Models,
+    Skills,
+    Mcp,
     Ccfddl,
     Coolpaper,
     HuggingFace,
@@ -666,6 +669,133 @@ impl WebPageKind {
     }
 }
 
+/// Dropdown entries owned by the left half of the titlebar menu bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TopMenu {
+    View,
+    Agent,
+    Online,
+}
+
+impl TopMenu {
+    fn label(self) -> &'static str {
+        match self {
+            Self::View => tr!("视图", "View"),
+            Self::Agent => "Agent",
+            Self::Online => tr!("在线文献库", "Online libraries"),
+        }
+    }
+
+    fn actions(self) -> &'static [TopMenuAction] {
+        match self {
+            Self::View => &[
+                TopMenuAction::LibraryStats,
+                TopMenuAction::Graph,
+                TopMenuAction::CitationGraph,
+            ],
+            Self::Agent => &[
+                TopMenuAction::Prompts,
+                TopMenuAction::Skills,
+                TopMenuAction::Mcp,
+                TopMenuAction::Models,
+            ],
+            Self::Online => &[
+                TopMenuAction::Coolpaper,
+                TopMenuAction::HuggingFace,
+                TopMenuAction::PapersWithCode,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopMenuAction {
+    LibraryStats,
+    Graph,
+    CitationGraph,
+    Prompts,
+    Skills,
+    Mcp,
+    Models,
+    Coolpaper,
+    HuggingFace,
+    PapersWithCode,
+}
+
+impl TopMenuAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
+            Self::Graph => tr!("双链关系图", "Backlink graph"),
+            Self::CitationGraph => tr!("引用关系视图", "Citation graph"),
+            Self::Prompts => tr!("提示词", "Prompts"),
+            Self::Skills => tr!("技能", "Skills"),
+            Self::Mcp => "MCP",
+            Self::Models => tr!("模型", "Models"),
+            Self::Coolpaper => tr!("Papers.cool 论文推荐", "Papers.cool recommendations"),
+            Self::HuggingFace => tr!("Hugging Face 每日论文", "Hugging Face daily papers"),
+            Self::PapersWithCode => tr!("Papers with Code", "Papers with Code"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchDocKind {
+    Item,
+    Pdf,
+    Note,
+}
+
+impl SearchDocKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Item => tr!("条目", "ENTRY"),
+            Self::Pdf => "PDF",
+            Self::Note => tr!("笔记", "NOTE"),
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Self::Item => theme::colors().accent,
+            Self::Pdf => theme::colors().red,
+            Self::Note => theme::colors().green,
+        }
+    }
+}
+
+/// One searchable object: an entry name, a PDF filename or a Markdown note.
+#[derive(Clone, Debug)]
+struct SearchDoc {
+    item_id: i64,
+    kind: SearchDocKind,
+    title: String,
+    subtitle: String,
+    /// Lowercased title, names and (for notes) body text.
+    haystack: String,
+    /// Original note text used to build the result snippet.
+    content: Option<String>,
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct SearchHit {
+    item_id: i64,
+    kind: SearchDocKind,
+    title: String,
+    subtitle: String,
+    snippet: Option<String>,
+    path: Option<PathBuf>,
+    score: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentToolPage {
+    Models,
+    Skills,
+    Mcp,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsSection {
     General,
@@ -674,23 +804,17 @@ enum SettingsSection {
     Library,
     Sync,
     Network,
-    Models,
-    Skills,
-    Mcp,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Shortcuts,
         Self::Appearance,
         Self::Library,
         Self::Sync,
         Self::Network,
-        Self::Models,
-        Self::Skills,
-        Self::Mcp,
         Self::About,
     ];
 
@@ -702,9 +826,6 @@ impl SettingsSection {
             Self::Library => tr!("书库", "Library"),
             Self::Sync => tr!("同步", "Sync"),
             Self::Network => tr!("网络", "Network"),
-            Self::Models => tr!("模型", "Models"),
-            Self::Skills => tr!("技能", "Skills"),
-            Self::Mcp => tr!("MCP", "MCP"),
             Self::About => tr!("关于", "About"),
         }
     }
@@ -717,9 +838,6 @@ impl SettingsSection {
             Self::Library => "library",
             Self::Sync => "refresh",
             Self::Network => "globe",
-            Self::Models => "sparkles",
-            Self::Skills => "book-open",
-            Self::Mcp => "network",
             Self::About => "info",
         }
     }
@@ -1522,6 +1640,11 @@ struct OpenLiterature {
     papers_with_code_page: Option<WebPage>,
     papers_with_code_error: Option<String>,
     search_menu_open: bool,
+    search_docs: Vec<SearchDoc>,
+    search_result_index: usize,
+    /// Left edge of the search field, measured during prepaint so the result
+    /// dropdown aligns under it instead of the window centre.
+    search_anchor: Rc<Cell<Option<Pixels>>>,
     expanded_dirs: HashSet<PathBuf>,
     selected_dir: PathBuf,
     tree_selection: HashSet<PathBuf>,
@@ -1548,7 +1671,6 @@ struct OpenLiterature {
     template_rename: Option<TemplateRename>,
     prompt_edit: Option<PromptEdit>,
     tree_menu: Option<TreeMenu>,
-    quick_add_busy: bool,
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
     settings_section: SettingsSection,
@@ -1587,13 +1709,13 @@ struct OpenLiterature {
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
     tab_menu: Option<TabMenu>,
-    /// Horizontal anchor of the open online-library menu.
-    online_library_menu: Option<Pixels>,
-    /// Left edge of the online-library label, measured during prepaint so the
+    /// Horizontal anchor of the open titlebar menu.
+    open_top_menu: Option<TopMenu>,
+    /// Left edge of each titlebar menu label, measured during prepaint so the
     /// popover aligns to the trigger instead of the pointer.
-    online_library_anchor: Rc<Cell<Option<Pixels>>>,
+    top_menu_anchors: Rc<RefCell<HashMap<TopMenu, Pixels>>>,
     /// Cancels a pending hover-to-open timer when the pointer leaves.
-    online_library_hover_generation: u64,
+    top_menu_hover_generation: u64,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -1958,19 +2080,13 @@ impl OpenLiterature {
                 cx.notify();
             }
             AgentEvent::OpenModels => {
-                this.settings_section = SettingsSection::Models;
-                this.pending_open_settings = true;
-                cx.notify();
+                this.open_agent_tool_page(AgentToolPage::Models, cx);
             }
             AgentEvent::OpenSkills => {
-                this.settings_section = SettingsSection::Skills;
-                this.pending_open_settings = true;
-                cx.notify();
+                this.open_agent_tool_page(AgentToolPage::Skills, cx);
             }
             AgentEvent::OpenMcp => {
-                this.settings_section = SettingsSection::Mcp;
-                this.pending_open_settings = true;
-                cx.notify();
+                this.open_agent_tool_page(AgentToolPage::Mcp, cx);
             }
             AgentEvent::CloseSidebar => {
                 this.show_details = false;
@@ -2001,13 +2117,15 @@ impl OpenLiterature {
         cx.observe(&search_input, |this, input, cx| {
             let query = input.read(cx).content().to_string();
             if query != this.query {
-                let has_query = !query.trim().is_empty();
                 this.query = query;
-                if has_query {
-                    this.search_menu_open = false;
-                    this.ensure_library_tab(cx);
+                this.search_result_index = 0;
+                if !this.query.trim().is_empty() {
+                    if this.search_docs.is_empty() {
+                        this.rebuild_search_index();
+                    }
+                    this.search_menu_open = true;
                 }
-                this.refilter(cx);
+                cx.notify();
             }
         })
         .detach();
@@ -2117,6 +2235,9 @@ impl OpenLiterature {
             papers_with_code_page: None,
             papers_with_code_error: None,
             search_menu_open: false,
+            search_docs: Vec::new(),
+            search_result_index: 0,
+            search_anchor: Rc::new(Cell::new(None)),
             expanded_dirs,
             selected_dir,
             tree_selection: HashSet::new(),
@@ -2141,7 +2262,6 @@ impl OpenLiterature {
             template_rename: None,
             prompt_edit: None,
             tree_menu: None,
-            quick_add_busy: false,
             settings_path_input,
             settings_path_error: None,
             settings_section: SettingsSection::General,
@@ -2174,9 +2294,9 @@ impl OpenLiterature {
             columns_menu: None,
             tag_menu: None,
             tab_menu: None,
-            online_library_menu: None,
-            online_library_anchor: Rc::new(Cell::new(None)),
-            online_library_hover_generation: 0,
+            open_top_menu: None,
+            top_menu_anchors: Rc::new(RefCell::new(HashMap::new())),
+            top_menu_hover_generation: 0,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -2371,6 +2491,30 @@ impl OpenLiterature {
         self.tabs.push(Tab {
             id,
             kind: PageKind::Prompts,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_agent_tool_page(&mut self, page: AgentToolPage, cx: &mut Context<Self>) {
+        let kind = match page {
+            AgentToolPage::Models => PageKind::Models,
+            AgentToolPage::Skills => PageKind::Skills,
+            AgentToolPage::Mcp => PageKind::Mcp,
+        };
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == kind) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind,
             content: None,
         });
         self.active_tab = Some(id);
@@ -3273,16 +3417,13 @@ impl OpenLiterature {
         match &tab.kind {
             PageKind::Home => tr!("主页", "Home").to_string(),
             PageKind::Start => tr!("开始", "Start").to_string(),
-            PageKind::Library => {
-                if !self.query.trim().is_empty() {
-                    format!("{} · {}", tr!("搜索", "Search"), self.query.trim())
-                } else {
-                    tr!("总览", "Overview").to_string()
-                }
-            }
-            PageKind::Graph => tr!("关系图", "Graph").to_string(),
+            PageKind::Library => tr!("总览", "Overview").to_string(),
+            PageKind::Graph => tr!("双链关系图", "Backlink graph").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
+            PageKind::Models => tr!("模型", "Models").to_string(),
+            PageKind::Skills => tr!("技能", "Skills").to_string(),
+            PageKind::Mcp => "MCP".to_string(),
             PageKind::Ccfddl => "ccfddl".to_string(),
             PageKind::Coolpaper => "coolpaper".to_string(),
             PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
@@ -3344,6 +3485,9 @@ impl OpenLiterature {
             PageKind::Graph => "network",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
+            PageKind::Models => "sparkles",
+            PageKind::Skills => "book-open",
+            PageKind::Mcp => "network",
             PageKind::Ccfddl => "globe",
             PageKind::Coolpaper => "newspaper",
             PageKind::HuggingFace => "smile",
@@ -4319,9 +4463,8 @@ impl OpenLiterature {
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        self.filtered = self
-            .library
-            .filtered_indices(&self.filter, &self.query, self.sort);
+        // The titlebar search is global and no longer filters the overview.
+        self.filtered = self.library.filtered_indices(&self.filter, "", self.sort);
         if !self.tag_filter.is_empty() {
             self.filtered.retain(|index| {
                 let item = &self.library.items[*index];
@@ -4398,11 +4541,288 @@ impl OpenLiterature {
     }
 
     fn open_search_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_menu_open = false;
-        self.ensure_library_tab(cx);
+        self.rebuild_search_index();
+        self.search_menu_open = true;
+        self.search_result_index = 0;
+        self.open_top_menu = None;
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    /// Rebuild the in-memory search catalogue from the loaded library. Entry
+    /// names, PDF filenames and Markdown note names/contents all live here, so
+    /// typing never has to hit the filesystem on every keystroke.
+    fn rebuild_search_index(&mut self) {
+        let mut docs = Vec::new();
+        for item in &self.library.items {
+            let mut item_haystack = format!(
+                "{} {} {} {}",
+                item.title,
+                item.creator_summary(12),
+                item.year_label(),
+                item.publication
+            );
+            item_haystack.push(' ');
+            item_haystack.push_str(&item.tags.join(" "));
+            docs.push(SearchDoc {
+                item_id: item.id,
+                kind: SearchDocKind::Item,
+                title: item.title.clone(),
+                subtitle: format!("{} · {}", item.creator_summary(2), item.year_label()),
+                haystack: item_haystack.to_lowercase(),
+                content: None,
+                path: None,
+            });
+
+            for attachment in &item.attachments {
+                let Some(path) = attachment.path.as_ref() else {
+                    continue;
+                };
+                let file_name = attachment.file_name();
+                let extension = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or_default();
+                if attachment.content_type.contains("pdf") || extension.eq_ignore_ascii_case("pdf")
+                {
+                    docs.push(SearchDoc {
+                        item_id: item.id,
+                        kind: SearchDocKind::Pdf,
+                        title: file_name.clone(),
+                        subtitle: item.title.clone(),
+                        haystack: format!("{file_name} {}", attachment.title).to_lowercase(),
+                        content: None,
+                        path: Some(path.clone()),
+                    });
+                }
+            }
+
+            let mut seen_notes = HashSet::new();
+            for note in &item.notes {
+                let Some(path) = note.path.as_ref() else {
+                    continue;
+                };
+                let is_markdown = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+                if !is_markdown || !seen_notes.insert(path.clone()) {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&note.title)
+                    .to_string();
+                docs.push(SearchDoc {
+                    item_id: item.id,
+                    kind: SearchDocKind::Note,
+                    title: file_name.clone(),
+                    subtitle: item.title.clone(),
+                    haystack: format!("{file_name} {} {}", note.title, note.text).to_lowercase(),
+                    content: Some(note.text.clone()),
+                    path: Some(path.clone()),
+                });
+            }
+
+            // notes.md may be the primary note and is not duplicated as an
+            // attachment. Markdown files added beside the item folder are
+            // attachments, so index their content as well.
+            for attachment in &item.attachments {
+                let Some(path) = attachment.path.as_ref() else {
+                    continue;
+                };
+                let is_markdown = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+                if !is_markdown || !seen_notes.insert(path.clone()) {
+                    continue;
+                }
+                let text = fs::read_to_string(path).unwrap_or_default();
+                let file_name = attachment.file_name();
+                docs.push(SearchDoc {
+                    item_id: item.id,
+                    kind: SearchDocKind::Note,
+                    title: file_name.clone(),
+                    subtitle: item.title.clone(),
+                    haystack: format!("{file_name} {} {text}", attachment.title).to_lowercase(),
+                    content: Some(text),
+                    path: Some(path.clone()),
+                });
+            }
+        }
+        self.search_docs = docs;
+    }
+
+    fn search_tokens(query: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut quoted = false;
+        for character in query.chars() {
+            match character {
+                '"' => {
+                    if quoted {
+                        if !current.trim().is_empty() {
+                            tokens.push(current.trim().to_lowercase());
+                        }
+                        current.clear();
+                    }
+                    quoted = !quoted;
+                }
+                character if character.is_whitespace() && !quoted => {
+                    if !current.trim().is_empty() {
+                        tokens.push(current.trim().to_lowercase());
+                    }
+                    current.clear();
+                }
+                character => current.push(character),
+            }
+        }
+        if !current.trim().is_empty() {
+            tokens.push(current.trim().to_lowercase());
+        }
+        tokens
+    }
+
+    fn search_snippet(text: &str, tokens: &[String]) -> Option<String> {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = normalized.to_lowercase();
+        let byte_position = tokens.iter().filter_map(|token| lower.find(token)).min()?;
+        let character_position = lower[..byte_position].chars().count();
+        let characters: Vec<char> = normalized.chars().collect();
+        let start = character_position.saturating_sub(32);
+        let end = (character_position + 96).min(characters.len());
+        let mut snippet: String = characters[start..end].iter().collect();
+        if start > 0 {
+            snippet.insert(0, '…');
+        }
+        if end < characters.len() {
+            snippet.push('…');
+        }
+        Some(snippet)
+    }
+
+    fn search_hits(&self) -> Vec<SearchHit> {
+        let tokens = Self::search_tokens(&self.query);
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let phrase = tokens.join(" ");
+        let mut hits = Vec::new();
+        for doc in &self.search_docs {
+            if !tokens.iter().all(|token| doc.haystack.contains(token)) {
+                continue;
+            }
+            let title = doc.title.to_lowercase();
+            let mut score = match doc.kind {
+                SearchDocKind::Item => 40.0,
+                SearchDocKind::Note => 25.0,
+                SearchDocKind::Pdf => 10.0,
+            };
+            if title == phrase {
+                score += 600.0;
+            } else if title.starts_with(&phrase) {
+                score += 350.0;
+            } else if title.contains(&phrase) {
+                score += 220.0;
+            }
+            for token in &tokens {
+                if title.contains(token.as_str()) {
+                    score += 120.0;
+                    score += (title.matches(token.as_str()).count().min(4) as f64) * 25.0;
+                } else {
+                    score += 30.0;
+                }
+                if let Some(position) = doc.haystack.find(token) {
+                    let closeness = 1.0 - position as f64 / doc.haystack.len().max(1) as f64;
+                    score += closeness * 15.0;
+                }
+            }
+            let snippet = if doc.kind == SearchDocKind::Note {
+                doc.content
+                    .as_deref()
+                    .and_then(|content| Self::search_snippet(content, &tokens))
+            } else {
+                None
+            };
+            hits.push(SearchHit {
+                item_id: doc.item_id,
+                kind: doc.kind,
+                title: doc.title.clone(),
+                subtitle: doc.subtitle.clone(),
+                snippet,
+                path: doc.path.clone(),
+                score,
+            });
+        }
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+        });
+        hits.truncate(80);
+        hits
+    }
+
+    fn move_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.search_menu_open {
+            return;
+        }
+        let count = self.search_hits().len();
+        if count == 0 {
+            return;
+        }
+        let current = self.search_result_index.min(count - 1) as isize;
+        let next = (current + delta).clamp(0, count as isize - 1) as usize;
+        if next != self.search_result_index {
+            self.search_result_index = next;
+            cx.notify();
+        }
+    }
+
+    fn open_search_hit(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(hit.item_id);
+        self.select_tree_item(hit.item_id, cx);
+        self.query.clear();
+        self.search_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        self.search_menu_open = false;
+        self.search_result_index = 0;
+        match hit.kind {
+            SearchDocKind::Item => self.open_item_tab(hit.item_id, cx),
+            SearchDocKind::Pdf => {
+                if let Some(path) = hit.path {
+                    self.open_pdf_path(hit.item_id, path, window, cx);
+                } else {
+                    self.open_item_tab(hit.item_id, cx);
+                }
+            }
+            SearchDocKind::Note => {
+                if let Some(path) = hit.path {
+                    self.open_note_path(hit.item_id, path, window, cx);
+                } else {
+                    self.open_item_tab(hit.item_id, cx);
+                }
+            }
+        }
+    }
+
+    fn confirm_search_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.search_menu_open {
+            return false;
+        }
+        let hits = self.search_hits();
+        let Some(hit) = hits
+            .get(self.search_result_index.min(hits.len().saturating_sub(1)))
+            .cloned()
+        else {
+            return false;
+        };
+        self.open_search_hit(hit, window, cx);
+        true
     }
 
     /// Stable color per tag. Sorting the live tag list means slots are
@@ -4650,6 +5070,7 @@ impl OpenLiterature {
         let loaded = data::load(&self.library_root);
         self.library = loaded.library;
         self.notice = loaded.notice;
+        self.search_docs.clear();
         self.tree_dirty = true;
         if let ViewFilter::Collection(id) = self.filter {
             if self.library.collection(id).is_none() {
@@ -4695,6 +5116,7 @@ impl OpenLiterature {
         let loaded = data::load(&self.library_root);
         self.library = loaded.library;
         self.notice = loaded.notice;
+        self.search_docs.clear();
         self.tree_dirty = true;
         if let ViewFilter::Collection(id) = self.filter {
             if self.library.collection(id).is_none() {
@@ -6223,88 +6645,6 @@ impl OpenLiterature {
         );
     }
 
-    fn quick_add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let pdfs: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-            })
-            .collect();
-        if pdfs.is_empty() {
-            self.set_status(tr!("请选择 PDF 文件。", "Please choose PDF files."), cx);
-            return;
-        }
-        if self.quick_add_busy {
-            return;
-        }
-        let root = self.library_root.clone();
-        self.quick_add_busy = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move {
-                    pdfs.into_iter()
-                        .map(|path| data::import::import_local_pdf(&root, &path))
-                        .collect::<Vec<_>>()
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.quick_add_busy = false;
-                let mut last_folder = None;
-                let mut errors = Vec::new();
-                for result in results {
-                    match result {
-                        Ok(summary) => {
-                            this.apply_default_note_template(&summary.folder);
-                            last_folder = Some(summary.folder);
-                        }
-                        Err(error) => errors.push(format!("{error:#}")),
-                    }
-                }
-                this.reload(cx);
-                if let Some(folder) = last_folder {
-                    if let Some(item) = this
-                        .library
-                        .items
-                        .iter()
-                        .find(|item| item.folder == folder)
-                        .map(|item| item.id)
-                    {
-                        this.selected = Some(item);
-                        this.open_item_tab(item, cx);
-                    }
-                }
-                if let Some(error) = errors.first() {
-                    this.set_status(error.clone(), cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn pick_pdfs(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(tr!("选择 PDF 文件", "Choose PDF files").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.quick_add_paths(paths, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
     fn browse_settings_library(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -6820,10 +7160,18 @@ impl OpenLiterature {
     // Actions -----------------------------------------------------------------
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.search_menu_open {
+            self.move_search_selection(1, cx);
+            return;
+        }
         self.select_relative(1, cx);
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.search_menu_open {
+            self.move_search_selection(-1, cx);
+            return;
+        }
         self.select_relative(-1, cx);
     }
 
@@ -6973,7 +7321,16 @@ impl OpenLiterature {
         window.remove_window();
     }
 
-    fn open_selected_action(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected_action(
+        &mut self,
+        _: &OpenSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_menu_open {
+            self.confirm_search_selection(window, cx);
+            return;
+        }
         // The editor owns Enter while it is open: inline naming commits, tags
         // add the typed tag, and other fields save. Escape still cancels.
         if self.inline_edit.is_some() {
@@ -7026,8 +7383,8 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        if self.online_library_menu.is_some() {
-            self.close_online_library_menu(cx);
+        if self.open_top_menu.is_some() {
+            self.close_top_menu(cx);
             return;
         }
         if self.tag_menu.is_some() {
@@ -7065,6 +7422,7 @@ impl OpenLiterature {
         }
         if self.search_menu_open {
             self.search_menu_open = false;
+            self.search_result_index = 0;
             cx.notify();
             return;
         }
@@ -7153,7 +7511,7 @@ impl OpenLiterature {
             "panel-left" => tr!("显示或隐藏左侧边栏", "Toggle the left sidebar"),
             "panel-right" => tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
             "table" => tr!("总览页", "Overview"),
-            "network" => tr!("关系图", "Graph"),
+            "network" => tr!("双链关系图", "Backlink graph"),
             "file-text" => tr!("模板", "Templates"),
             "sparkles" => tr!("提示词", "Prompts"),
             "refresh" => tr!("刷新", "Refresh"),
@@ -7203,55 +7561,9 @@ impl OpenLiterature {
             ))
     }
 
-    /// Text-only titlebar action. The right side of the titlebar shows words
-    /// instead of icons so the actions stay readable without tooltips.
-    fn titlebar_text_button(
-        &self,
-        id: impl Into<ElementId>,
-        label: &'static str,
-        tooltip_text: &'static str,
-        active: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .h(px(28.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .bg(if active {
-                rgb(theme::colors().active)
-            } else {
-                rgba(0x00000000)
-            })
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .cursor_pointer()
-            .tooltip(ui::tooltip(tooltip_text))
-            .on_click(cx.listener(on_click))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(if active {
-                        theme::semibold()
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(rgb(if active {
-                        theme::colors().text_strong
-                    } else {
-                        theme::colors().text
-                    }))
-                    .child(label),
-            )
-    }
-
-    /// One text-only entry in the titlebar menu bar. Existing page shortcuts
-    /// keep opening their page directly; only the online-library entry owns a
-    /// dropdown. The active indicator is the accent text color only: no
-    /// underline, border, or filled tab background.
+    /// One text-only entry in the titlebar menu bar. The active indicator is
+    /// the accent text color only: no underline, border, or filled tab
+    /// background.
     fn menu_bar_button(
         &self,
         id: &'static str,
@@ -7284,11 +7596,11 @@ impl OpenLiterature {
             .child(label)
     }
 
-    /// Online libraries keep the dropdown they had before, now styled and
-    /// opened like a Zed application-menu entry. Hovering the label opens it
-    /// after a short delay; clicking opens it immediately.
-    fn online_library_button(&self, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let anchor_cell = self.online_library_anchor.clone();
+    /// A titlebar menu label that owns a text-only dropdown. Hovering opens it
+    /// after a short delay; clicking toggles it immediately.
+    fn top_menu_button(&self, menu: TopMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let anchors = self.top_menu_anchors.clone();
+        let active = self.top_menu_active(menu);
         div()
             .h(px(27.))
             .px(px(7.))
@@ -7310,65 +7622,143 @@ impl OpenLiterature {
             })
             .on_children_prepainted(move |bounds, _, _| {
                 if let Some(label) = bounds.first() {
-                    anchor_cell.set(Some(label.origin.x - px(7.)));
+                    anchors.borrow_mut().insert(menu, label.origin.x - px(7.));
                 }
             })
-            .id("open-online-library")
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                this.online_library_hover_generation =
-                    this.online_library_hover_generation.wrapping_add(1);
-                if this.online_library_menu.is_some() {
-                    this.close_online_library_menu(cx);
+            .id(ElementId::Name(format!("open-top-menu-{menu:?}").into()))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
+                if this.open_top_menu == Some(menu) {
+                    this.close_top_menu(cx);
                 } else {
                     let anchor = this
-                        .online_library_anchor
-                        .get()
+                        .top_menu_anchors
+                        .borrow()
+                        .get(&menu)
+                        .copied()
                         .unwrap_or_else(|| event.position().x);
-                    this.open_online_library_menu(anchor, cx);
+                    this.open_top_menu_at(menu, anchor, cx);
                 }
             }))
-            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
-                this.online_library_hover_generation =
-                    this.online_library_hover_generation.wrapping_add(1);
-                if !*hovered || this.online_library_menu.is_some() {
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
+                if !*hovered {
                     return;
                 }
                 let anchor = this
-                    .online_library_anchor
-                    .get()
+                    .top_menu_anchors
+                    .borrow()
+                    .get(&menu)
+                    .copied()
                     .unwrap_or_else(|| window.mouse_position().x);
-                let generation = this.online_library_hover_generation;
+                if this.open_top_menu.is_some() {
+                    if this.open_top_menu != Some(menu) {
+                        this.open_top_menu_at(menu, anchor, cx);
+                    }
+                    return;
+                }
+                let generation = this.top_menu_hover_generation;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(260))
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        if this.online_library_hover_generation == generation
-                            && this.online_library_menu.is_none()
+                        if this.top_menu_hover_generation == generation
+                            && this.open_top_menu.is_none()
                         {
-                            this.open_online_library_menu(anchor, cx);
+                            this.open_top_menu_at(menu, anchor, cx);
                         }
                     });
                 })
                 .detach();
             }))
-            .child(tr!("在线文献库", "Online libraries"))
+            .child(menu.label())
     }
 
-    fn open_online_library_menu(&mut self, anchor: Pixels, cx: &mut Context<Self>) {
-        self.online_library_menu = Some(anchor);
-        self.online_library_hover_generation = self.online_library_hover_generation.wrapping_add(1);
+    fn top_menu_active(&self, menu: TopMenu) -> bool {
+        if self.open_top_menu == Some(menu) {
+            return true;
+        }
+        if self.open_top_menu.is_some() {
+            return false;
+        }
+        let kind = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| &tab.kind)
+        });
+        match menu {
+            TopMenu::View => matches!(kind, Some(PageKind::Graph)),
+            TopMenu::Agent => matches!(
+                kind,
+                Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
+            ),
+            TopMenu::Online => matches!(
+                kind,
+                Some(PageKind::Coolpaper | PageKind::HuggingFace | PageKind::PapersWithCode)
+            ),
+        }
+    }
+
+    fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
+        self.open_top_menu = Some(menu);
+        self.top_menu_anchors.borrow_mut().insert(menu, anchor);
+        self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
+        self.search_menu_open = false;
         self.columns_menu = None;
         self.tag_menu = None;
         self.tab_menu = None;
+        self.tree_menu = None;
         cx.notify();
     }
 
-    fn close_online_library_menu(&mut self, cx: &mut Context<Self>) {
-        if self.online_library_menu.take().is_some() {
-            self.online_library_hover_generation =
-                self.online_library_hover_generation.wrapping_add(1);
+    fn close_top_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open_top_menu.take().is_some() {
+            self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
             cx.notify();
+        }
+    }
+
+    fn run_top_menu_action(
+        &mut self,
+        action: TopMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TopMenuAction::LibraryStats => {
+                self.set_status(
+                    tr!(
+                        "文献库统计视图尚未实现。",
+                        "The library statistics view is not implemented yet."
+                    ),
+                    cx,
+                );
+            }
+            TopMenuAction::Graph => self.open_graph_tab(cx),
+            TopMenuAction::CitationGraph => {
+                self.set_status(
+                    tr!(
+                        "引用关系视图尚未实现。",
+                        "The citation graph view is not implemented yet."
+                    ),
+                    cx,
+                );
+            }
+            TopMenuAction::Prompts => self.open_prompts_tab(cx),
+            TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
+            TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
+            TopMenuAction::Models => self.open_agent_tool_page(AgentToolPage::Models, cx),
+            TopMenuAction::Coolpaper => {
+                self.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
+            }
+            TopMenuAction::HuggingFace => {
+                self.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
+            }
+            TopMenuAction::PapersWithCode => {
+                self.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
+            }
         }
     }
 
@@ -7648,8 +8038,11 @@ impl Render for OpenLiterature {
         if self.tab_menu.is_some() {
             root = root.child(self.render_tab_menu(cx));
         }
-        if self.online_library_menu.is_some() {
-            root = root.child(self.render_online_library_menu(cx));
+        if self.open_top_menu.is_some() {
+            root = root.child(self.render_top_menu(cx));
+        }
+        if self.search_menu_open {
+            root = root.child(self.render_search_menu(window, cx));
         }
         if self.column_resize.is_some() {
             root = root.child(self.render_column_resize_overlay(cx));
@@ -7705,47 +8098,18 @@ impl OpenLiterature {
             .is_focused(window);
         let search_shortcut =
             self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
-        let menu_open = self.online_library_menu.is_some();
-        let overview_active = !menu_open
-            && self.active_tab.is_some_and(|id| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.id == id && tab.kind == PageKind::Library)
-            });
-        let graph_active = !menu_open
-            && self.active_tab.is_some_and(|id| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.id == id && tab.kind == PageKind::Graph)
-            });
-        let templates_active = !menu_open
-            && self.active_tab.is_some_and(|id| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.id == id && tab.kind == PageKind::Templates)
-            });
-        let prompts_active = !menu_open
-            && self.active_tab.is_some_and(|id| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
-            });
-        let ccfddl_active = !menu_open
-            && self.active_tab.is_some_and(|id| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.id == id && tab.kind == PageKind::Ccfddl)
-            });
-        let online_active = menu_open
-            || self.active_tab.is_some_and(|id| {
-                self.tabs.iter().any(|tab| {
-                    tab.id == id
-                        && matches!(
-                            tab.kind,
-                            PageKind::Coolpaper | PageKind::HuggingFace | PageKind::PapersWithCode
-                        )
-                })
-            });
+        let active_kind = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| &tab.kind)
+        });
+        let idle_menu = self.open_top_menu.is_none();
+        let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
+        let overview_active = page_is(&PageKind::Library);
+        let templates_active = page_is(&PageKind::Templates);
+        let ccfddl_active = page_is(&PageKind::Ccfddl);
+        let settings_active = page_is(&PageKind::Settings);
         let menu_bar = div()
             .flex()
             .items_center()
@@ -7757,16 +8121,11 @@ impl OpenLiterature {
                 overview_active,
                 cx,
                 |this, _, _, cx| {
+                    this.search_menu_open = false;
                     this.ensure_library_tab(cx);
                 },
             ))
-            .child(self.menu_bar_button(
-                "open-graph",
-                tr!("关系图", "Graph"),
-                graph_active,
-                cx,
-                |this, _, _, cx| this.open_graph_tab(cx),
-            ))
+            .child(self.top_menu_button(TopMenu::View, cx))
             .child(self.menu_bar_button(
                 "open-templates",
                 tr!("模板", "Templates"),
@@ -7774,13 +8133,7 @@ impl OpenLiterature {
                 cx,
                 |this, _, _, cx| this.open_templates_tab(cx),
             ))
-            .child(self.menu_bar_button(
-                "open-prompts",
-                tr!("提示词", "Prompts"),
-                prompts_active,
-                cx,
-                |this, _, _, cx| this.open_prompts_tab(cx),
-            ))
+            .child(self.top_menu_button(TopMenu::Agent, cx))
             .child(self.menu_bar_button(
                 "open-ccfddl",
                 tr!("CCFDDL", "CCFDDL"),
@@ -7790,7 +8143,16 @@ impl OpenLiterature {
                     this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
                 },
             ))
-            .child(self.online_library_button(online_active, cx));
+            .child(self.top_menu_button(TopMenu::Online, cx))
+            .child(self.menu_bar_button(
+                "open-settings",
+                tr!("设置", "Settings"),
+                settings_active,
+                cx,
+                |this, _, window, cx| {
+                    this.open_settings(window, cx);
+                },
+            ));
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -7831,9 +8193,17 @@ impl OpenLiterature {
             )
             .child(
                 div()
-                    .id("search-box")
                     .w(px(410.))
                     .h(px(30.))
+                    .on_children_prepainted({
+                        let cell = self.search_anchor.clone();
+                        move |bounds, _, _| {
+                            if let Some(icon) = bounds.first() {
+                                cell.set(Some(icon.origin.x - px(10.)));
+                            }
+                        }
+                    })
+                    .id("search-box")
                     .flex()
                     .items_center()
                     .gap_2()
@@ -7847,24 +8217,6 @@ impl OpenLiterature {
                     }))
                     .rounded(px(5.))
                     .on_click(cx.listener(|this, _, window, cx| this.open_search_menu(window, cx)))
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        match event.keystroke.key.as_str() {
-                            "enter" => {
-                                this.open_selected(cx);
-                                cx.stop_propagation();
-                            }
-                            "escape" => {
-                                this.search_menu_open = false;
-                                let focus = this.search_input.read(cx).focus_handle(cx);
-                                this.search_input.update(cx, |input, cx| {
-                                    input.clear(window, cx);
-                                });
-                                window.focus(&focus, cx);
-                                cx.stop_propagation();
-                            }
-                            _ => {}
-                        }
-                    }))
                     .child(ui::icon(
                         "search",
                         13.,
@@ -7892,84 +8244,42 @@ impl OpenLiterature {
                         this.on_double_click(|_, window, _| window.zoom_window())
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pr(px(8.))
-                    .when(
-                        update::badge_visible(
-                            self.update.phase,
-                            self.update_installed_notice.as_deref(),
-                        ),
-                        |row| {
-                            row.child(
+            .child(div().flex().items_center().gap_1().pr(px(8.)).when(
+                update::badge_visible(self.update.phase, self.update_installed_notice.as_deref()),
+                |row| {
+                    row.child(
+                        div()
+                            .id("titlebar-update-badge")
+                            .h(px(22.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_full()
+                            .bg(rgba((theme::colors().accent << 8) | 0x20))
+                            .border_1()
+                            .border_color(rgba((theme::colors().accent << 8) | 0x50))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .tooltip(ui::tooltip(tr!(
+                                "有更新，点击查看关于页",
+                                "Update — open About"
+                            )))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.acknowledge_update_notice(cx);
+                                this.settings_section = SettingsSection::About;
+                                this.open_settings(window, cx);
+                            }))
+                            .child(
                                 div()
-                                    .id("titlebar-update-badge")
-                                    .h(px(22.))
-                                    .px(px(7.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .rounded_full()
-                                    .bg(rgba((theme::colors().accent << 8) | 0x20))
-                                    .border_1()
-                                    .border_color(rgba((theme::colors().accent << 8) | 0x50))
-                                    .cursor_pointer()
-                                    .hover(|style| style.opacity(0.85))
-                                    .tooltip(ui::tooltip(tr!(
-                                        "有更新，点击查看关于页",
-                                        "Update — open About"
-                                    )))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.acknowledge_update_notice(cx);
-                                        this.settings_section = SettingsSection::About;
-                                        this.open_settings(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(9.))
-                                            .font_weight(theme::semibold())
-                                            .text_color(rgb(theme::colors().accent))
-                                            .child(tr!("有更新", "Update")),
-                                    ),
-                            )
-                        },
+                                    .text_size(px(9.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(tr!("有更新", "Update")),
+                            ),
                     )
-                    .child(self.titlebar_text_button(
-                        "open-settings",
-                        tr!("设置", "Settings"),
-                        tr!("打开设置", "Open settings"),
-                        false,
-                        cx,
-                        |this, _, window, cx| {
-                            this.open_settings(window, cx);
-                        },
-                    ))
-                    .child(self.titlebar_text_button(
-                        "toggle-sidebar",
-                        tr!("侧边栏", "Sidebar"),
-                        tr!("显示或隐藏左侧边栏", "Toggle the left sidebar"),
-                        self.show_sidebar,
-                        cx,
-                        |this, _, _, cx| {
-                            this.show_sidebar = !this.show_sidebar;
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.titlebar_text_button(
-                        "toggle-details",
-                        "Agent",
-                        tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
-                        self.show_details,
-                        cx,
-                        |this, _, _, cx| {
-                            this.show_details = !this.show_details;
-                            cx.notify();
-                        },
-                    )),
-            );
+                },
+            ));
 
         #[cfg(not(target_os = "macos"))]
         let top_bar = {
@@ -8226,14 +8536,20 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    /// Text-only dropdown under the online-library label, styled like Zed's
+    /// Text-only dropdown shared by the titlebar menus, styled like Zed's
     /// context menus: elevated surface, compact text rows, no icons.
-    fn render_online_library_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(anchor) = self.online_library_menu else {
+    fn render_top_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.open_top_menu else {
             return div().into_any_element();
         };
+        let anchor = self
+            .top_menu_anchors
+            .borrow()
+            .get(&menu)
+            .copied()
+            .unwrap_or(px(300.));
         let mut panel = div()
-            .id("online-library-menu")
+            .id("top-menu")
             .occlude()
             .absolute()
             .left(anchor)
@@ -8248,28 +8564,12 @@ impl OpenLiterature {
             .rounded(px(6.))
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_online_library_menu(cx);
+                this.close_top_menu(cx);
             }));
-        for (index, (kind, label)) in [
-            (
-                WebPageKind::Coolpaper,
-                tr!("Papers.cool 论文推荐", "Papers.cool recommendations"),
-            ),
-            (
-                WebPageKind::HuggingFace,
-                tr!("Hugging Face 每日论文", "Hugging Face daily papers"),
-            ),
-            (
-                WebPageKind::PapersWithCode,
-                tr!("Papers with Code", "Papers with Code"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, action) in menu.actions().iter().copied().enumerate() {
             panel = panel.child(
                 div()
-                    .id(ElementId::named_usize("online-library-item", index))
+                    .id(ElementId::named_usize("top-menu-item", index))
                     .h(px(28.))
                     .mx(px(4.))
                     .px(px(8.))
@@ -8279,14 +8579,14 @@ impl OpenLiterature {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_online_library_menu(cx);
-                        this.open_web_page_tab(kind, window, cx);
+                        this.close_top_menu(cx);
+                        this.run_top_menu_action(action, window, cx);
                     }))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(theme::colors().text))
-                            .child(label),
+                            .child(action.label()),
                     ),
             );
         }
@@ -8906,7 +9206,24 @@ impl OpenLiterature {
             .px(px(10.))
             .border_b_1()
             .border_color(rgb(theme::colors().border_soft))
-            .child(ui::section_label(tr!("文献库", "LIBRARY")));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.icon_button_with_tooltip(
+                        "sidebar-collapse",
+                        "chevron-left",
+                        tr!("折叠左侧边栏", "Collapse left sidebar"),
+                        false,
+                        cx,
+                        |this, _, _, cx| {
+                            this.show_sidebar = false;
+                            cx.notify();
+                        },
+                    ))
+                    .child(ui::section_label(tr!("本地文献库", "LOCAL LIBRARY"))),
+            );
         let mut actions = div().flex().items_center().gap_1();
         actions = actions
             .child(self.icon_button(
@@ -8980,76 +9297,6 @@ impl OpenLiterature {
             ),
         );
 
-        let mut quick = div()
-            .id("sidebar-quick-add")
-            .h(px(58.))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px(px(12.))
-            .border_t_1()
-            .border_color(rgb(theme::colors().border))
-            .bg(rgb(theme::colors().panel))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
-            .on_click(cx.listener(|this, _, _, cx| this.pick_pdfs(cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                cx.stop_propagation();
-                this.quick_add_paths(paths.paths().to_vec(), cx);
-            }))
-            .child(
-                div()
-                    .size(px(30.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .bg(rgb(theme::colors().selection))
-                    .child(ui::icon(
-                        if self.quick_add_busy {
-                            "refresh"
-                        } else {
-                            "download"
-                        },
-                        15.,
-                        theme::colors().accent,
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(if self.quick_add_busy {
-                                tr!("正在导入 PDF…", "Importing PDF…")
-                            } else {
-                                tr!("快速添加 PDF", "Quick add PDF")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(tr!(
-                                "点击选择，或把 PDF 拖到这里",
-                                "CLICK TO CHOOSE OR DROP A PDF"
-                            )),
-                    ),
-            )
-            .child(ui::icon("plus", 12., theme::colors().faint));
-
         div()
             .w(px(self.sidebar_width))
             .h_full()
@@ -9061,7 +9308,6 @@ impl OpenLiterature {
             .border_color(rgb(theme::colors().border))
             .child(header)
             .child(tree)
-            .child(quick)
     }
 
     fn render_inline_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -9628,6 +9874,7 @@ impl OpenLiterature {
             || self.columns_menu.is_some()
             || self.tag_menu.is_some()
             || self.tab_menu.is_some()
+            || self.open_top_menu.is_some()
             || self.shortcut_recording.is_some()
             || self.panel_resize.is_some()
             || self.search_menu_open
@@ -9711,6 +9958,15 @@ impl OpenLiterature {
             Some((PageKind::Prompts, _, _, _, _)) => {
                 self.render_prompts_page(window, cx).into_any_element()
             }
+            Some((PageKind::Models, _, _, _, _)) => {
+                self.render_agent_tool_page(AgentToolPage::Models, cx)
+            }
+            Some((PageKind::Skills, _, _, _, _)) => {
+                self.render_agent_tool_page(AgentToolPage::Skills, cx)
+            }
+            Some((PageKind::Mcp, _, _, _, _)) => {
+                self.render_agent_tool_page(AgentToolPage::Mcp, cx)
+            }
             Some((PageKind::Ccfddl, _, _, _, _)) => self
                 .render_web_page(cx, ccfddl_visible, WebPageKind::Ccfddl)
                 .into_any_element(),
@@ -9773,6 +10029,47 @@ impl OpenLiterature {
                 .min_h(px(0.))
                 .child(content),
         )
+    }
+
+    fn tab_bar_expand_button(&self, sidebar: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (id, icon, tooltip) = if sidebar {
+            (
+                "workspace-expand-sidebar",
+                "chevron-right",
+                tr!("展开左侧边栏", "Expand left sidebar"),
+            )
+        } else {
+            (
+                "workspace-expand-details",
+                "chevron-left",
+                tr!("展开右侧边栏", "Expand right sidebar"),
+            )
+        };
+        div()
+            .id(id)
+            .w(px(34.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(sidebar, |button| button.border_r_1())
+            .when(!sidebar, |button| button.border_l_1())
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().panel_alt))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if sidebar {
+                    this.show_sidebar = true;
+                } else {
+                    this.show_details = true;
+                }
+                cx.notify();
+            }))
+            .child(ui::icon(icon, 13., theme::colors().muted))
+            .into_any_element()
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -9938,7 +10235,13 @@ impl OpenLiterature {
                     ),
             );
         }
+        if !self.show_sidebar {
+            bar = bar.child(self.tab_bar_expand_button(true, cx));
+        }
         bar = bar.child(strip);
+        if !self.show_details {
+            bar = bar.child(self.tab_bar_expand_button(false, cx));
+        }
         bar.into_any_element()
     }
 
@@ -9987,30 +10290,6 @@ impl OpenLiterature {
             );
 
         head = head.child(div().flex_1());
-
-        if !self.query.trim().is_empty() {
-            let clear_query = div()
-                .id("result-query-chip")
-                .h(px(21.))
-                .flex()
-                .items_center()
-                .gap_1()
-                .px(px(7.))
-                .rounded_sm()
-                .bg(rgb(theme::colors().selection))
-                .text_size(px(9.5))
-                .text_color(rgb(theme::colors().accent))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.query.clear();
-                    this.search_input
-                        .update(cx, |input, cx| input.clear(window, cx));
-                    this.refilter(cx);
-                }))
-                .child(format!("\"{}\"", self.query.trim()))
-                .child(ui::icon("x", 8., theme::colors().accent));
-            head = head.child(clear_query);
-        }
 
         let mut active_tags = self.tag_filter.iter().cloned().collect::<Vec<_>>();
         active_tags.sort();
@@ -13006,12 +13285,25 @@ impl OpenLiterature {
         page.into_any_element()
     }
 
-    fn render_search_menu(&self, cx: &mut Context<Self>) -> Div {
+    fn render_search_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.search_menu_open {
+            return div().into_any_element();
+        }
+        let hits = self.search_hits();
+        let result_count = hits.len();
+        let selected_index = self.search_result_index.min(result_count.saturating_sub(1));
+        let has_query = !Self::search_tokens(&self.query).is_empty();
+        let anchor = f32::from(self.search_anchor.get().unwrap_or(px(300.)));
+        let viewport = f32::from(window.viewport_size().width);
+        let left = px(anchor.clamp(8.0, (viewport - 576.0).max(8.0)));
         let mut panel = div()
-            .relative()
-            .mt(px(6.))
-            .w(px(470.))
-            .max_h(px(400.))
+            .id("search-menu-panel")
+            .occlude()
+            .absolute()
+            .left(left)
+            .top(px(6.))
+            .w(px(560.))
+            .max_h(px(430.))
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().elevated))
@@ -13020,34 +13312,34 @@ impl OpenLiterature {
             .rounded_lg()
             .shadow_lg()
             .overflow_hidden()
-            .occlude()
             .child(
                 div()
-                    .h(px(34.))
+                    .h(px(36.))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px(px(12.))
                     .border_b_1()
                     .border_color(rgb(theme::colors().border))
-                    .child(ui::icon("tag", 12., theme::colors().accent))
+                    .child(ui::icon("search", 12., theme::colors().accent))
                     .child(
                         div()
                             .flex_1()
                             .text_size(px(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("按标签筛选", "FILTER BY TAG")),
+                            .child(tr!("搜索结果", "SEARCH RESULTS")),
                     )
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(format_count(self.library.tags.len())),
-                    ),
+                    .when(has_query, |head| {
+                        head.child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(format_count(result_count)),
+                        )
+                    }),
             );
-
         let mut rows = div()
             .id("search-menu-scroll")
             .flex_1()
@@ -13057,107 +13349,122 @@ impl OpenLiterature {
             .flex()
             .flex_col()
             .gap_1();
-
-        if matches!(self.filter, ViewFilter::Tag(_)) {
+        if !has_query {
             rows = rows.child(
                 div()
-                    .id("search-menu-clear-tag")
-                    .h(px(28.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter = ViewFilter::All;
-                        this.refilter(cx);
-                        this.search_menu_open = false;
-                        cx.notify();
-                    }))
-                    .child(ui::icon("x", 10., theme::colors().muted))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("清除标签筛选", "Clear tag filter")),
-                    ),
+                    .p(px(12.))
+                    .text_size(px(10.))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "输入关键词，搜索条目名、PDF 文件名，以及 Markdown 笔记名与正文。",
+                        "Type to search entry names, PDF filenames, and Markdown note names and contents."
+                    )),
             );
-        }
-
-        if self.library.tags.is_empty() {
+        } else if hits.is_empty() {
             rows = rows.child(
                 div()
                     .p(px(12.))
                     .text_size(px(10.))
                     .text_color(rgb(theme::colors().faint))
-                    .child(tr!("还没有标签。", "No tags yet.")),
+                    .child(tr!("没有找到匹配内容。", "No matching results.")),
             );
         } else {
-            for (index, tag) in self.library.tags.iter().enumerate() {
-                let active = matches!(&self.filter, ViewFilter::Tag(name) if name == &tag.name);
-                let tag_name = tag.name.clone();
+            for (index, hit) in hits.into_iter().enumerate() {
+                let selected = index == selected_index;
+                let color = hit.kind.color();
+                let secondary = match &hit.snippet {
+                    Some(snippet) => format!("{} · {}", hit.subtitle, snippet),
+                    None => hit.subtitle.clone(),
+                };
+                let hit_for_click = hit.clone();
                 rows = rows.child(
                     div()
-                        .id(ElementId::named_usize("search-menu-tag", index))
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
+                        .id(ElementId::named_usize("search-result", index))
+                        .min_h(px(44.))
                         .px(px(8.))
+                        .py(px(5.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap_1()
                         .rounded_sm()
-                        .bg(if active {
-                            rgb(theme::colors().active)
+                        .bg(if selected {
+                            rgb(theme::colors().selection)
                         } else {
                             rgba(0x00000000)
                         })
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_tag_filter(tag_name.clone(), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_search_hit(hit_for_click.clone(), window, cx);
                         }))
-                        .child(ui::icon(
-                            "tag",
-                            11.,
-                            if active {
-                                theme::colors().accent
-                            } else {
-                                theme::colors().faint
-                            },
-                        ))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(rgb(if active {
-                                    theme::colors().text_strong
-                                } else {
-                                    theme::colors().text
-                                }))
-                                .child(tag.name.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .h(px(15.))
+                                        .px(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(3.))
+                                        .bg(rgba((color << 8) | 0x18))
+                                        .text_size(px(8.))
+                                        .font_family(theme::MONO)
+                                        .font_weight(theme::semibold())
+                                        .text_color(rgb(color))
+                                        .child(hit.kind.label()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if selected {
+                                            theme::colors().text_strong
+                                        } else {
+                                            theme::colors().text
+                                        }))
+                                        .child(hit.title),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(8.5))
-                                .font_family(theme::MONO)
-                                .text_color(rgb(theme::colors().faint))
-                                .child(format_count(tag.count)),
+                                .w_full()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(9.5))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(secondary),
                         ),
                 );
             }
         }
-        panel = panel.child(rows);
+        panel = panel.child(rows).child(
+            div()
+                .h(px(26.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .border_t_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .text_size(px(8.5))
+                .font_family(theme::MONO)
+                .text_color(rgb(theme::colors().faint))
+                .child(tr!(
+                    "↑↓ 选择 · Enter 打开 · Esc 关闭",
+                    "↑↓ select · Enter open · Esc close"
+                )),
+        );
         div()
             .absolute()
             .top(theme::TOP_BAR_H)
             .left_0()
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
             .child(
                 div()
                     .id("search-menu-backdrop")
@@ -13167,10 +13474,12 @@ impl OpenLiterature {
                     .size_full()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.search_menu_open = false;
+                        this.search_result_index = 0;
                         cx.notify();
                     })),
             )
             .child(panel)
+            .into_any_element()
     }
 
     fn render_new_item_dialog(&self, cx: &mut Context<Self>) -> Div {
@@ -14690,6 +14999,87 @@ impl OpenLiterature {
         card
     }
 
+    /// Standalone workspace page for the agent tools that used to live inside
+    /// Settings. They keep the same content but are opened as their own tabs.
+    fn render_agent_tool_page(&self, page: AgentToolPage, cx: &mut Context<Self>) -> AnyElement {
+        let (id, title, detail) = match page {
+            AgentToolPage::Models => (
+                "models-page",
+                tr!("模型", "Models"),
+                tr!(
+                    "配置右侧栏 Agent 使用的供应商与模型；API Key 只保存在本机。",
+                    "Providers and models for the sidebar agent. API keys stay on this machine."
+                ),
+            ),
+            AgentToolPage::Skills => (
+                "skills-page",
+                tr!("技能", "Skills"),
+                tr!(
+                    "从本机文件夹或 Markdown 文件导入 SKILL.md，Agent 会在对话中自动发现这些技能。",
+                    "Import SKILL.md files from local folders or Markdown files. The agent discovers them automatically."
+                ),
+            ),
+            AgentToolPage::Mcp => (
+                "mcp-page",
+                tr!("MCP", "MCP"),
+                tr!(
+                    "导入 Claude Desktop、VS Code 或通用的 MCP JSON 配置。支持本地 stdio 与远程 streamable HTTP。",
+                    "Import Claude Desktop, VS Code or generic MCP JSON configs. Supports local stdio and remote streamable HTTP."
+                ),
+            ),
+        };
+        let content = match page {
+            AgentToolPage::Models => self
+                .agent
+                .update(cx, |agent, cx| agent.render_settings_section(cx)),
+            AgentToolPage::Skills => self
+                .agent
+                .update(cx, |agent, cx| agent.render_skills_settings(cx)),
+            AgentToolPage::Mcp => self
+                .agent
+                .update(cx, |agent, cx| agent.render_mcp_settings(cx)),
+        };
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(920.))
+                    .p(px(26.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(19.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(detail),
+                            ),
+                    )
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let light = theme::is_light_mode();
         let chinese = i18n::is_zh();
@@ -16135,48 +16525,6 @@ impl OpenLiterature {
                     }
                     .to_string()));
             }
-            SettingsSection::Models => {
-                content = content
-                    .child(heading(
-                        tr!("模型", "Models"),
-                        tr!(
-                            "配置右侧栏 Agent 使用的供应商与模型；API Key 只保存在本机。",
-                            "Providers and models for the sidebar agent. API keys stay on this machine."
-                        ),
-                    ))
-                    .child(
-                        self.agent
-                            .update(cx, |agent, cx| agent.render_settings_section(cx)),
-                    );
-            }
-            SettingsSection::Skills => {
-                content = content
-                    .child(heading(
-                        tr!("技能", "Skills"),
-                        tr!(
-                            "从本机文件夹或 Markdown 文件导入 SKILL.md，Agent 会在对话中自动发现这些技能。",
-                            "Import SKILL.md files from local folders or Markdown files. The agent discovers them automatically."
-                        ),
-                    ))
-                    .child(
-                        self.agent
-                            .update(cx, |agent, cx| agent.render_skills_settings(cx)),
-                    );
-            }
-            SettingsSection::Mcp => {
-                content = content
-                    .child(heading(
-                        tr!("MCP", "MCP"),
-                        tr!(
-                            "导入 Claude Desktop、VS Code 或通用的 MCP JSON 配置。支持本地 stdio 与远程 streamable HTTP。",
-                            "Import Claude Desktop, VS Code or generic MCP JSON configs. Supports local stdio and remote streamable HTTP."
-                        ),
-                    ))
-                    .child(
-                        self.agent
-                            .update(cx, |agent, cx| agent.render_mcp_settings(cx)),
-                    );
-            }
             SettingsSection::About => {
                 content = content
                     .child(heading(
@@ -17441,6 +17789,30 @@ mod shortcut_tests {
             tree_drop_target(root, top_source, top_folder, top_folder),
             top_folder
         );
+    }
+
+    #[test]
+    fn search_tokens_keep_quoted_phrases_and_terms() {
+        assert_eq!(
+            OpenLiterature::search_tokens("metric \"preference intensities\" ai"),
+            vec![
+                "metric".to_string(),
+                "preference intensities".to_string(),
+                "ai".to_string()
+            ]
+        );
+        assert!(OpenLiterature::search_tokens("   ").is_empty());
+    }
+
+    #[test]
+    fn search_snippets_keep_context_around_the_match() {
+        let text = "前言 ".repeat(30) + "量子纠缠实验" + &" 后记".repeat(60);
+        let snippet =
+            OpenLiterature::search_snippet(&text, &["量子纠缠".to_string()]).expect("snippet");
+        assert!(snippet.contains("量子纠缠实验"));
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert!(OpenLiterature::search_snippet("short note", &["missing".to_string()]).is_none());
     }
 
     #[test]
