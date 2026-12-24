@@ -101,21 +101,52 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionReference {
+    pub text: String,
+    pub title: String,
+    pub page: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferenceTarget {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// A text selection from the open PDF. Path references insert a library
+    /// token; a selection inserts the quoted sentence itself so the model can
+    /// read it without another tool round.
+    pub selection: Option<SelectionReference>,
 }
 
 impl ReferenceTarget {
-    fn token(&self) -> InlineToken {
+    fn token(&self) -> Option<InlineToken> {
+        if let Some(selection) = &self.selection {
+            let text = normalize_reference_text(&selection.text);
+            if text.is_empty() {
+                return None;
+            }
+            return Some(
+                InlineToken::new(
+                    "selection",
+                    format!(
+                        "「{text}」（《{}》第 {} 页）",
+                        selection.title, selection.page
+                    ),
+                )
+                .with_label(self.name.clone()),
+            );
+        }
         let url = format!(
             "ol://{}",
             self.path.display().to_string().replace('\\', "/")
         );
-        InlineToken::new("reference", url).with_label(self.name.clone())
+        Some(InlineToken::new("reference", url).with_label(self.name.clone()))
     }
+}
+
+fn normalize_reference_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 struct ProviderForm {
@@ -224,6 +255,8 @@ pub struct AgentPanel {
     width: f32,
     selected: Option<i64>,
     selected_title: Option<String>,
+    /// Name and URL of the external page in the active workspace tab, if any.
+    active_page: Option<String>,
     library_items: usize,
     tags: Vec<String>,
     config: config::AgentConfig,
@@ -356,6 +389,7 @@ impl AgentPanel {
             width: 400.0,
             selected,
             selected_title,
+            active_page: None,
             library_items,
             tags,
             config,
@@ -471,13 +505,7 @@ impl AgentPanel {
     /// Offer the current library-tree selection as inline references above the
     /// composer. The selected paths stay hidden behind their display names.
     pub fn set_references(&mut self, references: Vec<ReferenceTarget>, cx: &mut Context<Self>) {
-        if self.references.len() == references.len()
-            && self
-                .references
-                .iter()
-                .zip(&references)
-                .all(|(left, right)| left.path == right.path && left.name == right.name)
-        {
+        if self.references == references {
             return;
         }
         self.references = references;
@@ -491,8 +519,10 @@ impl AgentPanel {
         let references = self.references.clone();
         self.input.update(cx, |input, cx| {
             for reference in &references {
-                let _ = input.replace_with_token(reference.token(), window, cx);
-                input.insert(" ", window, cx);
+                if let Some(token) = reference.token() {
+                    let _ = input.replace_with_token(token, window, cx);
+                    input.insert(" ", window, cx);
+                }
             }
         });
         self.references.clear();
@@ -738,6 +768,28 @@ impl AgentPanel {
             changed = true;
         }
         changed
+    }
+
+    /// Record which external page (if any) is in the active workspace tab. The
+    /// page name enters the system prompt so the model knows that "this page"
+    /// refers to the embedded browser rather than a library item.
+    pub fn set_active_page(&mut self, page: Option<String>, cx: &mut Context<Self>) -> bool {
+        if self.active_page == page {
+            return false;
+        }
+        self.active_page = page;
+        cx.notify();
+        true
+    }
+
+    /// Start a fresh conversation with a question produced by the PDF reader
+    /// and submit it as soon as the panel next renders.
+    pub fn ask_about_selection(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.reset_conversation(cx);
+        self.references.clear();
+        self.pending_submit = false;
+        self.pending_scheduled = Some(prompt);
+        cx.notify();
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1249,6 +1301,12 @@ impl AgentPanel {
         let selected_line = match (self.selected, self.selected_title.as_ref()) {
             (Some(id), Some(title)) => format!("当前打开的条目：{title}（item_id={id}）。"),
             _ => "当前没有打开条目。".to_string(),
+        };
+        let selected_line = match &self.active_page {
+            Some(page) => format!(
+                "{selected_line}主工作区当前打开的外部页面：{page}（可用 workspace_page_read 读取，workspace_page_act 操作）。"
+            ),
+            None => selected_line,
         };
         let mut system =
             tools::system_prompt(&self.root, &selected_line, self.library_items, &self.tags);
@@ -2857,6 +2915,7 @@ impl AgentPanel {
             format!("{} {}", self.references.len(), tr!("个条目", "items"))
         };
         let is_dir = self.references.len() == 1 && self.references[0].is_dir;
+        let is_selection = self.references.len() == 1 && self.references[0].selection.is_some();
         div()
             .mx(px(10.))
             .mb(px(6.))
@@ -2870,7 +2929,13 @@ impl AgentPanel {
             .border_1()
             .border_color(rgb(theme::colors().accent))
             .child(ui::icon(
-                if is_dir { "folder" } else { "file-text" },
+                if is_selection {
+                    "sparkles"
+                } else if is_dir {
+                    "folder"
+                } else {
+                    "file-text"
+                },
                 11.,
                 theme::colors().accent,
             ))
@@ -6100,6 +6165,41 @@ fn format_tokens(tokens: u64) -> String {
 mod tests {
     use super::*;
     use crate::agent::ToolCall;
+
+    #[test]
+    fn selection_reference_token_carries_the_quote_and_page() {
+        let reference = ReferenceTarget {
+            path: "/tmp/paper.pdf".into(),
+            name: "第 3 页 · 一句选中文字".to_string(),
+            is_dir: false,
+            selection: Some(SelectionReference {
+                text: "The  model\nworks.".to_string(),
+                title: "A Paper".to_string(),
+                page: 3,
+            }),
+        };
+        let token = reference.token().expect("selection token");
+        assert_eq!(
+            token.text().as_ref(),
+            "「The model works.」（《A Paper》第 3 页）"
+        );
+        assert_eq!(token.label().as_ref(), "第 3 页 · 一句选中文字");
+    }
+
+    #[test]
+    fn blank_selection_does_not_produce_a_token() {
+        let reference = ReferenceTarget {
+            path: "/tmp/paper.pdf".into(),
+            name: "空".to_string(),
+            is_dir: false,
+            selection: Some(SelectionReference {
+                text: " \n\t ".to_string(),
+                title: "A Paper".to_string(),
+                page: 1,
+            }),
+        };
+        assert!(reference.token().is_none());
+    }
 
     #[test]
     fn turns_markdown_tables_into_compact_rows() {

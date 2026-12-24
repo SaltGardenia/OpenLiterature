@@ -55,6 +55,25 @@ pub fn specs() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "pdf_search",
+                "description": "Search the text layer of a PDF for a word or phrase. Returns matching pages with surrounding snippets. Use this to locate evidence in a paper before reading whole pages.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": {"type": "integer"},
+                        "key": {"type": "string"},
+                        "path": {"type": "string"},
+                        "query": {"type": "string", "description": "Word or phrase to find, case-insensitive."},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                        "context_chars": {"type": "integer", "minimum": 40, "maximum": 800, "default": 240}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "pdf_outline",
                 "description": "Guess the section outline of a PDF from font sizes and line lengths. Use it to plan section-by-section reading when the PDF has no embedded bookmarks.",
                 "parameters": {
@@ -182,6 +201,7 @@ pub fn execute(
     let result = match name {
         "pdf_info" => pdf_info(root, selected, args),
         "pdf_read" => pdf_read(root, selected, args),
+        "pdf_search" => pdf_search(root, selected, args),
         "pdf_outline" => pdf_outline(root, selected, args),
         "pdf_to_markdown" => pdf_to_markdown(root, selected, args),
         "pdf_ocr" => pdf_ocr_tool(root, selected, args),
@@ -347,6 +367,99 @@ fn pdf_read(root: &Path, selected: Option<i64>, args: &Value) -> Result<ToolOutc
         value,
         format!("读取第 {}-{} 页，{} 字符", start + 1, end, total),
     ))
+}
+
+fn pdf_search(root: &Path, selected: Option<i64>, args: &Value) -> Result<ToolOutcome> {
+    let target = pdf_target(root, selected, args)?;
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|query| query.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|query| !query.is_empty())
+        .ok_or_else(|| anyhow!("需要 query"))?;
+    let needle = query.to_ascii_lowercase();
+    if needle.is_empty() {
+        bail!("query 不能为空");
+    }
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 30) as usize;
+    let context_chars = args
+        .get("context_chars")
+        .and_then(Value::as_u64)
+        .unwrap_or(240)
+        .clamp(40, 800) as usize;
+    let page_count = pdf::page_count(&target.path)?;
+    let mut matches = Vec::new();
+    let mut total = 0usize;
+    let mut searched_chars = 0usize;
+    for page in 0..page_count {
+        let text = pdf::page_text(&target.path, page).unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        searched_chars += text.chars().count();
+        let haystack = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = haystack.to_ascii_lowercase();
+        let mut from = 0usize;
+        while from < lower.len() {
+            let Some(found) = lower[from..].find(&needle) else {
+                break;
+            };
+            let position = from + found;
+            let at_boundary =
+                lower.is_char_boundary(position) && lower.is_char_boundary(position + needle.len());
+            if at_boundary {
+                total += 1;
+                if matches.len() < max_results {
+                    matches.push(json!({
+                        "page": page + 1,
+                        "snippet": search_snippet(&haystack, position, needle.len(), context_chars),
+                    }));
+                }
+            }
+            from = position + needle.len().max(1);
+        }
+    }
+    let value = json!({
+        "path": target.path.display().to_string(),
+        "item": target.key,
+        "query": query,
+        "pages_total": page_count,
+        "searched_chars": searched_chars,
+        "total": total,
+        "matches": matches,
+    });
+    let summary = if total == 0 {
+        format!("未找到「{}」（共 {} 页）", query, page_count)
+    } else {
+        format!("找到 {} 处「{}」", total, query)
+    };
+    Ok(ToolOutcome::ok(value, summary))
+}
+
+fn search_snippet(text: &str, position: usize, needle_len: usize, context: usize) -> String {
+    let mut start = position.saturating_sub(context);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = position
+        .saturating_add(needle_len)
+        .saturating_add(context)
+        .min(text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    let mut snippet = text[start..end].trim().to_string();
+    if start > 0 {
+        snippet.insert_str(0, "…");
+    }
+    if end < text.len() {
+        snippet.push('…');
+    }
+    snippet
 }
 
 fn pdf_outline(root: &Path, selected: Option<i64>, args: &Value) -> Result<ToolOutcome> {
@@ -796,4 +909,28 @@ fn pdf_target_side(
     }
     let item = item_by_args(&library, selected, &Value::Object(side_args))?;
     primary_pdf(item).ok_or_else(|| anyhow!("条目「{}」没有 PDF", item.title))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_snippet;
+
+    #[test]
+    fn snippets_keep_char_boundaries() {
+        let text = "注意力机制是 Transformer 的核心，注意力权重决定模型关注的位置。";
+        let position = text.find("核心").expect("substring");
+        let snippet = search_snippet(text, position, "核心".len(), 4);
+        assert!(snippet.contains("核心"));
+        assert!(snippet.is_char_boundary(snippet.len()));
+    }
+
+    #[test]
+    fn snippets_add_ellipses_at_both_edges() {
+        let text = "alpha beta gamma delta epsilon";
+        let position = text.find("gamma").expect("substring");
+        let snippet = search_snippet(text, position, "gamma".len(), 2);
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.contains("gamma"));
+    }
 }
