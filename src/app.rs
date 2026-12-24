@@ -599,7 +599,7 @@ enum PageKind {
 }
 
 /// An embedded website shown in a workspace tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WebPageKind {
     Ccfddl,
     Coolpaper,
@@ -677,6 +677,28 @@ impl WebPageKind {
             Self::PapersWithCode => ui::papers_with_code::URL,
         }
     }
+}
+
+/// Accept an address typed without a scheme and reject non-web schemes.
+fn normalize_web_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return None;
+    }
+    if ui::web_page::is_web_url(raw) {
+        return Some(raw.to_string());
+    }
+    if raw.contains("://") || raw.starts_with("//") {
+        return None;
+    }
+    if let Some((head, _)) = raw.split_once(':')
+        && !head.contains('.')
+        && !head.eq_ignore_ascii_case("localhost")
+        && !head.starts_with('[')
+    {
+        return None;
+    }
+    Some(format!("https://{raw}"))
 }
 
 /// Dropdown entries owned by the left half of the titlebar menu bar.
@@ -1693,6 +1715,8 @@ struct OpenLiterature {
     huggingface_error: Option<String>,
     papers_with_code_page: Option<WebPage>,
     papers_with_code_error: Option<String>,
+    /// Editable address-bar values, one per embedded site.
+    web_url_inputs: HashMap<WebPageKind, Entity<TextInput>>,
     search_menu_open: bool,
     search_docs: Vec<SearchDoc>,
     search_result_index: usize,
@@ -2120,6 +2144,30 @@ impl OpenLiterature {
         });
         let network_proxy_input = cx
             .new(|cx| TextInput::with_content("http://127.0.0.1:7897", network.proxy.clone(), cx));
+        let web_url_inputs = {
+            let view = cx.weak_entity();
+            let mut inputs = HashMap::new();
+            for kind in [
+                WebPageKind::Ccfddl,
+                WebPageKind::Coolpaper,
+                WebPageKind::HuggingFace,
+                WebPageKind::PapersWithCode,
+            ] {
+                let view = view.clone();
+                let url = kind.url().to_string();
+                let input = cx.new(|cx| {
+                    TextInput::with_content(tr!("输入网址", "Enter a URL"), url, cx).on_submit(
+                        move |_, app| {
+                            let _ = view.update(app, |this, cx| {
+                                this.navigate_web_page_url(kind, cx);
+                            });
+                        },
+                    )
+                });
+                inputs.insert(kind, input);
+            }
+            inputs
+        };
         let selected_meta = selected.and_then(|id| {
             loaded
                 .library
@@ -2304,6 +2352,7 @@ impl OpenLiterature {
             huggingface_error: None,
             papers_with_code_page: None,
             papers_with_code_error: None,
+            web_url_inputs,
             search_menu_open: false,
             search_docs: Vec::new(),
             search_result_index: 0,
@@ -2971,6 +3020,7 @@ impl OpenLiterature {
     }
 
     fn create_web_page(&mut self, kind: WebPageKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_web_page_url(kind, kind.url().to_string(), cx);
         let script = match kind {
             WebPageKind::Ccfddl => None,
             WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
@@ -3009,6 +3059,38 @@ impl OpenLiterature {
                 }
             },
         }
+    }
+
+    fn set_web_page_url(&mut self, kind: WebPageKind, url: String, cx: &mut Context<Self>) {
+        if !ui::web_page::is_web_url(&url) {
+            return;
+        }
+        let Some(input) = self.web_url_inputs.get(&kind).cloned() else {
+            return;
+        };
+        if input.read(cx).content() == url {
+            return;
+        }
+        input.update(cx, |input, cx| input.replace_content(url, cx));
+    }
+
+    fn navigate_web_page_url(&mut self, kind: WebPageKind, cx: &mut Context<Self>) {
+        let Some(input) = self.web_url_inputs.get(&kind).cloned() else {
+            return;
+        };
+        let raw = input.read(cx).content().trim().to_string();
+        let Some(url) = normalize_web_url(&raw) else {
+            self.set_status(
+                tr!("请输入有效的 http(s) 网址", "Enter a valid http(s) URL"),
+                cx,
+            );
+            return;
+        };
+        if let Some(page) = self.web_page(kind) {
+            page.navigate(&url);
+        }
+        input.update(cx, |input, cx| input.replace_content(url.clone(), cx));
+        self.set_status(tr!(format!("正在打开 {url}"), format!("Opening {url}")), cx);
     }
 
     fn open_web_page_tab(
@@ -3088,6 +3170,9 @@ impl OpenLiterature {
                         if ui::web_page::is_web_url(&url) {
                             cx.open_url(&url);
                         }
+                    }
+                    ui::web_page::PageMessage::Location { url } => {
+                        this.set_web_page_url(kind, url, cx);
                     }
                     ui::web_page::PageMessage::AgentResult { id, ok, result } => {
                         let value = serde_json::from_str(&result)
@@ -7997,6 +8082,14 @@ impl OpenLiterature {
             self.confirm_search_selection(window, cx);
             return;
         }
+        // The browser-style address bar owns Enter while focused.
+        if let Some(kind) = self.active_web_page_kind()
+            && let Some(input) = self.web_url_inputs.get(&kind)
+            && input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.navigate_web_page_url(kind, cx);
+            return;
+        }
         // The editor owns Enter while it is open: inline naming commits, tags
         // add the typed tag, and other fields save. Escape still cancels.
         if self.inline_edit.is_some() {
@@ -10836,16 +10929,21 @@ impl OpenLiterature {
                 self.render_agent_tool_page(AgentToolPage::Mcp, cx)
             }
             Some((PageKind::Ccfddl, _, _, _, _)) => self
-                .render_web_page(cx, ccfddl_visible, WebPageKind::Ccfddl)
+                .render_web_page(window, cx, ccfddl_visible, WebPageKind::Ccfddl)
                 .into_any_element(),
             Some((PageKind::Coolpaper, _, _, _, _)) => self
-                .render_web_page(cx, coolpaper_visible, WebPageKind::Coolpaper)
+                .render_web_page(window, cx, coolpaper_visible, WebPageKind::Coolpaper)
                 .into_any_element(),
             Some((PageKind::HuggingFace, _, _, _, _)) => self
-                .render_web_page(cx, huggingface_visible, WebPageKind::HuggingFace)
+                .render_web_page(window, cx, huggingface_visible, WebPageKind::HuggingFace)
                 .into_any_element(),
             Some((PageKind::PapersWithCode, _, _, _, _)) => self
-                .render_web_page(cx, papers_with_code_visible, WebPageKind::PapersWithCode)
+                .render_web_page(
+                    window,
+                    cx,
+                    papers_with_code_visible,
+                    WebPageKind::PapersWithCode,
+                )
                 .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
@@ -12114,8 +12212,17 @@ impl OpenLiterature {
             .into_any_element()
     }
 
-    fn render_web_page_toolbar(&self, kind: WebPageKind, cx: &mut Context<Self>) -> Div {
-        div()
+    fn render_web_page_toolbar(
+        &self,
+        kind: WebPageKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let url_input = self.web_url_inputs.get(&kind).cloned();
+        let url_focused = url_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let mut toolbar = div()
             .h(theme::TAB_BAR_H)
             .w_full()
             .flex()
@@ -12149,17 +12256,61 @@ impl OpenLiterature {
                     }
                 },
             ))
-            .child(
+            .child(self.icon_button_with_tooltip(
+                ElementId::Name(format!("{}-page-refresh", kind.key()).into()),
+                "refresh",
+                tr!("刷新", "Refresh"),
+                false,
+                cx,
+                move |this, _, _, cx| {
+                    if let Some(page) = this.web_page(kind) {
+                        page.reload();
+                    }
+                },
+            ));
+        if let Some(input) = url_input {
+            let focus_input = input.clone();
+            toolbar = toolbar.child(
                 div()
+                    .id(ElementId::Name(format!("{}-url-bar", kind.key()).into()))
                     .ml(px(4.))
-                    .text_size(px(10.5))
-                    .text_color(rgb(theme::colors().faint))
-                    .child(kind.display_name()),
-            )
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(if url_focused {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border
+                    }))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let focus = focus_input.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }))
+                    .child(ui::icon(
+                        "globe",
+                        11.,
+                        if url_focused {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(div().flex_1().min_w(px(0.)).child(input)),
+            );
+        }
+        toolbar
     }
 
     fn render_web_page(
         &self,
+        window: &Window,
         cx: &mut Context<Self>,
         visible: bool,
         kind: WebPageKind,
@@ -12176,7 +12327,7 @@ impl OpenLiterature {
 
         if let Some(web_page) = self.web_page(kind) {
             return page
-                .child(self.render_web_page_toolbar(kind, cx))
+                .child(self.render_web_page_toolbar(kind, window, cx))
                 .child(web_page.element(visible))
                 .into_any_element();
         }
@@ -18590,6 +18741,25 @@ fn format_count(count: usize) -> String {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+
+    #[test]
+    fn web_url_bar_normalizes_and_rejects_non_web_schemes() {
+        assert_eq!(
+            normalize_web_url("example.org/paper"),
+            Some("https://example.org/paper".to_string())
+        );
+        assert_eq!(
+            normalize_web_url("https://example.org"),
+            Some("https://example.org".to_string())
+        );
+        assert_eq!(
+            normalize_web_url("example.org:8080/a"),
+            Some("https://example.org:8080/a".to_string())
+        );
+        assert_eq!(normalize_web_url("javascript:alert(1)"), None);
+        assert_eq!(normalize_web_url("file:///etc/passwd"), None);
+        assert_eq!(normalize_web_url("   "), None);
+    }
 
     #[test]
     fn tools_menu_contains_templates_and_ccfddl() {
