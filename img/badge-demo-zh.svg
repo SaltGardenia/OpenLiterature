@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="28" role="img" aria-label="在线演示">
+<defs><clipPath id="r"><rect width="96" height="28" rx="6"/></clipPath></defs>
+<g clip-path="url(#r)"><rect width="96" height="28" fill="#2f6fdd"/></g>
+<g transform="translate(14,8)" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round">
+<circle cx="6" cy="6" r="5.2"/>
+<path d="M5 3.6 9.2 6 5 8.4Z" fill="#ffffff" stroke="none"/>
+</g>
+<text x="57" y="18.5" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" fill="#ffffff">在线演示</text>
+</svg>
