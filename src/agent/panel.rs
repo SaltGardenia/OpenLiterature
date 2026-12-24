@@ -2462,12 +2462,12 @@ impl AgentPanel {
                     .justify_center()
                     .rounded_sm()
                     .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("关闭右侧边栏", "Close right sidebar")))
+                    .tooltip(ui::tooltip(tr!("折叠右侧边栏", "Collapse right sidebar")))
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.emit(AgentEvent::CloseSidebar);
                     }))
-                    .child(ui::icon("x", 11., theme::colors().muted)),
+                    .child(ui::icon("chevron-right", 11., theme::colors().muted)),
             )
     }
 

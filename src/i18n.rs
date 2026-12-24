@@ -57,7 +57,7 @@ macro_rules! tr {
 pub(crate) use tr;
 
 pub fn search_placeholder() -> &'static str {
-    tr!("搜索标题、作者、标签…", "Search titles, authors, tags…")
+    tr!("搜索条目、PDF、笔记…", "Search entries, PDFs, notes…")
 }
 
 pub fn command_placeholder() -> &'static str {
