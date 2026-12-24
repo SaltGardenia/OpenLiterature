@@ -92,19 +92,30 @@
     return null;
   };
 
-  var branch = (document.body && document.body.id) || "";
-  if (branch !== "arxiv" && branch !== "venue") return;
+  // WebView2 runs the injected script before the document element exists, so
+  // the branch and the stylesheet are read only once the DOM is ready.
+  var branch = "";
+  var pageBranch = function () {
+    if (!branch) branch = (document.body && document.body.id) || "";
+    return branch;
+  };
 
-  var style = document.createElement("style");
-  style.textContent =
-    ".openlit-import{color:#0a7a5a;cursor:pointer;margin:0 4px;font-weight:600;white-space:nowrap;}" +
-    ".openlit-import:hover{text-decoration:underline;}" +
-    '.openlit-import[data-state="pending"]{color:#999;cursor:default;text-decoration:none;}' +
-    '.openlit-import[data-state="done"]{color:#888;cursor:default;text-decoration:none;}';
-  (document.head || document.documentElement).appendChild(style);
+  var installStyle = function () {
+    var root = document.head || document.documentElement;
+    if (!root) return;
+    var style = document.createElement("style");
+    style.textContent =
+      ".openlit-import{color:#0a7a5a;cursor:pointer;margin:0 4px;font-weight:600;white-space:nowrap;}" +
+      ".openlit-import:hover{text-decoration:underline;}" +
+      '.openlit-import[data-state="pending"]{color:#999;cursor:default;text-decoration:none;}' +
+      '.openlit-import[data-state="done"]{color:#888;cursor:default;text-decoration:none;}';
+    root.appendChild(style);
+  };
 
   var decorate = function (panel) {
     if (!panel || panel.querySelector(".openlit-import")) return;
+    var branch = pageBranch();
+    if (branch !== "arxiv" && branch !== "venue") return;
     var title = panel.querySelector("h2.title");
     if (!title) return;
     var titleLink = panel.querySelector('a[id^="title-"]');
@@ -137,6 +148,7 @@
   };
 
   var start = function () {
+    installStyle();
     decorateAll(document);
     var papers = document.querySelector(".papers");
     if (papers && window.MutationObserver) {

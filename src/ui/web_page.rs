@@ -359,6 +359,10 @@ mod platform {
                 .with_visible(false)
                 .with_focused(false);
             if let Some(script) = script {
+                // WebView2 runs initialization scripts as soon as a document is
+                // created, before `<html>`, `<head>` and `<body>` exist. Page
+                // scripts must keep top-level code DOM-free and wait for
+                // `DOMContentLoaded` before decorating the page.
                 builder = builder.with_initialization_script(script);
             }
             let webview = builder
