@@ -3532,27 +3532,40 @@ impl OpenLiterature {
         }
         let repository = self.sync_config.repository.clone();
         if repository.trim().is_empty() {
-            self.sync_error = Some(
-                tr!(
-                    "请先填写 GitHub 仓库链接。",
-                    "Enter a GitHub repository URL."
-                )
-                .to_string(),
-            );
-            cx.notify();
+            let message = tr!(
+                "请先填写 GitHub 仓库链接。",
+                "Enter a GitHub repository URL."
+            )
+            .to_string();
+            self.sync_error = Some(message.clone());
+            if manual {
+                self.set_status(message, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
         let token = match config::sync_token(&repository) {
             Ok(Some(token)) if !token.trim().is_empty() => token,
             Ok(_) => {
-                self.sync_error =
-                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
-                cx.notify();
+                let message =
+                    tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string();
+                self.sync_error = Some(message.clone());
+                if manual {
+                    self.set_status(message, cx);
+                } else {
+                    cx.notify();
+                }
                 return;
             }
             Err(error) => {
-                self.sync_error = Some(format!("{error:#}"));
-                cx.notify();
+                let message = format!("{error:#}");
+                self.sync_error = Some(message.clone());
+                if manual {
+                    self.set_status(message, cx);
+                } else {
+                    cx.notify();
+                }
                 return;
             }
         };
@@ -6451,6 +6464,21 @@ impl OpenLiterature {
             "folder-plus" => tr!("新建文件夹", "New folder"),
             _ => tr!("按钮", "Button"),
         };
+        self.icon_button_with_tooltip(id, icon_name, tooltip_text, active, cx, on_click)
+    }
+
+    /// Icon button with an explicit tooltip, for actions whose icon is shared
+    /// with a different default meaning (the sidebar's sync action uses the
+    /// refresh glyph).
+    fn icon_button_with_tooltip(
+        &self,
+        id: impl Into<ElementId>,
+        icon_name: &'static str,
+        tooltip_text: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
         div()
             .id(id)
             .size(px(28.))
@@ -8126,11 +8154,22 @@ impl OpenLiterature {
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
             ))
-            .child(
-                self.icon_button("sidebar-refresh", "refresh", false, cx, |this, _, _, cx| {
-                    this.reload(cx)
-                }),
-            );
+            .child(self.icon_button_with_tooltip(
+                "sidebar-sync",
+                "refresh",
+                tr!("同步书库", "Sync library"),
+                self.sync_busy,
+                cx,
+                |this, _, window, cx| {
+                    this.start_sync(true, cx);
+                    // A missing repository or token should lead somewhere
+                    // actionable instead of an invisible status message.
+                    if !this.sync_busy && this.sync_error.is_some() {
+                        this.settings_section = SettingsSection::Sync;
+                        this.open_settings(window, cx);
+                    }
+                },
+            ));
         header = header.child(actions);
 
         let tree_root = self.library_root.join("items");
@@ -14434,12 +14473,6 @@ impl OpenLiterature {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_sync_settings(Some(true), true, cx);
                                     })),
-                            )
-                            .child(
-                                button("sync-now", tr!("立即同步", "Sync now"), false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_sync_settings(None, true, cx);
-                                    })),
                             ),
                     )
                     .child(hint(tr!(
@@ -14623,6 +14656,89 @@ impl OpenLiterature {
                                             }),
                                     )
                             })),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("手动同步", "MANUAL SYNC")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(tr!(
+                                                "立即执行一次同步",
+                                                "Run a sync now"
+                                            )),
+                                    )
+                                    .child(hint(tr!(
+                                        "使用已保存的仓库与 token，不受自动同步开关和间隔影响。",
+                                        "Uses the saved repository and token, independent of the automatic sync switch and interval."
+                                    )
+                                    .to_string())),
+                            )
+                            .child(
+                                div()
+                                    .id("sync-manual")
+                                    .h(px(34.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .rounded(px(6.))
+                                    .bg(rgb(if busy {
+                                        theme::colors().panel_alt
+                                    } else {
+                                        theme::colors().accent
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if busy {
+                                        theme::colors().border
+                                    } else {
+                                        theme::colors().accent
+                                    }))
+                                    .when(!busy, |element| {
+                                        element.cursor_pointer().hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_sync(true, cx);
+                                    }))
+                                    .child(ui::icon(
+                                        "refresh",
+                                        12.,
+                                        if busy {
+                                            theme::colors().muted
+                                        } else {
+                                            theme::colors().bg
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(if busy {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().bg
+                                            }))
+                                            .child(if busy {
+                                                tr!("正在同步…", "Syncing…")
+                                            } else {
+                                                tr!("手动同步", "Sync now")
+                                            }),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
