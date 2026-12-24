@@ -3818,7 +3818,11 @@ impl AgentPanel {
                 anchored()
                     .anchor(Anchor::BottomRight)
                     .attach(target, Anchor::TopRight)
-                    .offset(point(px(0.), px(-8.)))
+                    // The pill ends 28px before the row's right edge (24px send
+                    // button + 4px gap). Shift the menu right by that much so its
+                    // 360px width stays inside the 400px panel instead of being
+                    // clipped by the workspace boundary on the left.
+                    .offset(point(px(28.), px(-8.)))
                     .child(menu),
             ),
             None => backdrop.child(
