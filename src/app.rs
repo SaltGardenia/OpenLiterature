@@ -1545,6 +1545,8 @@ struct OpenLiterature {
     sync_last_attempt: u64,
     sync_generation: u64,
     ui: config::UiConfig,
+    /// Template copied into the note of every item created from now on.
+    default_template: Option<PathBuf>,
     pending_graph_note: Option<PathBuf>,
     /// Item whose split reading page a PDF or note toolbar asked to open. The
     /// event handler has no window, so the render pass opens the page.
@@ -1797,6 +1799,8 @@ impl OpenLiterature {
         let sync_config = initial_config.sync.clone();
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
+        let default_template =
+            resolve_default_template(&library_root, &initial_config.default_note_template);
         let query = String::new();
         let filter = ViewFilter::All;
         let sort = SortMode::Added;
@@ -2074,6 +2078,7 @@ impl OpenLiterature {
             sync_last_attempt: 0,
             sync_generation: 0,
             ui,
+            default_template,
             pending_graph_note: None,
             pending_reading_mode: None,
             rendered_active_tab: Some(1),
@@ -2514,6 +2519,7 @@ impl OpenLiterature {
             let _ = this.update(cx, |this, cx| {
                 let (ok, message) = match result {
                     Ok(data::import::CoolPaperImport::Imported(summary)) => {
+                        this.apply_default_note_template(&summary.folder);
                         this.schedule_reload(cx);
                         let message = if i18n::is_zh() {
                             match &summary.pdf_error {
@@ -3255,6 +3261,7 @@ impl OpenLiterature {
                 this.import_busy = false;
                 match result {
                     Ok(summary) => {
+                        this.apply_default_note_template(&summary.folder);
                         let loaded = data::load(&this.library_root);
                         this.library = loaded.library;
                         this.notice = loaded.notice;
@@ -3300,7 +3307,9 @@ impl OpenLiterature {
     /// active library changes, so fonts, columns and agent providers follow the
     /// folder instead of leaking from the previous library.
     fn reload_workspace_preferences(&mut self, cx: &mut Context<Self>) {
-        let config = config::load();
+        let config = config::load_workspace(&self.library_root);
+        self.default_template =
+            resolve_default_template(&self.library_root, &config.default_note_template);
         self.ui = config.ui;
         self.sync_config = config.sync;
         self.sync_generation = self.sync_generation.wrapping_add(1);
@@ -4062,7 +4071,8 @@ impl OpenLiterature {
         let parent = self.creation_parent();
         let result = data::library_db::create_manual_item_in(&root, &parent, &title);
         match result {
-            Ok((key, _folder)) => {
+            Ok((key, folder)) => {
+                self.apply_default_note_template(&folder);
                 let loaded = data::load(&self.library_root);
                 self.library = loaded.library;
                 self.notice = loaded.notice;
@@ -4979,6 +4989,54 @@ impl OpenLiterature {
         }
     }
 
+    /// Choose the template that new items copy into their notes. Clicking the
+    /// template that is already the default clears the choice.
+    fn toggle_default_template(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let next = if self.default_template.as_ref() == Some(&path) {
+            None
+        } else {
+            Some(path)
+        };
+        let stored = next
+            .as_ref()
+            .and_then(|path| workspace_relative(&self.library_root, path));
+        if next.is_some() && stored.is_none() {
+            self.set_status(
+                tr!(
+                    "模板必须位于书库的 templates 文件夹。",
+                    "The template must live in the library's templates folder."
+                ),
+                cx,
+            );
+            return;
+        }
+        match config::save_default_note_template(&self.library_root, stored.as_deref()) {
+            Ok(()) => {
+                let message = if next.is_some() {
+                    tr!("已设为默认模板", "Default template set")
+                } else {
+                    tr!("已取消默认模板", "Default template cleared")
+                };
+                self.default_template = next;
+                self.set_status(message, cx);
+            }
+            Err(error) => self.set_status(format!("{error}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// Copy the chosen template over the skeleton note of a freshly created
+    /// item. The template is written verbatim: placeholders are not filled.
+    fn apply_default_note_template(&self, item_folder: &Path) -> bool {
+        let Some(template) = self.default_template.as_ref() else {
+            return false;
+        };
+        let Ok(content) = fs::read_to_string(template) else {
+            return false;
+        };
+        fs::write(item_folder.join("notes.md"), content).is_ok()
+    }
+
     fn start_template_rename(
         &mut self,
         path: PathBuf,
@@ -5085,6 +5143,19 @@ impl OpenLiterature {
             return;
         }
         self.template_rename = None;
+        if self
+            .default_template
+            .as_ref()
+            .is_some_and(|path| path == &old_path)
+        {
+            self.default_template = Some(new_path.clone());
+            if let Some(relative) = workspace_relative(&self.library_root, &new_path)
+                && let Err(error) =
+                    config::save_default_note_template(&self.library_root, Some(&relative))
+            {
+                self.set_status(format!("{error}"), cx);
+            }
+        }
         self.set_status(tr!("已重命名模板", "Template renamed"), cx);
         cx.notify();
     }
@@ -5295,6 +5366,9 @@ impl OpenLiterature {
 
         match result {
             Ok(created) => {
+                if kind == InlineKind::NewItem {
+                    self.apply_default_note_template(&created);
+                }
                 self.inline_edit = None;
                 self.expanded_dirs.insert(parent.clone());
                 self.selected_dir = if created.is_dir() {
@@ -5480,7 +5554,10 @@ impl OpenLiterature {
                 let mut errors = Vec::new();
                 for result in results {
                     match result {
-                        Ok(summary) => last_folder = Some(summary.folder),
+                        Ok(summary) => {
+                            this.apply_default_note_template(&summary.folder);
+                            last_folder = Some(summary.folder);
+                        }
                         Err(error) => errors.push(format!("{error:#}")),
                     }
                 }
@@ -9356,7 +9433,19 @@ impl OpenLiterature {
                     .collect()
             })
             .unwrap_or_default();
-        files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        files.sort_by(|left, right| {
+            let left_default = self
+                .default_template
+                .as_ref()
+                .is_some_and(|path| path == left);
+            let right_default = self
+                .default_template
+                .as_ref()
+                .is_some_and(|path| path == right);
+            right_default
+                .cmp(&left_default)
+                .then_with(|| left.file_name().cmp(&right.file_name()))
+        });
         let template_count = files.len();
         let renaming_path = self
             .template_rename
@@ -9456,6 +9545,11 @@ impl OpenLiterature {
             }
             let open_path = path.clone();
             let rename_path = path.clone();
+            let default_path = path.clone();
+            let is_default = self
+                .default_template
+                .as_ref()
+                .is_some_and(|default| default == &path);
             cards = cards.child(
                 div()
                     .id(ElementId::Name(row_id.clone().into()))
@@ -9502,6 +9596,57 @@ impl OpenLiterature {
                                 this.start_template_rename(rename_path.clone(), window, cx);
                             }))
                             .child(ui::icon("pencil", 11., theme::colors().muted)),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("{row_id}-default-button").into()))
+                            .h(px(22.))
+                            .px(px(6.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(is_default, |button| {
+                                button
+                                    .bg(rgba((theme::colors().accent << 8) | 0x18))
+                                    .border_1()
+                                    .border_color(rgba((theme::colors().accent << 8) | 0x45))
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .tooltip(ui::tooltip(if is_default {
+                                tr!("取消默认模板", "Clear default template")
+                            } else {
+                                tr!("设为默认模板", "Set as default template")
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_default_template(default_path.clone(), cx);
+                            }))
+                            .child(ui::icon(
+                                if is_default { "check" } else { "plus" },
+                                10.,
+                                if is_default {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(if is_default {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child(if is_default {
+                                        tr!("默认", "Default")
+                                    } else {
+                                        tr!("设为默认", "Set default")
+                                    }),
+                            ),
                     ),
             );
         }
@@ -9548,8 +9693,8 @@ impl OpenLiterature {
                                     .text_size(px(10.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
-                                        "模板保存在书库根目录的 templates 文件夹，可直接编辑。",
-                                        "Templates live in the library's templates folder and stay editable."
+                                        "模板保存在书库根目录的 templates 文件夹；设为默认后，新建条目会自动复制它的结构（不填入内容）。",
+                                        "Templates live in the library's templates folder. The default one is copied into every new entry's note without filling it in."
                                     )),
                             ),
                     )
@@ -15545,6 +15690,24 @@ fn prompt_preview(content: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+/// Resolve the workspace-relative default template stored in config. A missing
+/// file behaves like no default template, so creating items still works after
+/// the template is deleted outside the app.
+fn resolve_default_template(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let path = root.join(relative);
+    path.is_file().then_some(path)
+}
+
+fn workspace_relative(root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(root)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
 }
 
 fn ensure_default_templates(root: &Path) {
