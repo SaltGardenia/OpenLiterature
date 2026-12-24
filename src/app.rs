@@ -33,6 +33,7 @@ use crate::{
     net, pdf_translate, theme,
     ui::{
         self,
+        citation_graph::{CitationGraphEvent, CitationGraphPage},
         graph_view::{GraphEvent, GraphView},
         library_stats::{LibraryStatsEvent, LibraryStatsPage},
         note_workspace::{NoteEvent, NoteWorkspace},
@@ -562,6 +563,7 @@ enum PageKind {
     Library,
     Graph,
     LibraryStats,
+    CitationGraph,
     Templates,
     Prompts,
     Models,
@@ -729,7 +731,7 @@ impl TopMenuAction {
         match self {
             Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
-            Self::CitationGraph => tr!("引用关系视图", "Citation graph"),
+            Self::CitationGraph => tr!("引用关系图", "Citation graph"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
@@ -1279,6 +1281,10 @@ enum TabContent {
     },
     Stats {
         entity: Entity<LibraryStatsPage>,
+        _subscription: gpui::Subscription,
+    },
+    CitationGraph {
+        entity: Entity<CitationGraphPage>,
         _subscription: gpui::Subscription,
     },
 }
@@ -2492,6 +2498,52 @@ impl OpenLiterature {
         }
     }
 
+    fn open_citation_graph_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::CitationGraph)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let seed = self.selected_item().map(|item| item.id);
+        let entity = cx.new(|cx| CitationGraphPage::new(self.library.clone(), seed, cx));
+        entity.update(cx, |page, cx| page.start_sync(false, cx));
+        let subscription =
+            cx.subscribe(
+                &entity,
+                |this, _, event: &CitationGraphEvent, cx| match event {
+                    CitationGraphEvent::OpenItem(item_id) => this.open_item_tab(*item_id, cx),
+                    CitationGraphEvent::OpenUrl(url) => cx.open_url(url),
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::CitationGraph,
+            content: Some(TabContent::CitationGraph {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn refresh_citation_graph_pages(&mut self, cx: &mut Context<Self>) {
+        let library = self.library.clone();
+        for tab in &self.tabs {
+            if let Some(TabContent::CitationGraph { entity, .. }) = &tab.content {
+                entity.update(cx, |page, cx| page.set_library(library.clone(), cx));
+            }
+        }
+    }
+
     fn open_graph_note(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item_id) = self
             .library
@@ -3348,6 +3400,7 @@ impl OpenLiterature {
             }
             Some(TabContent::Graph { .. })
             | Some(TabContent::Stats { .. })
+            | Some(TabContent::CitationGraph { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -3470,6 +3523,7 @@ impl OpenLiterature {
             PageKind::Library => tr!("总览", "Overview").to_string(),
             PageKind::Graph => tr!("双链关系图", "Backlink graph").to_string(),
             PageKind::LibraryStats => tr!("文献库统计", "Library analytics").to_string(),
+            PageKind::CitationGraph => tr!("引用关系图", "Citation graph").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -3535,6 +3589,7 @@ impl OpenLiterature {
             PageKind::Library => "table",
             PageKind::Graph => "network",
             PageKind::LibraryStats => "columns",
+            PageKind::CitationGraph => "network",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -5131,6 +5186,7 @@ impl OpenLiterature {
         }
         self.refilter(cx);
         self.refresh_stats_pages(cx);
+        self.refresh_citation_graph_pages(cx);
         self.set_status(
             if i18n::is_zh() {
                 format!(
@@ -5178,6 +5234,7 @@ impl OpenLiterature {
         }
         self.refilter(cx);
         self.refresh_stats_pages(cx);
+        self.refresh_citation_graph_pages(cx);
     }
 
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -7743,7 +7800,10 @@ impl OpenLiterature {
                 .map(|tab| &tab.kind)
         });
         match menu {
-            TopMenu::View => matches!(kind, Some(PageKind::Graph | PageKind::LibraryStats)),
+            TopMenu::View => matches!(
+                kind,
+                Some(PageKind::Graph | PageKind::LibraryStats | PageKind::CitationGraph)
+            ),
             TopMenu::Agent => matches!(
                 kind,
                 Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
@@ -7783,15 +7843,7 @@ impl OpenLiterature {
         match action {
             TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
-            TopMenuAction::CitationGraph => {
-                self.set_status(
-                    tr!(
-                        "引用关系视图尚未实现。",
-                        "The citation graph view is not implemented yet."
-                    ),
-                    cx,
-                );
-            }
+            TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
@@ -9936,6 +9988,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let citation_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::CitationGraph { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -10012,6 +10073,17 @@ impl OpenLiterature {
                     .min_h(px(0.))
                     .h_full()
                     .child(stats)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::CitationGraph, _, _, _, _)) => match citation_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
                     .into_any_element(),
                 None => div().into_any_element(),
             },

@@ -1,3 +1,4 @@
+pub mod citations;
 pub mod formats;
 pub mod import;
 pub mod library_db;
