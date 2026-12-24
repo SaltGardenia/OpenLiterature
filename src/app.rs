@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -1586,8 +1587,13 @@ struct OpenLiterature {
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
     tab_menu: Option<TabMenu>,
-    /// Position of the titlebar's online-library menu while it is open.
-    online_library_menu: Option<gpui::Point<Pixels>>,
+    /// Horizontal anchor of the open online-library menu.
+    online_library_menu: Option<Pixels>,
+    /// Left edge of the online-library label, measured during prepaint so the
+    /// popover aligns to the trigger instead of the pointer.
+    online_library_anchor: Rc<Cell<Option<Pixels>>>,
+    /// Cancels a pending hover-to-open timer when the pointer leaves.
+    online_library_hover_generation: u64,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -2169,6 +2175,8 @@ impl OpenLiterature {
             tag_menu: None,
             tab_menu: None,
             online_library_menu: None,
+            online_library_anchor: Rc::new(Cell::new(None)),
+            online_library_hover_generation: 0,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -7019,8 +7027,7 @@ impl OpenLiterature {
             return;
         }
         if self.online_library_menu.is_some() {
-            self.online_library_menu = None;
-            cx.notify();
+            self.close_online_library_menu(cx);
             return;
         }
         if self.tag_menu.is_some() {
@@ -7239,6 +7246,130 @@ impl OpenLiterature {
                     }))
                     .child(label),
             )
+    }
+
+    /// One text-only entry in the titlebar menu bar. Existing page shortcuts
+    /// keep opening their page directly; only the online-library entry owns a
+    /// dropdown. The active indicator is the accent text color only: no
+    /// underline, border, or filled tab background.
+    fn menu_bar_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .h(px(27.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .text_color(rgb(if active {
+                theme::colors().accent
+            } else {
+                theme::colors().text
+            }))
+            .hover(|style| {
+                style.text_color(rgb(if active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().text_strong
+                }))
+            })
+            .on_click(cx.listener(on_click))
+            .child(label)
+    }
+
+    /// Online libraries keep the dropdown they had before, now styled and
+    /// opened like a Zed application-menu entry. Hovering the label opens it
+    /// after a short delay; clicking opens it immediately.
+    fn online_library_button(&self, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let anchor_cell = self.online_library_anchor.clone();
+        div()
+            .h(px(27.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .text_color(rgb(if active {
+                theme::colors().accent
+            } else {
+                theme::colors().text
+            }))
+            .hover(|style| {
+                style.text_color(rgb(if active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().text_strong
+                }))
+            })
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(label) = bounds.first() {
+                    anchor_cell.set(Some(label.origin.x - px(7.)));
+                }
+            })
+            .id("open-online-library")
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                this.online_library_hover_generation =
+                    this.online_library_hover_generation.wrapping_add(1);
+                if this.online_library_menu.is_some() {
+                    this.close_online_library_menu(cx);
+                } else {
+                    let anchor = this
+                        .online_library_anchor
+                        .get()
+                        .unwrap_or_else(|| event.position().x);
+                    this.open_online_library_menu(anchor, cx);
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                this.online_library_hover_generation =
+                    this.online_library_hover_generation.wrapping_add(1);
+                if !*hovered || this.online_library_menu.is_some() {
+                    return;
+                }
+                let anchor = this
+                    .online_library_anchor
+                    .get()
+                    .unwrap_or_else(|| window.mouse_position().x);
+                let generation = this.online_library_hover_generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(260))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.online_library_hover_generation == generation
+                            && this.online_library_menu.is_none()
+                        {
+                            this.open_online_library_menu(anchor, cx);
+                        }
+                    });
+                })
+                .detach();
+            }))
+            .child(tr!("在线文献库", "Online libraries"))
+    }
+
+    fn open_online_library_menu(&mut self, anchor: Pixels, cx: &mut Context<Self>) {
+        self.online_library_menu = Some(anchor);
+        self.online_library_hover_generation = self.online_library_hover_generation.wrapping_add(1);
+        self.columns_menu = None;
+        self.tag_menu = None;
+        self.tab_menu = None;
+        cx.notify();
+    }
+
+    fn close_online_library_menu(&mut self, cx: &mut Context<Self>) {
+        if self.online_library_menu.take().is_some() {
+            self.online_library_hover_generation =
+                self.online_library_hover_generation.wrapping_add(1);
+            cx.notify();
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -7518,22 +7649,6 @@ impl Render for OpenLiterature {
             root = root.child(self.render_tab_menu(cx));
         }
         if self.online_library_menu.is_some() {
-            // Dismiss the editor-style menu on any click outside it.
-            root = root.child(
-                div()
-                    .id("online-library-menu-backdrop")
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .bottom(px(0.))
-                    .bg(rgba(0x00000000))
-                    .occlude()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.online_library_menu = None;
-                        cx.notify();
-                    })),
-            );
             root = root.child(self.render_online_library_menu(cx));
         }
         if self.column_resize.is_some() {
@@ -7590,28 +7705,92 @@ impl OpenLiterature {
             .is_focused(window);
         let search_shortcut =
             self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
-        let ccfddl_active = self.active_tab.is_some_and(|id| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.id == id && tab.kind == PageKind::Ccfddl)
-        });
-        let coolpaper_active = self.active_tab.is_some_and(|id| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.id == id && tab.kind == PageKind::Coolpaper)
-        });
-        let huggingface_active = self.active_tab.is_some_and(|id| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.id == id && tab.kind == PageKind::HuggingFace)
-        });
-        let papers_with_code_active = self.active_tab.is_some_and(|id| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.id == id && tab.kind == PageKind::PapersWithCode)
-        });
-        let online_library_active =
-            coolpaper_active || huggingface_active || papers_with_code_active;
+        let menu_open = self.online_library_menu.is_some();
+        let overview_active = !menu_open
+            && self.active_tab.is_some_and(|id| {
+                self.tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.kind == PageKind::Library)
+            });
+        let graph_active = !menu_open
+            && self.active_tab.is_some_and(|id| {
+                self.tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.kind == PageKind::Graph)
+            });
+        let templates_active = !menu_open
+            && self.active_tab.is_some_and(|id| {
+                self.tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.kind == PageKind::Templates)
+            });
+        let prompts_active = !menu_open
+            && self.active_tab.is_some_and(|id| {
+                self.tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
+            });
+        let ccfddl_active = !menu_open
+            && self.active_tab.is_some_and(|id| {
+                self.tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.kind == PageKind::Ccfddl)
+            });
+        let online_active = menu_open
+            || self.active_tab.is_some_and(|id| {
+                self.tabs.iter().any(|tab| {
+                    tab.id == id
+                        && matches!(
+                            tab.kind,
+                            PageKind::Coolpaper | PageKind::HuggingFace | PageKind::PapersWithCode
+                        )
+                })
+            });
+        let menu_bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .mr(px(6.))
+            .child(self.menu_bar_button(
+                "open-overview",
+                tr!("总览", "Overview"),
+                overview_active,
+                cx,
+                |this, _, _, cx| {
+                    this.ensure_library_tab(cx);
+                },
+            ))
+            .child(self.menu_bar_button(
+                "open-graph",
+                tr!("关系图", "Graph"),
+                graph_active,
+                cx,
+                |this, _, _, cx| this.open_graph_tab(cx),
+            ))
+            .child(self.menu_bar_button(
+                "open-templates",
+                tr!("模板", "Templates"),
+                templates_active,
+                cx,
+                |this, _, _, cx| this.open_templates_tab(cx),
+            ))
+            .child(self.menu_bar_button(
+                "open-prompts",
+                tr!("提示词", "Prompts"),
+                prompts_active,
+                cx,
+                |this, _, _, cx| this.open_prompts_tab(cx),
+            ))
+            .child(self.menu_bar_button(
+                "open-ccfddl",
+                tr!("CCFDDL", "CCFDDL"),
+                ccfddl_active,
+                cx,
+                |this, _, window, cx| {
+                    this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
+                },
+            ))
+            .child(self.online_library_button(online_active, cx));
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -7637,116 +7816,7 @@ impl OpenLiterature {
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .mr(px(6.))
-                    .child(self.icon_button(
-                        "open-overview",
-                        "table",
-                        self.active_tab.is_some_and(|id| {
-                            self.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.kind == PageKind::Library)
-                        }),
-                        cx,
-                        |this, _, _, cx| {
-                            this.ensure_library_tab(cx);
-                        },
-                    ))
-                    .child(self.icon_button(
-                        "open-graph",
-                        "network",
-                        self.active_tab.is_some_and(|id| {
-                            self.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.kind == PageKind::Graph)
-                        }),
-                        cx,
-                        |this, _, _, cx| this.open_graph_tab(cx),
-                    ))
-                    .child(self.icon_button(
-                        "open-templates",
-                        "file-text",
-                        self.active_tab.is_some_and(|id| {
-                            self.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.kind == PageKind::Templates)
-                        }),
-                        cx,
-                        |this, _, _, cx| this.open_templates_tab(cx),
-                    ))
-                    .child(self.icon_button(
-                        "open-prompts",
-                        "sparkles",
-                        self.active_tab.is_some_and(|id| {
-                            self.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.kind == PageKind::Prompts)
-                        }),
-                        cx,
-                        |this, _, _, cx| this.open_prompts_tab(cx),
-                    ))
-                    .child(self.icon_button_with_tooltip(
-                        "open-ccfddl",
-                        "clock",
-                        tr!(
-                            "打开 ccfddl 会议截止日期",
-                            "Open ccfddl conference deadlines"
-                        ),
-                        ccfddl_active,
-                        cx,
-                        |this, _, window, cx| {
-                            this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id("open-online-library")
-                            .h(px(28.))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .bg(if online_library_active {
-                                rgb(theme::colors().active)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!("在线文献库", "Online libraries")))
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                this.online_library_menu = if this.online_library_menu.is_some() {
-                                    None
-                                } else {
-                                    Some(event.position())
-                                };
-                                this.columns_menu = None;
-                                this.tag_menu = None;
-                                this.tab_menu = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(if online_library_active {
-                                        theme::semibold()
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(rgb(if online_library_active {
-                                        theme::colors().text_strong
-                                    } else {
-                                        theme::colors().text
-                                    }))
-                                    .child(tr!("在线文献库", "Online libraries")),
-                            ),
-                    ),
-            )
+            .child(menu_bar)
             .child(
                 div()
                     .id("titlebar-drag-left")
@@ -8156,18 +8226,18 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    /// A text-only menu under the titlebar's 在线文献库 button, styled like an
-    /// editor menu rather than a context menu.
+    /// Text-only dropdown under the online-library label, styled like Zed's
+    /// context menus: elevated surface, compact text rows, no icons.
     fn render_online_library_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(position) = self.online_library_menu else {
+        let Some(anchor) = self.online_library_menu else {
             return div().into_any_element();
         };
         let mut panel = div()
             .id("online-library-menu")
             .occlude()
             .absolute()
-            .left(position.x - px(64.))
-            .top(position.y + px(14.))
+            .left(anchor)
+            .top(theme::TOP_BAR_H + px(2.))
             .w(px(224.))
             .flex()
             .flex_col()
@@ -8176,7 +8246,10 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(6.))
-            .shadow_lg();
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_online_library_menu(cx);
+            }));
         for (index, (kind, label)) in [
             (
                 WebPageKind::Coolpaper,
@@ -8197,16 +8270,16 @@ impl OpenLiterature {
             panel = panel.child(
                 div()
                     .id(ElementId::named_usize("online-library-item", index))
-                    .h(px(30.))
+                    .h(px(28.))
                     .mx(px(4.))
-                    .px(px(9.))
+                    .px(px(8.))
                     .flex()
                     .items_center()
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.online_library_menu = None;
+                        this.close_online_library_menu(cx);
                         this.open_web_page_tab(kind, window, cx);
                     }))
                     .child(
