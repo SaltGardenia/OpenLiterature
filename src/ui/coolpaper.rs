@@ -1,7 +1,7 @@
 //! The papers.cool workspace page and its import bridge.
 //!
 //! The page is the real site with a small script injected into every document.
-//! The script adds a `[导入]` action to each paper row and posts import
+//! The script adds a `[导入OpenLiterature]` action to each paper row and posts import
 //! requests back to the app. Metadata is fetched from the row's papers.cool
 //! page, whose Highwire `citation_*` tags cover both the arXiv and venue
 //! branches.

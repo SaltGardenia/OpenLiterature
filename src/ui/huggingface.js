@@ -132,7 +132,7 @@
       var button = document.createElement("button");
       button.type = "button";
       button.className = "openlit-import notranslate";
-      button.textContent = "[导入]";
+      button.textContent = "[导入OpenLiterature]";
       button.title = "导入到 OpenLiterature";
       button.setAttribute("data-paper-id", id);
       button.setAttribute("data-url", "https://arxiv.org/abs/" + id);
