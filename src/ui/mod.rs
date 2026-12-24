@@ -1,6 +1,7 @@
 pub mod bib_export;
 pub mod citation_graph;
 pub mod coolpaper;
+pub mod full_translate_page;
 pub mod graph_view;
 pub mod huggingface;
 pub mod library_stats;

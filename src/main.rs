@@ -11,6 +11,7 @@ mod data;
 mod i18n;
 mod net;
 mod pdf;
+mod pdf_full_translate;
 mod pdf_ocr;
 mod pdf_translate;
 mod sync;

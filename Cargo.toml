@@ -32,6 +32,7 @@ uuid = { version = "1", features = ["v4"] }
 ureq = { version = "3", features = ["json", "socks-proxy", "win-system-proxy"] }
 rust_xlsxwriter = "0.90"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+printpdf = { version = "0.7", default-features = false, features = ["embedded_images", "font_subsetting"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Embedded workspace pages use a WKWebView through GPUI's native view.

@@ -161,6 +161,48 @@ impl Default for TranslateConfig {
     }
 }
 
+/// Whole-document PDF translation preferences. The service is independent from
+/// selection translation and is also empty until the user explicitly chooses a
+/// provider/model or the free Google endpoint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FullTranslateConfig {
+    /// Empty, `agent` or `google`.
+    pub service: String,
+    pub provider_id: String,
+    pub model: String,
+    pub target_lang: String,
+    /// `side` (original and translation side by side) or `alternate`
+    /// (original page followed by translated page).
+    pub layout: String,
+    /// `both`, `bilingual` or `mono`.
+    pub output: String,
+    /// Keep reference pages in the original language.
+    pub skip_references: bool,
+    /// Open the bilingual result after a successful run.
+    pub auto_open: bool,
+    pub custom_prompt: String,
+    /// One `source=target` pair per line.
+    pub glossary: String,
+}
+
+impl Default for FullTranslateConfig {
+    fn default() -> Self {
+        Self {
+            service: String::new(),
+            provider_id: String::new(),
+            model: String::new(),
+            target_lang: "zh-CN".into(),
+            layout: "side".into(),
+            output: "both".into(),
+            skip_references: true,
+            auto_open: false,
+            custom_prompt: String::new(),
+            glossary: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -184,6 +226,7 @@ pub struct Config {
     pub shortcuts: ShortcutConfig,
     pub bibtex: BibtexConfig,
     pub translate: TranslateConfig,
+    pub full_translate: FullTranslateConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -829,6 +872,12 @@ pub fn save_bibtex(bibtex: &BibtexConfig) -> Result<()> {
 pub fn save_translate(translate: &TranslateConfig) -> Result<()> {
     let mut config = load();
     config.translate = translate.clone();
+    save(&config)
+}
+
+pub fn save_full_translate(translate: &FullTranslateConfig) -> Result<()> {
+    let mut config = load();
+    config.full_translate = translate.clone();
     save(&config)
 }
 
