@@ -10810,108 +10810,98 @@ impl OpenLiterature {
             .p(px(26.));
         let inner = div().w_full().max_w(px(900.)).flex().flex_col().gap_3();
 
-        let mut actions = div().flex().items_center().gap_1();
-        for (id, label, link) in [
-            ("open-paper-link", "Paper", paper_url),
-            ("open-code-link", "Code", code_url),
-            ("open-project-link", "Project", project_url),
-        ] {
-            if link.is_empty() {
-                continue;
-            }
-            actions = actions.child(
+        let colors = theme::colors();
+        // Each action gets its own icon and hue so the row reads at a glance.
+        let action_button =
+            |id: &'static str, label: &'static str, icon: &'static str, color: u32| {
                 div()
                     .id(id)
                     .h(px(26.))
                     .px(px(8.))
                     .flex()
                     .items_center()
+                    .gap_1()
                     .rounded_sm()
+                    .bg(rgba((color << 8) | 0x14))
                     .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .border_color(rgba((color << 8) | 0x45))
+                    .hover(move |style| style.bg(rgba((color << 8) | 0x24)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_url(link.clone(), cx);
-                    }))
+                    .child(ui::icon(icon, 12., color))
                     .child(
                         div()
                             .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().text))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(color))
                             .child(label),
-                    ),
-            );
+                    )
+            };
+        let mut actions = div().flex().flex_wrap().items_center().gap_1();
+        for (id, label, icon, color, link) in [
+            (
+                "open-paper-link",
+                "Paper",
+                "book-open",
+                colors.accent,
+                paper_url,
+            ),
+            ("open-code-link", "Code", "code", colors.purple, code_url),
+            (
+                "open-project-link",
+                "Project",
+                "globe",
+                colors.orange,
+                project_url,
+            ),
+        ] {
+            if link.is_empty() {
+                continue;
+            }
+            actions = actions.child(action_button(id, label, icon, color).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.open_url(link.clone(), cx);
+                },
+            )));
         }
         actions = actions
             .child(
-                div()
-                    .id("open-note-detail")
-                    .h(px(26.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::colors().panel_alt))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener({
-                        let note_path = note_path.clone();
-                        move |this, _, window, cx| {
-                            this.open_note_path(item_id, note_path.clone(), window, cx);
-                        }
-                    }))
-                    .child(ui::icon("file-text", 12., theme::colors().accent))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("笔记", "Notes")),
-                    ),
+                action_button(
+                    "open-note-detail",
+                    tr!("笔记", "Notes"),
+                    "file-text",
+                    colors.green,
+                )
+                .on_click(cx.listener({
+                    let note_path = note_path.clone();
+                    move |this, _, window, cx| {
+                        this.open_note_path(item_id, note_path.clone(), window, cx);
+                    }
+                })),
             )
             .child(
-                div()
-                    .id("open-item-folder")
-                    .h(px(26.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener({
-                        let folder = item.folder.clone();
-                        move |this, _, _, cx| {
-                            cx.open_with_system(&folder);
-                            this.set_status(tr!("已打开条目文件夹", "Opened item folder"), cx);
-                        }
-                    }))
-                    .child(ui::icon("folder-open", 12., theme::colors().muted))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("文件夹", "Folder")),
-                    ),
+                action_button(
+                    "open-item-folder",
+                    tr!("文件夹", "Folder"),
+                    "folder-open",
+                    colors.cyan,
+                )
+                .on_click(cx.listener({
+                    let folder = item.folder.clone();
+                    move |this, _, _, cx| {
+                        cx.open_with_system(&folder);
+                        this.set_status(tr!("已打开条目文件夹", "Opened item folder"), cx);
+                    }
+                })),
             )
             .child(
-                div()
-                    .id("copy-citation-detail")
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx)))
-                    .child(ui::icon("copy", 13., theme::colors().muted)),
+                action_button(
+                    "copy-citation-detail",
+                    tr!("复制引用", "Copy citation"),
+                    "copy",
+                    colors.yellow,
+                )
+                .tooltip(ui::tooltip(tr!("复制引用", "Copy citation")))
+                .on_click(cx.listener(|this, _, _, cx| this.copy_citation(cx))),
             );
 
         let authors = item.authors();
