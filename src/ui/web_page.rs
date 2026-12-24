@@ -99,6 +99,16 @@ impl WebPage {
     pub fn evaluate_script(&self, script: &str) {
         self.inner.evaluate_script(script);
     }
+
+    /// Navigates to the previous entry in the embedded page's history.
+    pub fn go_back(&self) {
+        self.evaluate_script("history.back()");
+    }
+
+    /// Navigates to the next entry in the embedded page's history.
+    pub fn go_forward(&self) {
+        self.evaluate_script("history.forward()");
+    }
 }
 
 #[cfg(target_os = "macos")]

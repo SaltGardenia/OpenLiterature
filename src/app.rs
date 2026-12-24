@@ -601,6 +601,15 @@ impl WebPageKind {
         }
     }
 
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "CCFDDL",
+            Self::Coolpaper => "CoolPaper",
+            Self::HuggingFace => "Hugging Face",
+            Self::PapersWithCode => "Papers with Code",
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Ccfddl => "ccfddl",
@@ -10114,6 +10123,50 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    fn render_web_page_toolbar(&self, kind: WebPageKind, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(theme::TAB_BAR_H)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(8.))
+            .bg(rgb(theme::colors().panel))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border))
+            .child(self.icon_button_with_tooltip(
+                ElementId::Name(format!("{}-page-back", kind.key()).into()),
+                "arrow-left",
+                tr!("后退", "Back"),
+                false,
+                cx,
+                move |this, _, _, cx| {
+                    if let Some(page) = this.web_page(kind) {
+                        page.go_back();
+                    }
+                },
+            ))
+            .child(self.icon_button_with_tooltip(
+                ElementId::Name(format!("{}-page-forward", kind.key()).into()),
+                "arrow-right",
+                tr!("前进", "Forward"),
+                false,
+                cx,
+                move |this, _, _, cx| {
+                    if let Some(page) = this.web_page(kind) {
+                        page.go_forward();
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .ml(px(4.))
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(kind.display_name()),
+            )
+    }
+
     fn render_web_page(
         &self,
         cx: &mut Context<Self>,
@@ -10131,7 +10184,10 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().bg));
 
         if let Some(web_page) = self.web_page(kind) {
-            return page.child(web_page.element(visible)).into_any_element();
+            return page
+                .child(self.render_web_page_toolbar(kind, cx))
+                .child(web_page.element(visible))
+                .into_any_element();
         }
 
         let (title, detail) = if ui::web_page::SUPPORTED {
