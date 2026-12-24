@@ -29,7 +29,7 @@ sha2 = "0.11"
 tempfile = "3"
 unicode-segmentation = "1.12"
 uuid = { version = "1", features = ["v4"] }
-ureq = { version = "3", features = ["json", "win-system-proxy"] }
+ureq = { version = "3", features = ["json", "socks-proxy", "win-system-proxy"] }
 rust_xlsxwriter = "0.90"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
@@ -40,6 +40,8 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSString",
+    "NSArray",
+    "NSProcessInfo",
     "NSURL",
     "NSURLRequest",
 ] }

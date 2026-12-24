@@ -311,6 +311,16 @@ fn run_git(root: &Path, token: &str, args: &[&str]) -> Result<Output> {
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
             .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
     }
+    if let Some(proxy) = crate::net::subprocess_proxy_url() {
+        command
+            .env("HTTP_PROXY", &proxy)
+            .env("HTTPS_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("https_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .env("no_proxy", "localhost,127.0.0.1");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -87,7 +87,7 @@ fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(600)))
         .http_status_as_error(false)
-        .proxy(crate::net::proxy_from_env())
+        .proxy(crate::net::agent_proxy())
         .user_agent("OpenLiterature/0.1 (literature agent)")
         .build();
     ureq::Agent::new_with_config(config)

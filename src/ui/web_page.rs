@@ -76,9 +76,10 @@ impl WebPage {
         cx: &mut gpui::App,
         url: &str,
         script: Option<&str>,
+        proxy: Option<crate::net::ProxySpec>,
     ) -> anyhow::Result<Self> {
         let (sender, messages) = async_channel::unbounded();
-        let inner = platform::EmbeddedPage::new(window, cx, url, script, sender)?;
+        let inner = platform::EmbeddedPage::new(window, cx, url, script, sender, proxy)?;
         Ok(Self { inner, messages })
     }
 
@@ -121,10 +122,13 @@ mod platform {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
-    use objc2_foundation::{NSRect, NSString, NSURL, NSURLRequest};
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use objc2_foundation::{
+        NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL, NSURLRequest,
+    };
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr::NonNull;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     pub const SUPPORTED: bool = true;
 
@@ -140,12 +144,13 @@ mod platform {
             url: &str,
             script: Option<&str>,
             messages: async_channel::Sender<String>,
+            proxy: Option<crate::net::ProxySpec>,
         ) -> anyhow::Result<Self> {
             let _mtm =
                 MainThreadMarker::new().context("WKWebView must be created on the main thread")?;
             // SAFETY: The web view is created on the main thread and is not in
             // another view hierarchy.
-            let web_view = unsafe { create_webview(script, messages) };
+            let web_view = unsafe { create_webview(script, messages, proxy.as_ref()) };
             let url = NSString::from_str(url);
             let url = NSURL::URLWithString(&url).ok_or_else(|| anyhow!("invalid web page URL"))?;
             let request = NSURLRequest::requestWithURL(&url);
@@ -185,9 +190,13 @@ mod platform {
     unsafe fn create_webview(
         script: Option<&str>,
         messages: async_channel::Sender<String>,
+        proxy: Option<&crate::net::ProxySpec>,
     ) -> Retained<AnyObject> {
         let configuration: Retained<AnyObject> =
             unsafe { msg_send![class!(WKWebViewConfiguration), new] };
+        // SAFETY: The configuration is live and has not been attached to a web
+        // view yet, so its default data store can still be changed.
+        unsafe { apply_webview_proxy(&configuration, proxy) };
         let controller: Retained<AnyObject> =
             unsafe { msg_send![&*configuration, userContentController] };
         if let Some(script) = script {
@@ -221,6 +230,135 @@ mod platform {
                 initWithFrame: NSRect::ZERO,
                 configuration: &*configuration
             ]
+        }
+    }
+
+    type NwEndpointCreateHost =
+        unsafe extern "C" fn(host: *const c_char, port: *const c_char) -> *mut AnyObject;
+    type NwProxyCreateSocks5 = unsafe extern "C" fn(endpoint: *mut AnyObject) -> *mut AnyObject;
+    type NwProxyCreateHttpConnect =
+        unsafe extern "C" fn(endpoint: *mut AnyObject, tls: *mut AnyObject) -> *mut AnyObject;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: c_int = 0x1;
+
+    /// WKWebsiteDataStore keeps its proxy settings for the whole process, so a
+    /// page created after the user disables proxying must clear the previous
+    /// configuration explicitly.
+    static WEBVIEW_PROXY_APPLIED: AtomicBool = AtomicBool::new(false);
+
+    fn supports_webview_proxy() -> bool {
+        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+            majorVersion: 14,
+            minorVersion: 0,
+            patchVersion: 0,
+        })
+    }
+
+    unsafe fn network_function(name: &CStr) -> Option<*mut c_void> {
+        static HANDLE: OnceLock<usize> = OnceLock::new();
+        let handle = *HANDLE.get_or_init(|| {
+            // SAFETY: The path is a NUL-terminated literal and dlopen only
+            // loads the system framework.
+            unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/Network.framework/Network".as_ptr(),
+                    RTLD_LAZY,
+                ) as usize
+            }
+        });
+        if handle == 0 {
+            return None;
+        }
+        // SAFETY: The handle came from dlopen and the name is NUL-terminated.
+        let symbol = unsafe { dlsym(handle as *mut c_void, name.as_ptr()) };
+        (!symbol.is_null()).then_some(symbol)
+    }
+
+    unsafe fn apply_webview_proxy(
+        configuration: &AnyObject,
+        proxy: Option<&crate::net::ProxySpec>,
+    ) {
+        if !supports_webview_proxy() {
+            return;
+        }
+        let Some(proxy) = proxy else {
+            if !WEBVIEW_PROXY_APPLIED.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            // SAFETY: The data store is live during the KVC call. Setting the
+            // key to nil restores the process default (system proxy).
+            unsafe {
+                let data_store: Retained<AnyObject> = msg_send![configuration, websiteDataStore];
+                let key = ns_string("proxyConfigurations");
+                let _: () = msg_send![
+                    &*data_store,
+                    setValue: std::ptr::null_mut::<AnyObject>(),
+                    forKey: &*key
+                ];
+            }
+            return;
+        };
+        let Some(endpoint_create) = (unsafe { network_function(c"nw_endpoint_create_host") })
+        else {
+            return;
+        };
+        // SAFETY: The symbol is the documented C function of this signature.
+        let endpoint_create: NwEndpointCreateHost = unsafe { std::mem::transmute(endpoint_create) };
+        let Ok(host) = CString::new(proxy.host.as_str()) else {
+            return;
+        };
+        let Ok(port) = CString::new(proxy.port.to_string()) else {
+            return;
+        };
+        // SAFETY: Both strings are NUL-terminated and live through the call.
+        let endpoint = unsafe { endpoint_create(host.as_ptr(), port.as_ptr()) };
+        if endpoint.is_null() {
+            return;
+        }
+        let proxy_config = match proxy.protocol {
+            crate::net::ProxyProtocol::Http => {
+                let Some(create) =
+                    (unsafe { network_function(c"nw_proxy_config_create_http_connect") })
+                else {
+                    drop(unsafe { Retained::from_raw(endpoint) });
+                    return;
+                };
+                // SAFETY: Same signature as the Network framework function;
+                // the TLS options argument is optional.
+                let create: NwProxyCreateHttpConnect = unsafe { std::mem::transmute(create) };
+                unsafe { create(endpoint, std::ptr::null_mut()) }
+            }
+            crate::net::ProxyProtocol::Socks5 => {
+                let Some(create) = (unsafe { network_function(c"nw_proxy_config_create_socksv5") })
+                else {
+                    drop(unsafe { Retained::from_raw(endpoint) });
+                    return;
+                };
+                // SAFETY: Same signature as the Network framework function.
+                let create: NwProxyCreateSocks5 = unsafe { std::mem::transmute(create) };
+                unsafe { create(endpoint) }
+            }
+        };
+        // `nw_*` create functions return +1 objects.
+        drop(unsafe { Retained::from_raw(endpoint) });
+        if proxy_config.is_null() {
+            return;
+        }
+        // SAFETY: The configuration and proxy object are live, and NSArray
+        // retains the proxy configuration for the data store's lifetime.
+        unsafe {
+            let array: Retained<AnyObject> =
+                msg_send![class!(NSArray), arrayWithObject: proxy_config];
+            let data_store: Retained<AnyObject> = msg_send![configuration, websiteDataStore];
+            let key = ns_string("proxyConfigurations");
+            let _: () = msg_send![&*data_store, setValue: &*array, forKey: &*key];
+            drop(Retained::from_raw(proxy_config));
+            WEBVIEW_PROXY_APPLIED.store(true, Ordering::SeqCst);
         }
     }
 
@@ -353,11 +491,22 @@ mod platform {
             url: &str,
             script: Option<&str>,
             messages: async_channel::Sender<String>,
+            proxy: Option<crate::net::ProxySpec>,
         ) -> Result<Self> {
             let mut builder = wry::WebViewBuilder::new()
                 .with_url(url)
                 .with_visible(false)
                 .with_focused(false);
+            if let Some(proxy) = proxy {
+                let endpoint = wry::ProxyEndpoint {
+                    host: proxy.host,
+                    port: proxy.port.to_string(),
+                };
+                builder = builder.with_proxy_config(match proxy.protocol {
+                    crate::net::ProxyProtocol::Http => wry::ProxyConfig::Http(endpoint),
+                    crate::net::ProxyProtocol::Socks5 => wry::ProxyConfig::Socks5(endpoint),
+                });
+            }
             if let Some(script) = script {
                 // WebView2 runs initialization scripts as soon as a document is
                 // created, before `<html>`, `<head>` and `<body>` exist. Page
@@ -430,6 +579,7 @@ mod platform {
             _url: &str,
             _script: Option<&str>,
             _messages: async_channel::Sender<String>,
+            _proxy: Option<crate::net::ProxySpec>,
         ) -> Result<Self> {
             Err(anyhow!(
                 "embedded web pages are not supported on this platform"

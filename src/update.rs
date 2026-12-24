@@ -152,9 +152,9 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .timeout_connect(Some(Duration::from_secs(10)))
-            // Honour HTTPS_PROXY/HTTP_PROXY, but do not let a stale Windows
-            // system proxy stall the updater before it can reach GitHub.
-            .proxy(ureq::Proxy::try_from_env())
+            // The updater always follows the configured proxy; only fall back
+            // to environment variables when none is configured.
+            .proxy(crate::net::update_proxy())
             .http_status_as_error(false)
             .user_agent("OpenLiterature-Updater")
             .build(),
@@ -287,7 +287,7 @@ fn latest_tag_from_web() -> Result<Option<String>, String> {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .timeout_connect(Some(Duration::from_secs(10)))
-            .proxy(ureq::Proxy::try_from_env())
+            .proxy(crate::net::update_proxy())
             .http_status_as_error(false)
             .max_redirects(0)
             .user_agent("OpenLiterature-Updater")

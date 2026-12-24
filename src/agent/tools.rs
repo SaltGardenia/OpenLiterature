@@ -914,7 +914,7 @@ fn web_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
-        .proxy(crate::net::proxy_from_env())
+        .proxy(crate::net::agent_proxy())
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)

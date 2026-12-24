@@ -474,7 +474,7 @@ fn http_agent() -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(300)))
         .timeout_connect(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
-        .proxy(crate::net::proxy_from_env())
+        .proxy(crate::net::app_proxy())
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)
