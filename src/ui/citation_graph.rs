@@ -1576,22 +1576,22 @@ impl CitationGraphPage {
                         ),
                 );
         }
-        if let SyncState::Ready { message } = &self.sync {
+        if let Some(notice) = &self.notice {
             return div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .p(px(8.))
+                .p(px(9.))
                 .rounded(px(7.))
                 .bg(rgb(theme::colors().panel))
                 .border_1()
                 .border_color(rgb(theme::colors().border_soft))
-                .child(ui::icon("check", 10., theme::colors().green))
+                .child(ui::icon("check", 11., theme::colors().green))
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(px(9.))
                         .text_color(rgb(theme::colors().muted))
-                        .child(message.clone()),
+                        .child(notice.clone()),
                 );
         }
         if let Some(error) = self.sync_error() {
@@ -1636,22 +1636,22 @@ impl CitationGraphPage {
                         ),
                 );
         }
-        if let Some(notice) = &self.notice {
+        if let SyncState::Ready { message } = &self.sync {
             return div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .p(px(9.))
+                .p(px(8.))
                 .rounded(px(7.))
                 .bg(rgb(theme::colors().panel))
                 .border_1()
                 .border_color(rgb(theme::colors().border_soft))
-                .child(ui::icon("check", 11., theme::colors().green))
+                .child(ui::icon("check", 10., theme::colors().green))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(px(8.5))
                         .text_color(rgb(theme::colors().muted))
-                        .child(notice.clone()),
+                        .child(message.clone()),
                 );
         }
         div()
