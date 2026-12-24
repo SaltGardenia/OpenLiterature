@@ -1421,7 +1421,7 @@ const CORE_COLUMNS: &[ColumnDef] = &[
         key: "tags",
         zh: "标签",
         en: "Tags",
-        width: 110.0,
+        width: 170.0,
         visible: true,
     },
     ColumnDef {
@@ -10626,6 +10626,49 @@ impl OpenLiterature {
                                     } else {
                                         div().into_any_element()
                                     })
+                            } else if key == "tags" {
+                                let mut tags = div()
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px(px(10.))
+                                    .overflow_hidden();
+                                for (tag_index, tag) in item.tags.iter().enumerate() {
+                                    let tag_name = tag.clone();
+                                    let tag_color = this.tag_color_for(tag);
+                                    tags = tags.child(
+                                        ui::tag_chip(tag, tag_color)
+                                            .id(ElementId::Name(
+                                                format!("overview-tag-{index}-{tag_index}").into(),
+                                            ))
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.border_color(rgb(theme::colors().accent))
+                                            })
+                                            .tooltip(ui::tooltip(tr!(
+                                                "按此标签筛选",
+                                                "Filter by this tag"
+                                            )))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.apply_tag_filter(tag_name.clone(), cx);
+                                            })),
+                                    );
+                                }
+                                if item.tags.is_empty() {
+                                    tags = tags.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child("—"),
+                                    );
+                                }
+                                tags
                             } else {
                                 let (text, color, mono) = this.column_cell(item, key, selected);
                                 let empty = text.trim().is_empty();
