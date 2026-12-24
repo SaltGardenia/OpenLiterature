@@ -706,6 +706,8 @@ impl TopMenu {
                 TopMenuAction::CitationGraph,
             ],
             Self::Tools => &[
+                TopMenuAction::Templates,
+                TopMenuAction::Ccfddl,
                 TopMenuAction::ExportBib,
                 TopMenuAction::Translate,
                 TopMenuAction::FullTranslate,
@@ -730,6 +732,8 @@ enum TopMenuAction {
     LibraryStats,
     Graph,
     CitationGraph,
+    Templates,
+    Ccfddl,
     ExportBib,
     Translate,
     FullTranslate,
@@ -748,6 +752,8 @@ impl TopMenuAction {
             Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
+            Self::Templates => tr!("模板", "Templates"),
+            Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
             Self::FullTranslate => tr!("全篇翻译", "Whole-document translation"),
@@ -8355,7 +8361,13 @@ impl OpenLiterature {
             ),
             TopMenu::Tools => matches!(
                 kind,
-                Some(PageKind::BibExport | PageKind::Translate | PageKind::FullTranslate)
+                Some(
+                    PageKind::Templates
+                        | PageKind::Ccfddl
+                        | PageKind::BibExport
+                        | PageKind::Translate
+                        | PageKind::FullTranslate
+                )
             ),
             TopMenu::Agent => matches!(
                 kind,
@@ -8397,6 +8409,8 @@ impl OpenLiterature {
             TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
+            TopMenuAction::Templates => self.open_templates_tab(cx),
+            TopMenuAction::Ccfddl => self.open_web_page_tab(WebPageKind::Ccfddl, window, cx),
             TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
             TopMenuAction::Translate => self.open_translate_tab(cx),
             TopMenuAction::FullTranslate => self.open_full_translate_tab(cx),
@@ -8764,8 +8778,6 @@ impl OpenLiterature {
         let idle_menu = self.open_top_menu.is_none();
         let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
         let overview_active = page_is(&PageKind::Library);
-        let templates_active = page_is(&PageKind::Templates);
-        let ccfddl_active = page_is(&PageKind::Ccfddl);
         let settings_active = page_is(&PageKind::Settings);
         let menu_bar = div()
             .flex()
@@ -8783,25 +8795,9 @@ impl OpenLiterature {
                 },
             ))
             .child(self.top_menu_button(TopMenu::View, cx))
-            .child(self.menu_bar_button(
-                "open-templates",
-                tr!("模板", "Templates"),
-                templates_active,
-                cx,
-                |this, _, _, cx| this.open_templates_tab(cx),
-            ))
-            .child(self.top_menu_button(TopMenu::Agent, cx))
-            .child(self.menu_bar_button(
-                "open-ccfddl",
-                tr!("CCFDDL", "CCFDDL"),
-                ccfddl_active,
-                cx,
-                |this, _, window, cx| {
-                    this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
-                },
-            ))
-            .child(self.top_menu_button(TopMenu::Online, cx))
             .child(self.top_menu_button(TopMenu::Tools, cx))
+            .child(self.top_menu_button(TopMenu::Agent, cx))
+            .child(self.top_menu_button(TopMenu::Online, cx))
             .child(self.menu_bar_button(
                 "open-settings",
                 tr!("设置", "Settings"),
@@ -8850,9 +8846,13 @@ impl OpenLiterature {
                     }),
             )
             .child(
+                // Pin the search field to the right edge on macOS. Windows and
+                // Linux append minimize/maximize/close after this child, so the
+                // field naturally sits just left of the caption buttons there.
                 div()
                     .w(px(410.))
                     .h(px(30.))
+                    .mr(px(8.))
                     .on_children_prepainted({
                         let cell = self.search_anchor.clone();
                         move |bounds, _, _| {
@@ -8891,16 +8891,6 @@ impl OpenLiterature {
                             .child(self.search_input.clone()),
                     )
                     .child(ui::keycap(&search_shortcut)),
-            )
-            .child(
-                div()
-                    .id("titlebar-drag-right")
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .when(cfg!(target_os = "macos"), |this| {
-                        this.on_double_click(|_, window, _| window.zoom_window())
-                    }),
             )
             .child(div().flex().items_center().gap_1().pr(px(8.)).when(
                 update::badge_visible(self.update.phase, self.update_installed_notice.as_deref()),
@@ -18600,6 +18590,20 @@ fn format_count(count: usize) -> String {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+
+    #[test]
+    fn tools_menu_contains_templates_and_ccfddl() {
+        assert_eq!(
+            TopMenu::Tools.actions(),
+            &[
+                TopMenuAction::Templates,
+                TopMenuAction::Ccfddl,
+                TopMenuAction::ExportBib,
+                TopMenuAction::Translate,
+                TopMenuAction::FullTranslate,
+            ]
+        );
+    }
 
     #[test]
     fn translation_label_shows_queue_position_and_progress() {
