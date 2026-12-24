@@ -678,7 +678,7 @@ pub fn import_pdf_data(root: &Path, data: &[u8], title: &str) -> Result<ImportSu
 fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
-        .proxy(crate::net::proxy_from_env())
+        .proxy(crate::net::app_proxy())
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)

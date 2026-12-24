@@ -29,7 +29,7 @@ use crate::{
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
     i18n::{self, item_type_label, tr},
-    pdf_translate, theme,
+    net, pdf_translate, theme,
     ui::{
         self,
         graph_view::{GraphEvent, GraphView},
@@ -670,6 +670,7 @@ enum SettingsSection {
     Appearance,
     Library,
     Sync,
+    Network,
     Models,
     Skills,
     Mcp,
@@ -677,12 +678,13 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::General,
         Self::Shortcuts,
         Self::Appearance,
         Self::Library,
         Self::Sync,
+        Self::Network,
         Self::Models,
         Self::Skills,
         Self::Mcp,
@@ -696,6 +698,7 @@ impl SettingsSection {
             Self::Appearance => tr!("外观", "Appearance"),
             Self::Library => tr!("书库", "Library"),
             Self::Sync => tr!("同步", "Sync"),
+            Self::Network => tr!("网络", "Network"),
             Self::Models => tr!("模型", "Models"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => tr!("MCP", "MCP"),
@@ -710,6 +713,7 @@ impl SettingsSection {
             Self::Appearance => "sun",
             Self::Library => "library",
             Self::Sync => "refresh",
+            Self::Network => "globe",
             Self::Models => "sparkles",
             Self::Skills => "book-open",
             Self::Mcp => "network",
@@ -1560,6 +1564,10 @@ struct OpenLiterature {
     sync_last_success: Option<u64>,
     sync_last_attempt: u64,
     sync_generation: u64,
+    network: net::NetworkConfig,
+    network_proxy_input: Entity<TextInput>,
+    /// Success or error text shown under the proxy form.
+    network_message: Option<(bool, String)>,
     ui: config::UiConfig,
     /// Template copied into the note of every item created from now on.
     default_template: Option<PathBuf>,
@@ -1847,6 +1855,7 @@ impl OpenLiterature {
         let ui = initial_config.ui.clone();
         let shortcuts = initial_config.shortcuts.clone();
         let sync_config = initial_config.sync.clone();
+        let network = net::load();
         theme::apply_ui_config(&ui);
         ensure_default_templates(&library_root);
         let default_template =
@@ -1899,6 +1908,8 @@ impl OpenLiterature {
             input.set_masked(true, cx);
             input
         });
+        let network_proxy_input = cx
+            .new(|cx| TextInput::with_content("http://127.0.0.1:7897", network.proxy.clone(), cx));
         let selected_meta = selected.and_then(|id| {
             loaded
                 .library
@@ -2127,6 +2138,9 @@ impl OpenLiterature {
             sync_last_success: None,
             sync_last_attempt: 0,
             sync_generation: 0,
+            network,
+            network_proxy_input,
+            network_message: None,
             ui,
             default_template,
             pending_graph_note: None,
@@ -2412,7 +2426,7 @@ impl OpenLiterature {
             WebPageKind::HuggingFace => Some(ui::huggingface::SCRIPT),
             WebPageKind::PapersWithCode => Some(ui::papers_with_code::SCRIPT),
         };
-        match WebPage::new(window, cx, kind.url(), script) {
+        match WebPage::new(window, cx, kind.url(), script, net::web_proxy()) {
             Ok(page) => {
                 let messages = page.messages();
                 match kind {
@@ -3586,6 +3600,230 @@ impl OpenLiterature {
             .to_string(),
         );
         cx.notify();
+    }
+
+    fn network_input_config(&self, cx: &App) -> net::NetworkConfig {
+        let mut config = self.network.clone();
+        config.proxy = self
+            .network_proxy_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        config
+    }
+
+    fn save_network_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.network_input_config(cx);
+        if config.proxy.is_empty() {
+            config.enabled = false;
+        } else if let Err(error) = net::parse_proxy(&config.proxy) {
+            self.network_message = Some((false, error));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = net::save(&config) {
+            self.network_message = Some((false, format!("保存失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.network = config;
+        self.network_message = Some((
+            true,
+            tr!("代理设置已保存", "Proxy settings saved").to_string(),
+        ));
+        self.refresh_web_pages(window, cx);
+        cx.notify();
+    }
+
+    fn set_network_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.network_input_config(cx);
+        if enabled {
+            if config.proxy.is_empty() {
+                self.network_message = Some((
+                    false,
+                    tr!("请先填写代理地址。", "Enter a proxy address first.").to_string(),
+                ));
+                cx.notify();
+                return;
+            }
+            if let Err(error) = net::parse_proxy(&config.proxy) {
+                self.network_message = Some((false, error));
+                cx.notify();
+                return;
+            }
+        }
+        config.enabled = enabled;
+        if let Err(error) = net::save(&config) {
+            self.network_message = Some((false, format!("保存失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.network = config;
+        self.network_message = Some((
+            true,
+            if enabled {
+                tr!(
+                    "代理已启用；各请求类别按下方分流按钮执行。",
+                    "Proxy enabled; traffic follows the routing switches below."
+                )
+            } else {
+                tr!(
+                    "代理已关闭；所有请求恢复直连。",
+                    "Proxy disabled; all requests go direct."
+                )
+            }
+            .to_string(),
+        ));
+        self.refresh_web_pages(window, cx);
+        cx.notify();
+    }
+
+    fn set_app_proxy_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut config = self.network_input_config(cx);
+        config.app_use_proxy = enabled;
+        if let Err(error) = net::save(&config) {
+            self.network_message = Some((false, format!("保存失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.network = config;
+        self.network_message = Some((
+            true,
+            if enabled {
+                tr!(
+                    "浏览器页面、网页导入、PDF 下载、同步与翻译将走代理。",
+                    "Pages, web imports, PDF downloads, sync and translation will use the proxy."
+                )
+            } else {
+                tr!(
+                    "浏览器页面与下载将保持直连。",
+                    "Pages and downloads stay direct."
+                )
+            }
+            .to_string(),
+        ));
+        self.refresh_web_pages(window, cx);
+        cx.notify();
+    }
+
+    fn set_agent_proxy_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut config = self.network_input_config(cx);
+        config.agent_use_proxy = enabled;
+        if let Err(error) = net::save(&config) {
+            self.network_message = Some((false, format!("保存失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.network = config;
+        self.network_message = Some((
+            true,
+            if enabled {
+                tr!(
+                    "Agent 的模型、MCP 与工具请求将走代理。",
+                    "Agent model, MCP and tool requests will use the proxy."
+                )
+            } else {
+                tr!(
+                    "Agent 的请求将保持直连，不受代理影响。",
+                    "Agent requests stay direct and bypass the proxy."
+                )
+            }
+            .to_string(),
+        ));
+        cx.notify();
+    }
+
+    fn set_update_proxy_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut config = self.network_input_config(cx);
+        config.update_use_proxy = enabled;
+        if let Err(error) = net::save(&config) {
+            self.network_message = Some((false, format!("保存失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.network = config;
+        self.network_message = Some((
+            true,
+            if enabled {
+                tr!(
+                    "软件更新检查与安装包下载将走代理。",
+                    "Update checks and installer downloads will use the proxy."
+                )
+            } else {
+                tr!("软件更新将保持直连。", "Software updates stay direct.")
+            }
+            .to_string(),
+        ));
+        cx.notify();
+    }
+
+    fn import_clash_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match net::import_from_clash() {
+            Ok(found) => {
+                self.network_proxy_input.update(cx, |input, cx| {
+                    input.replace_content(found.proxy.clone(), cx)
+                });
+                let mut config = self.network.clone();
+                config.proxy = found.proxy;
+                config.enabled = true;
+                if let Err(error) = net::save(&config) {
+                    self.network_message = Some((false, format!("保存失败：{error:#}")));
+                    cx.notify();
+                    return;
+                }
+                self.network = config;
+                let source = found
+                    .source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| found.source.display().to_string());
+                let message = if i18n::is_zh() {
+                    format!("已从 Clash 导入 {}（{}）", self.network.proxy, source)
+                } else {
+                    format!("Imported {} from Clash ({})", self.network.proxy, source)
+                };
+                self.network_message = Some((true, message));
+                self.refresh_web_pages(window, cx);
+            }
+            Err(error) => self.network_message = Some((false, error)),
+        }
+        cx.notify();
+    }
+
+    /// Recreate embedded pages because their proxy is fixed when the native
+    /// web view is constructed. Tabs that are not open are created lazily with
+    /// the new settings anyway.
+    fn refresh_web_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ccfddl_page = None;
+        self.ccfddl_error = None;
+        self.coolpaper_page = None;
+        self.coolpaper_error = None;
+        self.huggingface_page = None;
+        self.huggingface_error = None;
+        self.papers_with_code_page = None;
+        self.papers_with_code_error = None;
+        for kind in [
+            WebPageKind::Ccfddl,
+            WebPageKind::Coolpaper,
+            WebPageKind::HuggingFace,
+            WebPageKind::PapersWithCode,
+        ] {
+            let page_kind = match kind {
+                WebPageKind::Ccfddl => PageKind::Ccfddl,
+                WebPageKind::Coolpaper => PageKind::Coolpaper,
+                WebPageKind::HuggingFace => PageKind::HuggingFace,
+                WebPageKind::PapersWithCode => PageKind::PapersWithCode,
+            };
+            if self.tabs.iter().any(|tab| tab.kind == page_kind) {
+                self.create_web_page(kind, window, cx);
+            }
+        }
     }
 
     fn start_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -15335,6 +15573,286 @@ impl OpenLiterature {
                         "同步以整个书库文件夹为单位；同一时间只应在一台设备上编辑。多台设备同时改动同一份数据库时，同步会停止并提示冲突，不会静默覆盖。",
                         "Sync covers the whole library folder. Edit on one device at a time. If two devices change the same database concurrently, sync stops and reports the conflict instead of overwriting silently."
                     )
+                    .to_string()));
+            }
+            SettingsSection::Network => {
+                let enabled = self.network.enabled;
+                let app_use_proxy = self.network.app_use_proxy;
+                let agent_use_proxy = self.network.agent_use_proxy;
+                let update_use_proxy = self.network.update_use_proxy;
+                let notice = self.network_message.clone();
+                let input_box = |element: gpui::Div| {
+                    element
+                        .h(px(34.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::colors().bg))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                };
+                let button = |id: &'static str, label: &'static str, primary: bool| {
+                    div()
+                        .id(id)
+                        .h(px(34.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(rgb(if primary {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().panel_alt
+                        }))
+                        .border_1()
+                        .border_color(rgb(if primary {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(if primary {
+                                    theme::colors().bg
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(label),
+                        )
+                };
+                let switch = |on: bool| {
+                    div()
+                        .w(px(36.))
+                        .h(px(20.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(if on {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .mt(px(3.))
+                                .ml(px(if on { 19. } else { 3. }))
+                                .size(px(14.))
+                                .rounded_full()
+                                .bg(rgb(theme::colors().bg)),
+                        )
+                };
+                let toggle_row =
+                    |id: &'static str, title: &'static str, detail: String, on: bool| {
+                        div()
+                            .id(id)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(title),
+                                    )
+                                    .child(hint(detail)),
+                            )
+                            .child(switch(on))
+                    };
+
+                content = content
+                    .child(heading(
+                        tr!("网络", "Network"),
+                        tr!(
+                            "为网页、导入和更新配置代理，并决定 Agent 请求是否跟随。",
+                            "Configure a proxy for pages, imports and updates, and choose whether Agent requests follow it."
+                        ),
+                    ))
+                    .child(ui::section_label(tr!("代理服务器", "PROXY SERVER")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon("globe", 14., theme::colors().muted))
+                            .child(
+                                input_box(div())
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.save_network_proxy(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "escape" => {
+                                                    this.close_settings(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .child(self.network_proxy_input.clone()),
+                            )
+                            .child(
+                                button("network-save", tr!("保存", "Save"), true).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_network_proxy(window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button(
+                                    "network-clash",
+                                    tr!("从 Clash 导入", "Import from Clash"),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_clash_proxy(window, cx);
+                                })),
+                            ),
+                    )
+                    .child(hint(tr!(
+                        "支持 http:// 与 socks5:// 地址，例如 http://127.0.0.1:7897。导入只读取 Clash 的本地端口，不会复制订阅或节点密码。",
+                        "Supports http:// and socks5:// addresses, for example http://127.0.0.1:7897. Import only reads local Clash ports, never subscriptions or proxy passwords."
+                    )
+                    .to_string()))
+                    .when_some(notice, |element, (ok, text)| {
+                        element.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::colors().panel_alt))
+                                .border_1()
+                                .border_color(rgb(theme::colors().border))
+                                .p(px(8.))
+                                .child(ui::icon(
+                                    if ok { "check" } else { "info" },
+                                    13.,
+                                    if ok {
+                                        theme::colors().green
+                                    } else {
+                                        theme::colors().red
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(9.5))
+                                        .line_height(px(15.))
+                                        .text_color(rgb(if ok {
+                                            theme::colors().text
+                                        } else {
+                                            theme::colors().red
+                                        }))
+                                        .child(text),
+                                ),
+                        )
+                    })
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("代理开关", "PROXY SWITCH")))
+                    .child(
+                        toggle_row(
+                            "network-enabled",
+                            tr!("使用代理", "Use proxy"),
+                            tr!(
+                                "代理总开关；关闭后下方所有请求都恢复直连。",
+                                "Master switch; turning it off makes every request go direct."
+                            )
+                            .to_string(),
+                            enabled,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_network_enabled(!enabled, window, cx);
+                        })),
+                    )
+                    .child(ui::divider())
+                    .child(ui::section_label(tr!("请求分流", "TRAFFIC ROUTING")))
+                    .child(
+                        toggle_row(
+                            "network-app",
+                            tr!("浏览器页面与下载", "Pages and downloads"),
+                            tr!(
+                                "内嵌网页、网页导入、PDF 下载、GitHub 同步与 PDF 翻译。默认开启。",
+                                "Embedded pages, web imports, PDF downloads, GitHub sync and PDF translation. On by default."
+                            )
+                            .to_string(),
+                            app_use_proxy,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_app_proxy_enabled(!app_use_proxy, window, cx);
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "network-agent",
+                            tr!("Agent 请求", "Agent requests"),
+                            tr!(
+                                "模型 API、MCP 与 Agent 工具的网络请求。默认关闭。",
+                                "Model API, MCP and Agent tool requests. Off by default."
+                            )
+                            .to_string(),
+                            agent_use_proxy,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_agent_proxy_enabled(!agent_use_proxy, cx);
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "network-update",
+                            tr!("软件更新", "Software updates"),
+                            tr!(
+                                "检查新版本与下载安装包。默认开启。",
+                                "Release checks and installer downloads. On by default."
+                            )
+                            .to_string(),
+                            update_use_proxy,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_update_proxy_enabled(!update_use_proxy, cx);
+                        })),
+                    )
+                    .child(ui::divider())
+                    .child(hint(tr!(
+                        "代理地址与分流开关只保存在本机应用配置目录，不会写入书库，也不会随 GitHub 同步上传。",
+                        "The proxy address and routing switches stay in the local app config directory; they are never written to the library or synced to GitHub."
+                    )
+                    .to_string()))
+                    .child(ui::divider())
+                    .child(hint({
+                        #[cfg(target_os = "macos")]
+                        {
+                            tr!(
+                                "内嵌网页代理需要 macOS 14 及以上；更早的系统会继续使用系统代理。",
+                                "Embedded page proxying requires macOS 14 or newer; older systems keep using the system proxy."
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            tr!(
+                                "代理设置会立即应用到新打开的网页；已打开的网页会自动重建。",
+                                "Proxy changes apply immediately; open pages are recreated."
+                            )
+                        }
+                    }
                     .to_string()));
             }
             SettingsSection::Models => {
