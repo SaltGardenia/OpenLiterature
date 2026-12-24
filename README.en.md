@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="img/icon-256.png" width="88" alt="OpenLiterature icon">
+  <img src="img/readme-cover-en.png" alt="OpenLiterature: Literature management, in one sentence." width="100%">
 </p>
-
-<h1 align="center">OpenLiterature</h1>
 
 <p align="center">
   <a href="https://github.com/SaltGardenia/OpenLiterature/releases/latest"><img src="img/badge-windows.svg" height="28" alt="Download for Windows"></a>
