@@ -9,16 +9,17 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="img/badge-license.svg" height="28" alt="License: Apache-2.0"></a>
-  <img src="img/badge-rust.svg" height="28" alt="Built with Rust 2024">
-  <img src="img/badge-qq.svg" height="28" alt="QQ 交流群：1067469631">
   <a href="README.en.md"><img src="img/badge-english.svg" height="28" alt="Language: English"></a>
+  <a href="https://saltgardenia.github.io/OpenLiterature/"><img src="img/badge-demo-zh.svg" height="28" alt="在线演示"></a>
+  <img src="img/badge-qq.svg" height="28" alt="QQ 交流群：1067469631">
 </p>
 
-### 这是一个现代极简文献管理器，深度融合Agent能力，高效管理文献，支持配置skill & MCP。
-### 这是一个开箱即用的科研 all in one 工作台，无需折腾插件。
-### 这是一个基于Rust和GPUI开发的应用程序，高性能、低占用。
-### 这是一个维护者全天在线，快速响应需求的项目，欢迎进群交流。
+#### 这是一个现代极简文献管理器，深度融合Agent能力，高效管理文献，支持配置skill & MCP。
+#### 这是一个开箱即用的科研 all in one 工作台，无需折腾插件。
+#### 这是一个基于Rust和GPUI开发的应用程序，高性能、低占用。
+#### 这是一个维护者全天在线，快速响应需求的项目，欢迎进群交流。
+
+#### 项目详情见[在线演示](https://saltgardenia.github.io/OpenLiterature/)。
 
 ### 致谢
 
