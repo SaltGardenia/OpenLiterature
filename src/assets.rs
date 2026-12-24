@@ -55,6 +55,8 @@ impl AssetSource for Assets {
             "icons/newspaper.svg" => include_bytes!("../assets/icons/newspaper.svg"),
             "icons/smile.svg" => include_bytes!("../assets/icons/smile.svg"),
             "icons/code.svg" => include_bytes!("../assets/icons/code.svg"),
+            "icons/eye.svg" => include_bytes!("../assets/icons/eye.svg"),
+            "icons/unlock.svg" => include_bytes!("../assets/icons/unlock.svg"),
             "branding/icon-256.png" => include_bytes!("../assets/branding/icon-256.png"),
             _ => return Ok(None),
         };

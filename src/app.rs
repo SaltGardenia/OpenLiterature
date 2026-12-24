@@ -156,7 +156,14 @@ pub fn run() {
         let arguments =
             serde_json::from_str(&startup.tool_args).unwrap_or_else(|_| serde_json::json!({}));
         let cancel = AtomicBool::new(false);
-        let outcome = crate::agent::tools::execute(&root, None, &name, &arguments, &cancel);
+        let outcome = crate::agent::tools::execute(
+            &root,
+            None,
+            &name,
+            &arguments,
+            &cancel,
+            crate::agent::permissions::PermissionMode::FullAccess,
+        );
         println!("{}", outcome.content);
         eprintln!("summary={} error={}", outcome.summary, outcome.is_error);
         std::process::exit(if outcome.is_error { 2 } else { 0 });
