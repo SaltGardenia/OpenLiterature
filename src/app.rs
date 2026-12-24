@@ -216,12 +216,11 @@ pub fn run() {
     let default_root = startup_root
         .clone()
         .unwrap_or_else(config::default_library_root);
-    let prepared = if startup_root.is_some() {
-        config::prepare_workspace(&default_root)
-    } else {
-        config::prepare_draft_workspace(&default_root)
-    };
-    if let Err(error) = prepared {
+    // First-run setup happens inside the workspace UI, so do not create the
+    // suggested folder before the user confirms it.
+    if startup_root.is_some()
+        && let Err(error) = config::prepare_workspace(&default_root)
+    {
         eprintln!("could not prepare workspace: {error:#}");
     }
     crate::agent::mcp::ensure_started();
@@ -555,6 +554,9 @@ fn print_dump(startup: &StartupOptions) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PageKind {
     Home,
+    /// First-run setup page. It is created by the app only and cannot be
+    /// opened or closed from the tab UI.
+    Start,
     Library,
     Graph,
     Templates,
@@ -1852,14 +1854,22 @@ impl OpenLiterature {
             notice: None,
         });
         let LibrarySource::Local { data_dir, .. } = &loaded.library.source;
-        let library_root = data_dir.clone();
+        let library_root = if onboarding {
+            // The suggested folder may already contain a real library. Do not
+            // expose or write it until the user confirms the path.
+            config::app_config_dir().join("start")
+        } else {
+            data_dir.clone()
+        };
         let initial_config = config::load();
         let ui = initial_config.ui.clone();
         let shortcuts = initial_config.shortcuts.clone();
         let sync_config = initial_config.sync.clone();
         let network = net::load();
         theme::apply_ui_config(&ui);
-        ensure_default_templates(&library_root);
+        if !onboarding {
+            ensure_default_templates(&library_root);
+        }
         let default_template =
             resolve_default_template(&library_root, &initial_config.default_note_template);
         let query = String::new();
@@ -1964,7 +1974,11 @@ impl OpenLiterature {
         .detach();
         let tabs = vec![Tab {
             id: 1,
-            kind: PageKind::Library,
+            kind: if onboarding {
+                PageKind::Start
+            } else {
+                PageKind::Library
+            },
             content: None,
         }];
         let mut expanded_dirs = HashSet::new();
@@ -3067,7 +3081,11 @@ impl OpenLiterature {
         for id in ids {
             self.close_tab_inner(id, cx);
         }
-        self.active_tab = None;
+        self.active_tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::Start)
+            .map(|tab| tab.id);
         self.tab_menu = None;
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -3078,6 +3096,11 @@ impl OpenLiterature {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        if self.tabs[index].kind == PageKind::Start {
+            // First-run setup is owned by the app; only a successful
+            // confirmation removes it.
+            return;
+        }
         let tab = self.tabs.remove(index);
         if matches!(
             &tab.content,
@@ -3213,6 +3236,7 @@ impl OpenLiterature {
     fn tab_title(&self, tab: &Tab) -> String {
         match &tab.kind {
             PageKind::Home => tr!("主页", "Home").to_string(),
+            PageKind::Start => tr!("开始", "Start").to_string(),
             PageKind::Library => {
                 if !self.query.trim().is_empty() {
                     format!("{} · {}", tr!("搜索", "Search"), self.query.trim())
@@ -3279,6 +3303,7 @@ impl OpenLiterature {
     fn tab_icon(&self, tab: &Tab) -> &'static str {
         match tab.kind {
             PageKind::Home => "library",
+            PageKind::Start => "book-open",
             PageKind::Library => "table",
             PageKind::Graph => "network",
             PageKind::Templates => "file-plus",
@@ -3974,6 +3999,9 @@ impl OpenLiterature {
                 self.library = library;
                 self.library_root = root;
                 ensure_default_templates(&self.library_root);
+                let root_text = self.library_root.display().to_string();
+                self.settings_path_input
+                    .update(cx, |input, cx| input.replace_content(root_text, cx));
                 self.reload_workspace_preferences(cx);
                 self.template_rename = None;
                 self.prompt_edit = None;
@@ -3990,6 +4018,10 @@ impl OpenLiterature {
                 }
                 self.selected_dir = items;
                 self.refilter(cx);
+                // The start page has no close affordance of its own; finishing
+                // setup removes it and leaves the user in the library.
+                self.tabs.retain(|tab| tab.kind != PageKind::Start);
+                self.ensure_library_tab(cx);
                 let handle = self.search_input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
                 self.set_status(tr!("书库已就绪", "Library ready"), cx);
@@ -4027,7 +4059,9 @@ impl OpenLiterature {
         .detach();
     }
 
-    fn render_onboarding(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// First-run workspace page. It lives inside the normal shell, is created
+    /// only by the app, and disappears as soon as the library is configured.
+    fn render_start_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let focused = self
             .onboarding_input
             .read(cx)
@@ -4035,16 +4069,11 @@ impl OpenLiterature {
             .is_focused(window);
         let error = self.onboarding_error.clone();
         let mut card = div()
-            .w(px(640.))
+            .w_full()
+            .max_w(px(760.))
             .flex()
             .flex_col()
             .gap_4()
-            .p(px(28.))
-            .rounded_lg()
-            .bg(rgb(theme::colors().elevated))
-            .border_1()
-            .border_color(rgb(theme::colors().border))
-            .shadow_lg()
             .child(
                 div()
                     .flex()
@@ -4070,15 +4099,15 @@ impl OpenLiterature {
                                     .text_size(px(20.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
-                                    .child(tr!("选择书库文件夹", "Choose your library folder")),
+                                    .child(tr!("开始", "Start")),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
-                                        "所有 PDF、Markdown 笔记和图片都会保存在这个文件夹里。",
-                                        "Every PDF, Markdown note and image will live in this folder."
+                                        "先选择书库的存储路径，确认后即可开始使用。",
+                                        "Choose where your library lives, then confirm to start."
                                     )),
                             ),
                     ),
@@ -4113,6 +4142,14 @@ impl OpenLiterature {
                             } else {
                                 theme::colors().border
                             }))
+                            .capture_key_down(cx.listener(
+                                |this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        this.create_library(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(self.onboarding_input.clone()),
                     )
                     .child(
@@ -4159,13 +4196,13 @@ impl OpenLiterature {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_library(window, cx);
                             }))
-                            .child(ui::icon("folder-open", 14., theme::colors().bg))
+                            .child(ui::icon("check", 14., theme::colors().bg))
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().bg))
-                                    .child(tr!("创建并打开书库", "Create and open library")),
+                                    .child(tr!("确认", "Confirm")),
                             ),
                     )
                     .child(
@@ -4174,8 +4211,8 @@ impl OpenLiterature {
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
-                                "已有书库时直接选择原文件夹即可。",
-                                "If the folder already has a library, choosing it opens it."
+                                "已有书库时直接选择原文件夹即可；确认后此页自动关闭。",
+                                "Choose an existing library folder to reopen it; this page closes after confirmation."
                             )),
                     ),
             );
@@ -4204,12 +4241,8 @@ impl OpenLiterature {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p(px(12.))
-                .rounded(px(6.))
-                .bg(rgb(theme::colors().panel_alt))
-                .border_1()
-                .border_color(rgb(theme::colors().border_soft))
+                .gap_2()
+                .pt(px(4.))
                 .child(ui::section_label(tr!("文件夹结构", "FOLDER LAYOUT")))
                 .child(
                     div()
@@ -4232,14 +4265,21 @@ impl OpenLiterature {
         div()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
             .bg(rgb(theme::colors().bg))
             .text_color(rgb(theme::colors().text))
             .font(theme::sans_font())
             .text_size(px(13.))
-            .key_context("Onboarding")
-            .child(card)
+            .child(
+                div()
+                    .id("start-page-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p(px(28.))
+                    .child(card),
+            )
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
@@ -7283,9 +7323,6 @@ impl OpenLiterature {
 
 impl Render for OpenLiterature {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.onboarding {
-            return self.render_onboarding(window, cx).into_any_element();
-        }
         if self.pending_open_settings {
             self.pending_open_settings = false;
             self.open_settings(window, cx);
@@ -8470,9 +8507,8 @@ impl OpenLiterature {
         let title = tab
             .map(|tab| self.tab_title(tab))
             .unwrap_or_else(|| tr!("标签页", "Tab").to_string());
-        let has_tab = tab.is_some();
-        let can_close = has_tab;
-        let has_others = has_tab && self.tabs.len() > 1;
+        let can_close = tab.is_some_and(|tab| tab.kind != PageKind::Start);
+        let has_others = can_close && self.tabs.len() > 1;
         let has_tabs = !self.tabs.is_empty();
 
         let mut panel = div()
@@ -9551,6 +9587,9 @@ impl OpenLiterature {
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
+            Some((PageKind::Start, _, _, _, _)) => {
+                self.render_start_page(window, cx).into_any_element()
+            }
             Some((PageKind::Library, _, _, _, _)) => {
                 self.render_library_page(window, cx).into_any_element()
             }
@@ -9761,37 +9800,40 @@ impl OpenLiterature {
                             }))
                             .child(title),
                     )
-                    .when(!compact_tabs || active, |element| {
-                        element.child(
-                            div()
-                                .id(ElementId::named_usize(
-                                    "workspace-tab-close",
-                                    tab_id as usize,
-                                ))
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .tooltip(ui::tooltip(tr!(
-                                    "关闭标签页（Shift 关闭右侧全部）",
-                                    "Close tab (Shift closes all to the right)"
-                                )))
-                                .hover(|style| style.bg(rgb(theme::colors().active)))
-                                .on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        if event.modifiers().shift {
-                                            this.close_tabs_after(tab_id, cx);
-                                        } else {
-                                            this.close_tab(tab_id, window, cx);
-                                        }
-                                    },
-                                ))
-                                .child(ui::icon("x", 9., theme::colors().faint)),
-                        )
-                    }),
+                    .when(
+                        (!compact_tabs || active) && tab.kind != PageKind::Start,
+                        |element| {
+                            element.child(
+                                div()
+                                    .id(ElementId::named_usize(
+                                        "workspace-tab-close",
+                                        tab_id as usize,
+                                    ))
+                                    .size(px(16.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!(
+                                        "关闭标签页（Shift 关闭右侧全部）",
+                                        "Close tab (Shift closes all to the right)"
+                                    )))
+                                    .hover(|style| style.bg(rgb(theme::colors().active)))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            if event.modifiers().shift {
+                                                this.close_tabs_after(tab_id, cx);
+                                            } else {
+                                                this.close_tab(tab_id, window, cx);
+                                            }
+                                        },
+                                    ))
+                                    .child(ui::icon("x", 9., theme::colors().faint)),
+                            )
+                        },
+                    ),
             );
         }
         bar = bar.child(strip);
