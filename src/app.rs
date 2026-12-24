@@ -29,7 +29,7 @@ use crate::{
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
     },
     i18n::{self, item_type_label, tr},
-    theme,
+    pdf_translate, theme,
     ui::{
         self,
         graph_view::{GraphEvent, GraphView},
@@ -1586,6 +1586,37 @@ struct OpenLiterature {
     /// Version from an update the user asked to install, loaded from the
     /// machine-local notice file so the badge survives the relaunch.
     update_installed_notice: Option<String>,
+    /// Free PDF translations started from the item page, keyed by item id.
+    pdf_translation: HashMap<i64, PdfTranslationJob>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdfTranslationPhase {
+    Uploading,
+    Inspecting,
+    Queued { position: u64, total: u64 },
+    Translating { percent: u8 },
+    Downloading,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+struct PdfTranslationJob {
+    generation: u64,
+    file_index: usize,
+    file_count: usize,
+    phase: PdfTranslationPhase,
+    error: Option<String>,
+}
+
+impl PdfTranslationJob {
+    fn active(&self) -> bool {
+        !matches!(
+            self.phase,
+            PdfTranslationPhase::Done | PdfTranslationPhase::Failed
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2115,6 +2146,7 @@ impl OpenLiterature {
             update_generation: 0,
             update_auto_checked: false,
             update_installed_notice: update::load_installed_notice(),
+            pdf_translation: HashMap::new(),
         };
         app.spawn_sync_loop(cx);
         app.maybe_auto_sync(cx);
@@ -4785,6 +4817,316 @@ impl OpenLiterature {
         }
         self.reload(cx);
         self.open_note_path(item_id, path, window, cx);
+    }
+
+    /// Send every source PDF in the item folder through the free
+    /// pdftranslator.org guest pipeline, one at a time, and save the English
+    /// and bilingual results next to each paper.
+    fn start_pdf_translation(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if self
+            .pdf_translation
+            .get(&item_id)
+            .is_some_and(PdfTranslationJob::active)
+        {
+            return;
+        }
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let pdfs = scan_item_files(&item.folder)
+            .into_iter()
+            .filter(|path| pdf_translate::is_source_pdf(path))
+            .collect::<Vec<_>>();
+        if pdfs.is_empty() {
+            self.set_status(
+                tr!(
+                    "这个文件夹中没有可翻译的 PDF",
+                    "No PDFs to translate in this folder"
+                ),
+                cx,
+            );
+            return;
+        }
+        let generation = self
+            .pdf_translation
+            .get(&item_id)
+            .map(|job| job.generation)
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let file_count = pdfs.len();
+        self.pdf_translation.insert(
+            item_id,
+            PdfTranslationJob {
+                generation,
+                file_index: 1,
+                file_count,
+                phase: PdfTranslationPhase::Uploading,
+                error: None,
+            },
+        );
+        cx.notify();
+        let folder = item.folder.clone();
+        cx.spawn(async move |this, cx| {
+            // Every blocking step below is followed by either a live phase
+            // update or a terminal failure, so the pipeline reads top to bottom.
+            macro_rules! fail {
+                ($message:expr) => {{
+                    let _ = this.update(cx, |this, cx| {
+                        this.fail_pdf_translation(item_id, generation, $message, cx);
+                    });
+                    return;
+                }};
+            }
+
+            let client = cx
+                .background_executor()
+                .spawn(async { pdf_translate::Client::new() })
+                .await;
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => fail!(format!("{error:#}")),
+            };
+
+            for (index, pdf) in pdfs.iter().enumerate() {
+                let file_index = index + 1;
+                macro_rules! set_phase {
+                    ($phase:expr) => {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.set_pdf_translation_phase(
+                                    item_id, generation, file_index, file_count, $phase, cx,
+                                );
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    };
+                }
+                set_phase!(PdfTranslationPhase::Uploading);
+                let uploaded = cx
+                    .background_executor()
+                    .spawn({
+                        let client = client.clone();
+                        let pdf = pdf.clone();
+                        async move { client.upload(&pdf) }
+                    })
+                    .await;
+                let uploaded = match uploaded {
+                    Ok(uploaded) => uploaded,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+
+                set_phase!(PdfTranslationPhase::Inspecting);
+                let inspected = cx
+                    .background_executor()
+                    .spawn({
+                        let client = client.clone();
+                        let upload_id = uploaded.upload_id;
+                        async move { client.inspect(&upload_id) }
+                    })
+                    .await;
+                let inspected = match inspected {
+                    Ok(inspected) => inspected,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+
+                let submitted = cx
+                    .background_executor()
+                    .spawn({
+                        let client = client.clone();
+                        let inspection_id = inspected.inspection_id;
+                        async move { client.submit(&inspection_id) }
+                    })
+                    .await;
+                let submitted = match submitted {
+                    Ok(submitted) => submitted,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                set_phase!(match submitted.queue_position {
+                    Some(position) if position > 0 => PdfTranslationPhase::Queued {
+                        position,
+                        total: submitted.queue_length.unwrap_or(0),
+                    },
+                    _ => PdfTranslationPhase::Translating { percent: 0 },
+                });
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(60 * 60);
+                let mut transient_errors = 0u32;
+                let completed = loop {
+                    if std::time::Instant::now() >= deadline {
+                        fail!(
+                            tr!("等待翻译结果超时", "Timed out waiting for the translation")
+                                .to_string()
+                        );
+                    }
+                    let status = cx
+                        .background_executor()
+                        .spawn({
+                            let client = client.clone();
+                            let task_id = submitted.task_id.clone();
+                            async move { client.status(&task_id) }
+                        })
+                        .await;
+                    match status {
+                        Ok(status) => {
+                            transient_errors = 0;
+                            match status.status.as_str() {
+                                "pending" => {
+                                    let phase = match status.queue() {
+                                        Some((position, total)) => {
+                                            PdfTranslationPhase::Queued { position, total }
+                                        }
+                                        None => PdfTranslationPhase::Queued {
+                                            position: 0,
+                                            total: 0,
+                                        },
+                                    };
+                                    set_phase!(phase);
+                                }
+                                "processing" => {
+                                    set_phase!(PdfTranslationPhase::Translating {
+                                        percent: status.progress_percent(),
+                                    });
+                                }
+                                "completed" => break status,
+                                "failed" | "cancelled" => fail!(status.failure_message()),
+                                _ => {}
+                            }
+                        }
+                        Err(error) => {
+                            transient_errors += 1;
+                            if transient_errors >= 5 {
+                                fail!(format!("{error:#}"));
+                            }
+                        }
+                    }
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                };
+
+                set_phase!(PdfTranslationPhase::Downloading);
+                let Some(result) = completed.result.clone() else {
+                    fail!(
+                        tr!(
+                            "翻译完成但没有下载地址",
+                            "Translation finished without a download link"
+                        )
+                        .to_string()
+                    );
+                };
+                let destination = pdf
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| folder.clone());
+                let source_name = pdf
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("paper.pdf")
+                    .to_string();
+                let downloaded = cx
+                    .background_executor()
+                    .spawn({
+                        let client = client.clone();
+                        async move { client.download(&result, &destination, &source_name) }
+                    })
+                    .await;
+                if let Err(error) = downloaded {
+                    fail!(format!("{error:#}"));
+                }
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                this.finish_pdf_translation(item_id, generation, file_count, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_pdf_translation_phase(
+        &mut self,
+        item_id: i64,
+        generation: u64,
+        file_index: usize,
+        file_count: usize,
+        phase: PdfTranslationPhase,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(job) = self.pdf_translation.get_mut(&item_id)
+            && job.generation == generation
+        {
+            job.file_index = file_index;
+            job.file_count = file_count;
+            job.phase = phase;
+            job.error = None;
+            cx.notify();
+        }
+    }
+
+    fn fail_pdf_translation(
+        &mut self,
+        item_id: i64,
+        generation: u64,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated = false;
+        if let Some(job) = self.pdf_translation.get_mut(&item_id)
+            && job.generation == generation
+        {
+            job.phase = PdfTranslationPhase::Failed;
+            job.error = Some(message.clone());
+            updated = true;
+        }
+        if updated {
+            self.set_status(
+                format!(
+                    "{}：{}",
+                    tr!("PDF 翻译失败", "PDF translation failed"),
+                    message
+                ),
+                cx,
+            );
+        }
+    }
+
+    fn finish_pdf_translation(
+        &mut self,
+        item_id: i64,
+        generation: u64,
+        file_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut finished = false;
+        if let Some(job) = self.pdf_translation.get_mut(&item_id)
+            && job.generation == generation
+        {
+            job.phase = PdfTranslationPhase::Done;
+            job.error = None;
+            finished = true;
+        }
+        if finished {
+            let message = if file_count > 1 {
+                tr!(
+                    format!("已翻译 {file_count} 个 PDF，英文版与中英对照版已保存"),
+                    format!(
+                        "Translated {file_count} PDFs and saved the English and bilingual versions"
+                    )
+                )
+            } else {
+                tr!(
+                    "PDF 翻译完成，英文版与中英对照版已保存",
+                    "PDF translated; the English and bilingual versions were saved"
+                )
+                .to_string()
+            };
+            self.set_status(message, cx);
+        }
     }
 
     fn request_delete(&mut self, pending: PendingDelete, cx: &mut Context<Self>) {
@@ -11650,6 +11992,39 @@ impl OpenLiterature {
             inner = inner.child(links);
         }
 
+        let translation_job = self.pdf_translation.get(&item_id).cloned();
+        let translation_active = translation_job
+            .as_ref()
+            .is_some_and(PdfTranslationJob::active);
+        let translation_badge = translation_job.as_ref().map(|job| {
+            let color = match job.phase {
+                PdfTranslationPhase::Done => theme::colors().green,
+                PdfTranslationPhase::Failed => theme::colors().red,
+                _ => theme::colors().accent,
+            };
+            let badge = div()
+                .id("item-pdf-translate-status")
+                .max_w(px(210.))
+                .overflow_hidden()
+                .text_size(px(9.))
+                .font_family(theme::MONO)
+                .text_color(rgb(color))
+                .child(pdf_translation_label(job));
+            let hint = job.error.clone().or_else(|| {
+                job.active().then(|| {
+                    tr!(
+                        "正在通过 pdftranslator.org 免费翻译，排队位置会实时更新",
+                        "Free translation via pdftranslator.org; the queue position updates live"
+                    )
+                    .to_string()
+                })
+            });
+            match hint {
+                Some(hint) => badge.tooltip(ui::tooltip(hint)),
+                None => badge,
+            }
+        });
+
         inner = inner.child(ui::divider()).child(
             div()
                 .flex()
@@ -11664,6 +12039,37 @@ impl OpenLiterature {
                         .child(format_count(files.len())),
                 )
                 .child(div().flex_1())
+                .when_some(translation_badge, |row, badge| row.child(badge))
+                .child(
+                    div()
+                        .id("item-pdf-translate")
+                        .h(px(22.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(theme::colors().border))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .opacity(if translation_active { 0.55 } else { 1.0 })
+                        .tooltip(ui::tooltip(tr!(
+                            "把文件夹中的英文 PDF 发送到 pdftranslator.org，完成后下载英文版和中英对照版",
+                            "Send the folder's English PDFs to pdftranslator.org and save the English and bilingual results"
+                        )))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_pdf_translation(item_id, cx);
+                        }))
+                        .child(ui::icon("sparkles", 11., theme::colors().purple))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(tr!("获取免费 PDF 翻译", "FREE PDF TRANSLATION")),
+                        ),
+                )
                 .child(
                     div()
                         .id("item-new-note")
@@ -15882,6 +16288,39 @@ fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn pdf_translation_label(job: &PdfTranslationJob) -> String {
+    let prefix = if job.file_count > 1 {
+        format!("{}/{} · ", job.file_index, job.file_count)
+    } else {
+        String::new()
+    };
+    match job.phase {
+        PdfTranslationPhase::Uploading => {
+            format!("{prefix}{}", tr!("上传中…", "Uploading…"))
+        }
+        PdfTranslationPhase::Inspecting => {
+            format!("{prefix}{}", tr!("检查 PDF…", "Checking…"))
+        }
+        PdfTranslationPhase::Queued { position, total } => {
+            if total > 0 {
+                format!("{prefix}{} {position}/{total}", tr!("排队", "Queued"))
+            } else if position > 0 {
+                format!("{prefix}{} {position}", tr!("排队", "Queued"))
+            } else {
+                format!("{prefix}{}", tr!("排队中…", "Queued…"))
+            }
+        }
+        PdfTranslationPhase::Translating { percent } => {
+            format!("{prefix}{} {percent}%", tr!("翻译", "Translating"))
+        }
+        PdfTranslationPhase::Downloading => {
+            format!("{prefix}{}", tr!("下载中…", "Downloading…"))
+        }
+        PdfTranslationPhase::Done => tr!("已完成", "Done").to_string(),
+        PdfTranslationPhase::Failed => tr!("翻译失败", "Translation failed").to_string(),
+    }
+}
+
 const DEFAULT_TEMPLATE: &str = r#"### [论文题目](论文链接)
 - 发表期刊或会议、发表年份
 - 所属方向
@@ -16100,6 +16539,37 @@ fn format_count(count: usize) -> String {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+
+    #[test]
+    fn translation_label_shows_queue_position_and_progress() {
+        let job = PdfTranslationJob {
+            generation: 1,
+            file_index: 2,
+            file_count: 3,
+            phase: PdfTranslationPhase::Queued {
+                position: 4,
+                total: 9,
+            },
+            error: None,
+        };
+        let label = pdf_translation_label(&job);
+        assert!(label.contains("2/3"), "{label}");
+        assert!(label.contains("4/9"), "{label}");
+
+        let job = PdfTranslationJob {
+            phase: PdfTranslationPhase::Translating { percent: 42 },
+            ..job
+        };
+        let label = pdf_translation_label(&job);
+        assert!(label.contains("42%"), "{label}");
+
+        let job = PdfTranslationJob {
+            phase: PdfTranslationPhase::Done,
+            ..job
+        };
+        let label = pdf_translation_label(&job);
+        assert!(!label.contains('/'), "{label}");
+    }
 
     #[test]
     fn secondary_shortcuts_are_portable_and_display_natively() {

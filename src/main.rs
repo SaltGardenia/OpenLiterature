@@ -12,6 +12,7 @@ mod i18n;
 mod net;
 mod pdf;
 mod pdf_ocr;
+mod pdf_translate;
 mod sync;
 mod theme;
 mod ui;
