@@ -6859,9 +6859,6 @@ impl OpenLiterature {
                 .iter()
                 .any(|tab| tab.id == id && tab.kind == PageKind::PapersWithCode)
         });
-        // Four labelled site buttons plus the fixed-width search only fit the
-        // default window. Below that, keep the icons and full tooltips.
-        let compact_site_buttons = window.viewport_size().width < px(1340.);
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -6967,194 +6964,55 @@ impl OpenLiterature {
                         cx,
                         |this, _, _, cx| this.open_prompts_tab(cx),
                     ))
-                    .child(
-                        div()
-                            .id("open-ccfddl")
-                            .h(px(26.))
-                            .px(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(if ccfddl_active {
-                                rgb(theme::colors().active)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!(
-                                "打开 ccfddl 会议截止日期",
-                                "Open ccfddl conference deadlines"
-                            )))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
-                            }))
-                            .child(ui::icon(
-                                "globe",
-                                12.,
-                                if ccfddl_active {
-                                    theme::colors().text_strong
-                                } else {
-                                    theme::colors().muted
-                                },
-                            ))
-                            .when(!compact_site_buttons, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_family(theme::MONO)
-                                        .font_weight(theme::medium())
-                                        .text_color(rgb(if ccfddl_active {
-                                            theme::colors().text_strong
-                                        } else {
-                                            theme::colors().muted
-                                        }))
-                                        .child("ccfddl"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("open-coolpaper")
-                            .h(px(26.))
-                            .px(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(if coolpaper_active {
-                                rgb(theme::colors().active)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!(
-                                "打开 papers.cool 论文推荐",
-                                "Open papers.cool paper recommendations"
-                            )))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
-                            }))
-                            .child(ui::icon(
-                                "newspaper",
-                                12.,
-                                if coolpaper_active {
-                                    theme::colors().text_strong
-                                } else {
-                                    theme::colors().muted
-                                },
-                            ))
-                            .when(!compact_site_buttons, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_family(theme::MONO)
-                                        .font_weight(theme::medium())
-                                        .text_color(rgb(if coolpaper_active {
-                                            theme::colors().text_strong
-                                        } else {
-                                            theme::colors().muted
-                                        }))
-                                        .child("coolpaper"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("open-huggingface")
-                            .h(px(26.))
-                            .px(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(if huggingface_active {
-                                rgb(theme::colors().active)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!(
-                                "打开 Hugging Face 每日论文",
-                                "Open Hugging Face daily papers"
-                            )))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
-                            }))
-                            .child(ui::icon(
-                                "smile",
-                                12.,
-                                if huggingface_active {
-                                    theme::colors().text_strong
-                                } else {
-                                    theme::colors().muted
-                                },
-                            ))
-                            .when(!compact_site_buttons, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_family(theme::MONO)
-                                        .font_weight(theme::medium())
-                                        .text_color(rgb(if huggingface_active {
-                                            theme::colors().text_strong
-                                        } else {
-                                            theme::colors().muted
-                                        }))
-                                        .child("Hugging Face daily paper"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("open-papers-with-code")
-                            .h(px(26.))
-                            .px(px(7.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(if papers_with_code_active {
-                                rgb(theme::colors().active)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!(
-                                "打开 Papers with Code",
-                                "Open Papers with Code"
-                            )))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
-                            }))
-                            .child(ui::icon(
-                                "code",
-                                12.,
-                                if papers_with_code_active {
-                                    theme::colors().text_strong
-                                } else {
-                                    theme::colors().muted
-                                },
-                            ))
-                            .when(!compact_site_buttons, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_family(theme::MONO)
-                                        .font_weight(theme::medium())
-                                        .text_color(rgb(if papers_with_code_active {
-                                            theme::colors().text_strong
-                                        } else {
-                                            theme::colors().muted
-                                        }))
-                                        .child("paper with code"),
-                                )
-                            }),
-                    ),
+                    .child(self.icon_button_with_tooltip(
+                        "open-ccfddl",
+                        "clock",
+                        tr!(
+                            "打开 ccfddl 会议截止日期",
+                            "Open ccfddl conference deadlines"
+                        ),
+                        ccfddl_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
+                        },
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-coolpaper",
+                        "newspaper",
+                        tr!(
+                            "打开 papers.cool 论文推荐",
+                            "Open papers.cool paper recommendations"
+                        ),
+                        coolpaper_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
+                        },
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-huggingface",
+                        "smile",
+                        tr!(
+                            "打开 Hugging Face 每日论文",
+                            "Open Hugging Face daily papers"
+                        ),
+                        huggingface_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
+                        },
+                    ))
+                    .child(self.icon_button_with_tooltip(
+                        "open-papers-with-code",
+                        "code",
+                        tr!("打开 Papers with Code", "Open Papers with Code"),
+                        papers_with_code_active,
+                        cx,
+                        |this, _, window, cx| {
+                            this.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
+                        },
+                    )),
             )
             .child(
                 div()
