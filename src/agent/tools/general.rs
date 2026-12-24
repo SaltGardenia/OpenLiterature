@@ -1470,6 +1470,7 @@ mod tests {
             "write",
             &json!({"file_path": "general.txt", "content": "hello\n"}),
             &cancel,
+            crate::agent::permissions::PermissionMode::FullAccess,
         );
         assert!(!outcome.is_error, "{}", outcome.content);
         let read = crate::agent::tools::execute(
@@ -1478,6 +1479,7 @@ mod tests {
             "read",
             &json!({"file_path": "general.txt"}),
             &cancel,
+            crate::agent::permissions::PermissionMode::FullAccess,
         );
         assert!(read.content.contains("hello"));
         let names: Vec<String> = super::specs()

@@ -87,6 +87,23 @@ impl ToolOutcome {
             ..Self::default()
         }
     }
+
+    fn permission_denied(name: &str, permission: super::permissions::PermissionMode) -> Self {
+        let message = permission.denial(name);
+        Self {
+            content: json!({
+                "ok": false,
+                "permission_denied": true,
+                "mode": permission.key(),
+                "tool": name,
+                "error": message,
+            })
+            .to_string(),
+            is_error: true,
+            summary: format!("权限拒绝 · {}", tool_label(name)),
+            ..Self::default()
+        }
+    }
 }
 
 fn cancelled(cancel: &AtomicBool) -> bool {
@@ -336,7 +353,11 @@ pub fn execute(
     name: &str,
     args: &Value,
     cancel: &AtomicBool,
+    permission: super::permissions::PermissionMode,
 ) -> ToolOutcome {
+    if !permission.allows(name) {
+        return ToolOutcome::permission_denied(name, permission);
+    }
     match run(root, selected, name, args, cancel) {
         Ok(outcome) => outcome,
         Err(error) if format!("{error:#}") == super::llm::CANCELLED => ToolOutcome {
@@ -1996,12 +2017,14 @@ pub fn system_prompt(
     selected_line: &str,
     library_items: usize,
     tags: &[String],
+    permission: super::permissions::PermissionMode,
 ) -> String {
     let tags = if tags.is_empty() {
         "（暂无）".to_string()
     } else {
         tags.iter().take(40).cloned().collect::<Vec<_>>().join(", ")
     };
+    let permission_line = permission.prompt();
     let mut prompt = format!(
         r#"你是 OpenLiterature 内置的文献整理 agent，运行在用户的本地书库中。你的工作不是聊天，而是可靠地完成文献库整理、阅读、分析与写作：检索论文、导入与迁移、修复元数据、组织结构、读取 PDF、追踪引用、写笔记和导出成果。
 
@@ -2009,6 +2032,7 @@ pub fn system_prompt(
 - 书库根目录：{root}
 - 书库条目数：{library_items}
 - 已有标签：{tags}
+- 权限模式：{permission_line}
 - {selected_line}
 
 工具地图：

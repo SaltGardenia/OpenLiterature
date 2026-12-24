@@ -5,6 +5,7 @@ pub mod llm;
 pub mod mcp;
 pub mod page_bridge;
 pub mod panel;
+pub mod permissions;
 pub mod scheduler;
 pub mod skills;
 pub mod tools;
