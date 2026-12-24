@@ -34,6 +34,7 @@ use crate::{
     ui::{
         self,
         graph_view::{GraphEvent, GraphView},
+        library_stats::{LibraryStatsEvent, LibraryStatsPage},
         note_workspace::{NoteEvent, NoteWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
@@ -560,6 +561,7 @@ enum PageKind {
     Start,
     Library,
     Graph,
+    LibraryStats,
     Templates,
     Prompts,
     Models,
@@ -1273,6 +1275,10 @@ enum TabContent {
     },
     Graph {
         entity: Entity<GraphView>,
+        _subscription: gpui::Subscription,
+    },
+    Stats {
+        entity: Entity<LibraryStatsPage>,
         _subscription: gpui::Subscription,
     },
 }
@@ -2446,6 +2452,46 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_library_stats_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::LibraryStats)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| LibraryStatsPage::new(self.library.clone(), cx));
+        let subscription = cx.subscribe(&entity, |this, _, event: &LibraryStatsEvent, cx| {
+            let LibraryStatsEvent::OpenItem(item_id) = event;
+            this.open_item_tab(*item_id, cx);
+        });
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::LibraryStats,
+            content: Some(TabContent::Stats {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn refresh_stats_pages(&mut self, cx: &mut Context<Self>) {
+        let library = self.library.clone();
+        for tab in &self.tabs {
+            if let Some(TabContent::Stats { entity, .. }) = &tab.content {
+                entity.update(cx, |page, cx| page.set_library(library.clone(), cx));
+            }
+        }
+    }
+
     fn open_graph_note(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item_id) = self
             .library
@@ -3300,7 +3346,10 @@ impl OpenLiterature {
                 let note = entity.read(cx).note().clone();
                 note.update(cx, |note, cx| note.save(cx));
             }
-            Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
+            Some(TabContent::Graph { .. })
+            | Some(TabContent::Stats { .. })
+            | Some(TabContent::Pdf { .. })
+            | None => {}
         }
         // Entering the split page hid both sidebars for width. Once the last
         // reading tab is gone the user is back in the normal library layout, so
@@ -3388,6 +3437,7 @@ impl OpenLiterature {
         {
             note.text = markdown.to_string();
         }
+        self.refresh_stats_pages(cx);
         self.set_status(tr!("笔记已保存", "Note saved"), cx);
     }
 
@@ -3419,6 +3469,7 @@ impl OpenLiterature {
             PageKind::Start => tr!("开始", "Start").to_string(),
             PageKind::Library => tr!("总览", "Overview").to_string(),
             PageKind::Graph => tr!("双链关系图", "Backlink graph").to_string(),
+            PageKind::LibraryStats => tr!("文献库统计", "Library analytics").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -3483,6 +3534,7 @@ impl OpenLiterature {
             PageKind::Start => "book-open",
             PageKind::Library => "table",
             PageKind::Graph => "network",
+            PageKind::LibraryStats => "columns",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -5078,6 +5130,7 @@ impl OpenLiterature {
             }
         }
         self.refilter(cx);
+        self.refresh_stats_pages(cx);
         self.set_status(
             if i18n::is_zh() {
                 format!(
@@ -5124,6 +5177,7 @@ impl OpenLiterature {
             }
         }
         self.refilter(cx);
+        self.refresh_stats_pages(cx);
     }
 
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -7689,7 +7743,7 @@ impl OpenLiterature {
                 .map(|tab| &tab.kind)
         });
         match menu {
-            TopMenu::View => matches!(kind, Some(PageKind::Graph)),
+            TopMenu::View => matches!(kind, Some(PageKind::Graph | PageKind::LibraryStats)),
             TopMenu::Agent => matches!(
                 kind,
                 Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
@@ -7727,15 +7781,7 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         match action {
-            TopMenuAction::LibraryStats => {
-                self.set_status(
-                    tr!(
-                        "文献库统计视图尚未实现。",
-                        "The library statistics view is not implemented yet."
-                    ),
-                    cx,
-                );
-            }
+            TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => {
                 self.set_status(
@@ -9881,6 +9927,15 @@ impl OpenLiterature {
     }
 
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let stats_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Stats { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -9949,6 +10004,17 @@ impl OpenLiterature {
                 .h_full()
                 .child(graph)
                 .into_any_element(),
+            Some((PageKind::LibraryStats, _, _, _, _)) => match stats_entity {
+                Some(stats) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(stats)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             Some((PageKind::Settings, _, _, _, _)) => {
                 self.render_settings_page(cx).into_any_element()
             }
