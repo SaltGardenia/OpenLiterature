@@ -3038,6 +3038,7 @@ impl OpenLiterature {
             self.shortcut_error = None;
             self.shortcut_capture = None;
         }
+        let closed_reading = matches!(&tab.content, Some(TabContent::Reading { .. }));
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
@@ -3047,6 +3048,18 @@ impl OpenLiterature {
                 note.update(cx, |note, cx| note.save(cx));
             }
             Some(TabContent::Graph { .. }) | Some(TabContent::Pdf { .. }) | None => {}
+        }
+        // Entering the split page hid both sidebars for width. Once the last
+        // reading tab is gone the user is back in the normal library layout, so
+        // restore the sidebars they were using before.
+        if closed_reading
+            && !self
+                .tabs
+                .iter()
+                .any(|tab| matches!(&tab.content, Some(TabContent::Reading { .. })))
+        {
+            self.show_sidebar = true;
+            self.show_details = true;
         }
         if self.tab_menu.as_ref().is_some_and(|menu| menu.tab_id == id) {
             self.tab_menu = None;
