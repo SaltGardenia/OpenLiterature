@@ -8624,23 +8624,29 @@ impl OpenLiterature {
             let label = drag_label.clone();
             cx.new(move |_| TreeDragChip { label })
         });
-        if is_dir {
-            let target = entry.path.clone();
+        let drop_target = if is_dir {
+            Some(entry.path.clone())
+        } else {
+            entry.path.parent().map(Path::to_path_buf)
+        };
+        if let Some(target) = drop_target.clone() {
+            let row_path = entry.path.clone();
+            let style_path = entry.path.clone();
+            let style_target = target.clone();
+            let root = self.library_root.join("items");
             row = row
-                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .drag_over::<TreeDrag>(move |style, drag, _, _| {
+                    if tree_drop_target(&root, &drag.path, &style_path, &style_target) == root {
+                        style.bg(rgba((theme::colors().accent << 8) | 0x1c))
+                    } else {
+                        style.bg(rgb(theme::colors().selection))
+                    }
+                })
                 .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
                     cx.stop_propagation();
-                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
-                }));
-        } else if let Some(parent) = entry.path.parent() {
-            // Dropping on a file means "move into its parent folder", matching
-            // file-manager behaviour instead of falling through to the root.
-            let target = parent.to_path_buf();
-            row = row
-                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
-                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
-                    cx.stop_propagation();
-                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                    let root = this.library_root.join("items");
+                    let target = tree_drop_target(&root, &drag.path, &row_path, &target);
+                    this.move_tree_path(drag.path.clone(), target, cx);
                 }));
         }
 
@@ -8653,22 +8659,29 @@ impl OpenLiterature {
                     .border_color(rgb(theme::colors().border_soft)),
             );
         }
-        if is_dir {
-            if !is_item {
-                row = row.child(ui::icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    9.,
-                    theme::colors().faint,
-                ));
-            } else {
-                row = row.child(div().w(px(9.)));
-            }
+        // Keep the chevron/icon/name in a content-width target: dropping on the
+        // name keeps the row's normal folder semantics, while the rest of the
+        // row (edges and trailing blank space) can act as the root target.
+        let label_width = (self.sidebar_width - 57. - entry.depth as f32 * 16.).max(48.);
+        let mut content = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w(px(0.))
+            .flex_shrink_1()
+            .rounded_sm();
+        if is_dir && !is_item {
+            content = content.child(ui::icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().faint,
+            ));
         } else {
-            row = row.child(div().w(px(9.)));
+            content = content.child(div().w(px(9.)));
         }
         let icon_name = if is_item {
             "file-text"
@@ -8677,31 +8690,83 @@ impl OpenLiterature {
         } else {
             "file-text"
         };
-        row.child(ui::icon(
-            icon_name,
-            12.,
-            if active_item {
-                theme::colors().accent
-            } else if is_dir {
-                theme::colors().faint
-            } else {
-                theme::colors().muted
-            },
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(11.))
-                .text_color(rgb(if active_item {
-                    theme::colors().text_strong
+        content = content
+            .child(ui::icon(
+                icon_name,
+                12.,
+                if active_item {
+                    theme::colors().accent
+                } else if is_dir {
+                    theme::colors().faint
                 } else {
-                    theme::colors().text
-                }))
-                .child(entry.display_name.clone()),
-        )
-        .into_any_element()
+                    theme::colors().muted
+                },
+            ))
+            .child(
+                div()
+                    .max_w(px(label_width))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(rgb(if active_item {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(entry.display_name.clone()),
+            );
+        if let Some(target) = drop_target.clone() {
+            content = content
+                .drag_over::<TreeDrag>(|style, _, _, _| style.bg(rgb(theme::colors().selection)))
+                .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_tree_path(drag.path.clone(), target.clone(), cx);
+                }));
+        }
+        row = row.relative().child(content).child(div().flex_1());
+        if let Some(target) = drop_target {
+            row = row
+                .child(self.tree_edge_drop(entry.path.clone(), target.clone(), true, cx))
+                .child(self.tree_edge_drop(entry.path.clone(), target, false, cx));
+        }
+        row.into_any_element()
+    }
+
+    fn tree_edge_drop(
+        &self,
+        row_path: PathBuf,
+        row_target: PathBuf,
+        top: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let root = self.library_root.join("items");
+        let style_root = root.clone();
+        let style_path = row_path.clone();
+        let style_target = row_target.clone();
+        let drop_path = row_path;
+        let drop_root = root.clone();
+        let drop_target = row_target;
+        div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(5.))
+            .when(top, |band| band.top(px(0.)))
+            .when(!top, |band| band.bottom(px(0.)))
+            .drag_over::<TreeDrag>(move |style, drag, _, _| {
+                if tree_drop_target(&style_root, &drag.path, &style_path, &style_target)
+                    == style_root
+                {
+                    style.bg(rgba((theme::colors().accent << 8) | 0x30))
+                } else {
+                    style.bg(rgba((theme::colors().selection << 8) | 0x40))
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                cx.stop_propagation();
+                let target = tree_drop_target(&drop_root, &drag.path, &drop_path, &drop_target);
+                this.move_tree_path(drag.path.clone(), target, cx);
+            }))
+            .into_any_element()
     }
 
     fn has_modal_overlay(&self) -> bool {
@@ -15841,6 +15906,20 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
+/// Resolve where a sidebar drop lands. Rows inside the dragged item's current
+/// folder keep their normal target; the blank part of a row outside that folder
+/// means the library root, so users do not have to scroll to the empty space
+/// below the whole tree to move an item out of a folder.
+fn tree_drop_target(root: &Path, source: &Path, row_path: &Path, row_target: &Path) -> PathBuf {
+    if let Some(parent) = source.parent()
+        && parent != root
+        && !row_path.starts_with(parent)
+    {
+        return root.to_path_buf();
+    }
+    row_target.to_path_buf()
+}
+
 fn collect_visible_entries(dir: &Path, expanded: &HashSet<PathBuf>, entries: &mut Vec<PathBuf>) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
@@ -16017,6 +16096,26 @@ mod shortcut_tests {
         )]);
         assert!(
             shortcut_conflict(ShortcutAction::FocusSearch, &quick_open, &overrides, os).is_none()
+        );
+    }
+
+    #[test]
+    fn tree_drop_outside_the_source_folder_targets_the_root() {
+        let root = Path::new("/library/items");
+        let source = Path::new("/library/items/a/item");
+        let sibling = Path::new("/library/items/a/other");
+        let top_folder = Path::new("/library/items/b");
+
+        assert_eq!(tree_drop_target(root, source, top_folder, top_folder), root);
+        assert_eq!(
+            tree_drop_target(root, source, sibling, source.parent().unwrap()),
+            source.parent().unwrap()
+        );
+        // A top-level source keeps the previous folder/file semantics.
+        let top_source = Path::new("/library/items/item");
+        assert_eq!(
+            tree_drop_target(root, top_source, top_folder, top_folder),
+            top_folder
         );
     }
 
