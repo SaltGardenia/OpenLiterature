@@ -287,6 +287,10 @@ pub struct AgentPanel {
     /// Current session's tool permission mode. Defaults to workspace-write and
     /// is deliberately not persisted as a new-session default.
     permission: permissions::PermissionMode,
+    /// On-demand tool groups loaded in this conversation, in load order. Core
+    /// tools are always available; these groups add their full schemas to the
+    /// next request and never get reordered.
+    loaded_tool_groups: Vec<String>,
     permission_menu: bool,
     permission_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Full access needs an explicit risk acknowledgement before it applies.
@@ -424,6 +428,7 @@ impl AgentPanel {
             model_menu: false,
             model_button_bounds: Rc::new(Cell::new(None)),
             permission: permissions::PermissionMode::default(),
+            loaded_tool_groups: Vec::new(),
             permission_menu: false,
             permission_button_bounds: Rc::new(Cell::new(None)),
             permission_confirm: false,
@@ -721,8 +726,8 @@ impl AgentPanel {
                     continue;
                 }
                 extra.push_str(&format!(
-                    "\nMCP server `{}` 可用，优先使用它的工具：\n",
-                    server.name
+                    "\nMCP server `{}` 可用。使用前先调用 load_tools({{\"groups\":[\"mcp:{}\"]}})，再调用下面这些工具：\n",
+                    server.name, server.id
                 ));
                 for tool in server.tools.iter().take(40) {
                     extra.push_str(&format!("- {}\n", mcp::alias(&server.id, tool)));
@@ -872,6 +877,7 @@ impl AgentPanel {
         // A new session starts from the safe default instead of inheriting a
         // wider permission mode from the previous task.
         self.permission = permissions::PermissionMode::default();
+        self.loaded_tool_groups.clear();
         self.permission_menu = false;
         self.permission_confirm = false;
         self.permission_acknowledged = false;
@@ -939,6 +945,7 @@ impl AgentPanel {
         self.conversation_id = Some(record.id);
         self.messages = record.messages;
         self.ephemeral_system = None;
+        self.loaded_tool_groups.clear();
         self.slash_menu = None;
         self.rebuild_transcript();
         self.context_tokens = estimate_messages_tokens(&self.messages);
@@ -1335,6 +1342,7 @@ impl AgentPanel {
             self.library_items,
             &self.tags,
             self.permission,
+            &self.loaded_tool_groups,
         );
         // Compaction stores its summary as a system message. Fold any system
         // messages into the single leading system prompt so providers that
@@ -1359,9 +1367,91 @@ impl AgentPanel {
             api_key: provider.api_key.clone(),
             model,
             messages,
-            tools: tools::specs(),
+            tools: tools::specs_for(&self.loaded_tool_groups),
             max_steps: self.config.max_steps(),
         })
+    }
+
+    /// Apply one `load_tools` call. Validation is all-or-nothing so a typo in
+    /// one group never leaves the conversation half-loaded.
+    fn apply_load_tools(&mut self, arguments: &serde_json::Value) -> tools::ToolOutcome {
+        let requested = arguments
+            .get("groups")
+            .and_then(serde_json::Value::as_array)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|group| !group.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if requested.is_empty() {
+            return tools::ToolOutcome {
+                content: serde_json::json!({
+                    "ok": false,
+                    "error": "groups 不能为空；请传入系统提示目录中的组名。",
+                    "available_groups": tools::available_group_keys(),
+                })
+                .to_string(),
+                is_error: true,
+                summary: tr!("加载工具组失败", "Could not load tools").to_string(),
+                ..tools::ToolOutcome::default()
+            };
+        }
+        let unknown = requested
+            .iter()
+            .filter(|group| !tools::is_known_group(group))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unknown.is_empty() {
+            return tools::ToolOutcome {
+                content: serde_json::json!({
+                    "ok": false,
+                    "error": format!("未知工具组：{}", unknown.join("、")),
+                    "unknown_groups": unknown,
+                    "available_groups": tools::available_group_keys(),
+                })
+                .to_string(),
+                is_error: true,
+                summary: tr!("加载工具组失败", "Could not load tools").to_string(),
+                ..tools::ToolOutcome::default()
+            };
+        }
+        let mut newly_loaded = Vec::new();
+        let mut already_loaded = Vec::new();
+        let mut available_tools = Vec::new();
+        for group in &requested {
+            if !self.loaded_tool_groups.contains(group) {
+                self.loaded_tool_groups.push(group.clone());
+                newly_loaded.push(group.clone());
+                for name in tools::group_tool_names(group) {
+                    if !available_tools.contains(&name) {
+                        available_tools.push(name);
+                    }
+                }
+            } else {
+                already_loaded.push(group.clone());
+            }
+        }
+        tools::ToolOutcome {
+            content: serde_json::json!({
+                "ok": true,
+                "loaded_groups": newly_loaded,
+                "already_loaded": already_loaded,
+                "tools": available_tools,
+                "note": "工具已加入下一步请求的 tools；本轮剩余调用仍按当前步骤的工具列表执行。",
+            })
+            .to_string(),
+            summary: format!(
+                "{}：{}",
+                tr!("加载工具组", "Loaded tool groups"),
+                requested.join("、")
+            ),
+            ..tools::ToolOutcome::default()
+        }
     }
 
     fn start_loop(&mut self, cx: &mut Context<Self>) {
@@ -1488,6 +1578,7 @@ impl AgentPanel {
                     break;
                 }
                 step += 1;
+                let allowed_tools = tools::spec_names(&spec.tools);
                 let assistant_index = this
                     .update(cx, |this, cx| {
                         if generation != this.generation {
@@ -1693,28 +1784,43 @@ impl AgentPanel {
                         })
                         .unwrap_or(0);
                     let started = Instant::now();
-                    let worker_root = root.clone();
-                    let worker_cancel = this
-                        .update(cx, |this, _| this.stop.clone())
-                        .unwrap_or_else(|_| Arc::new(AtomicBool::new(true)));
-                    let worker_name = call.name.clone();
-                    let worker_args = arguments.clone();
-                    let worker_permission = this
-                        .update(cx, |this, _| this.permission)
-                        .unwrap_or_default();
-                    let outcome = cx
-                        .background_executor()
-                        .spawn(async move {
-                            tools::execute(
-                                &worker_root,
-                                selected,
-                                &worker_name,
-                                &worker_args,
-                                &worker_cancel,
-                                worker_permission,
-                            )
-                        })
-                        .await;
+                    let outcome = if call.name == "load_tools" {
+                        this.update(cx, |this, _| this.apply_load_tools(&arguments))
+                            .unwrap_or_else(|_| tools::ToolOutcome {
+                                content: serde_json::json!({
+                                    "ok": false,
+                                    "cancelled": true,
+                                })
+                                .to_string(),
+                                is_error: true,
+                                summary: tr!("已取消", "Cancelled").to_string(),
+                                ..tools::ToolOutcome::default()
+                            })
+                    } else if !allowed_tools.contains(&call.name) {
+                        tools::unloaded_tool_outcome(&call.name)
+                    } else {
+                        let worker_root = root.clone();
+                        let worker_cancel = this
+                            .update(cx, |this, _| this.stop.clone())
+                            .unwrap_or_else(|_| Arc::new(AtomicBool::new(true)));
+                        let worker_name = call.name.clone();
+                        let worker_args = arguments.clone();
+                        let worker_permission = this
+                            .update(cx, |this, _| this.permission)
+                            .unwrap_or_default();
+                        cx.background_executor()
+                            .spawn(async move {
+                                tools::execute(
+                                    &worker_root,
+                                    selected,
+                                    &worker_name,
+                                    &worker_args,
+                                    &worker_cancel,
+                                    worker_permission,
+                                )
+                            })
+                            .await
+                    };
                     let duration_ms = started.elapsed().as_millis();
                     let call_id = call.id.clone();
                     let content = if outcome.content.chars().count() > 24000 {
