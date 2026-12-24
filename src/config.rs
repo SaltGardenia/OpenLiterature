@@ -126,6 +126,41 @@ impl Default for BibtexConfig {
     }
 }
 
+/// PDF selection translation preferences. The service is deliberately empty by
+/// default: the page lists every configured agent model but never borrows the
+/// agent's active route until the user explicitly picks one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    /// Empty, `agent` or `google`.
+    pub service: String,
+    /// Explicit agent provider/model. Both stay empty until the user chooses.
+    pub provider_id: String,
+    pub model: String,
+    /// BCP-47-ish target code such as `zh-CN`.
+    pub target_lang: String,
+    /// Translate as soon as a selection is released.
+    pub auto_translate: bool,
+    /// Show the selected source text above the translation.
+    pub show_original: bool,
+    /// Extra instruction for the agent prompt.
+    pub custom_prompt: String,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            service: String::new(),
+            provider_id: String::new(),
+            model: String::new(),
+            target_lang: "zh-CN".into(),
+            auto_translate: false,
+            show_original: true,
+            custom_prompt: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -148,6 +183,7 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "ShortcutConfig::is_empty")]
     pub shortcuts: ShortcutConfig,
     pub bibtex: BibtexConfig,
+    pub translate: TranslateConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -787,6 +823,12 @@ pub fn save_shortcuts(shortcuts: &ShortcutConfig) -> Result<()> {
 pub fn save_bibtex(bibtex: &BibtexConfig) -> Result<()> {
     let mut config = load();
     config.bibtex = bibtex.clone();
+    save(&config)
+}
+
+pub fn save_translate(translate: &TranslateConfig) -> Result<()> {
+    let mut config = load();
+    config.translate = translate.clone();
     save(&config)
 }
 

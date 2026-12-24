@@ -5,6 +5,7 @@ pub mod import;
 pub mod library_db;
 pub mod meta;
 pub mod model;
+pub mod translate;
 pub mod zotero;
 
 use std::path::Path;

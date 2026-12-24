@@ -36,6 +36,7 @@ pub enum ReadingEvent {
         title: String,
         path: PathBuf,
     },
+    OpenTranslateSettings,
     NoteSaved {
         item_id: i64,
         note_path: PathBuf,
@@ -101,6 +102,7 @@ impl ReadingWorkspace {
                 title: title.clone(),
                 path: path.clone(),
             }),
+            PdfEvent::OpenTranslateSettings => cx.emit(ReadingEvent::OpenTranslateSettings),
         });
         let note_subscription = cx.subscribe(&note, |_, _, event: &NoteEvent, cx| match event {
             NoteEvent::Saved {
