@@ -39,6 +39,7 @@ pub enum ToolAccess {
 /// table lets the test below fail when a new tool is added without a decision.
 const TOOL_ACCESS: &[(&str, ToolAccess)] = &[
     // Read-only library and research tools.
+    ("load_tools", ToolAccess::Read),
     ("search_papers", ToolAccess::Read),
     ("fetch_url", ToolAccess::Read),
     ("library_list", ToolAccess::Read),
