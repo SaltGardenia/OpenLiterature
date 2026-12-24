@@ -14251,8 +14251,8 @@ impl OpenLiterature {
             tr!("正在下载更新", "Downloading update"),
             candidate.version,
             tr!(
-                "下载完成后可手动安装。",
-                "you can install it once the download finishes."
+                "下载完成后点击“安装更新”；macOS 与 Windows 会自动关闭并重启。",
+                "Click “Install update” when the download finishes; on macOS and Windows the app closes and reopens automatically."
             )
         );
         cx.spawn(async move |this, cx| {
@@ -14292,8 +14292,8 @@ impl OpenLiterature {
                             tr!("更新已下载", "Update downloaded"),
                             this.update.latest.clone().unwrap_or_default(),
                             tr!(
-                                "点击“安装更新”启动安装程序。",
-                                "Click “Install update” to launch the installer."
+                                "点击“安装更新”；macOS 与 Windows 会自动关闭、安装并重新打开。",
+                                "Click “Install update”; on macOS and Windows the app closes, installs, and reopens automatically."
                             )
                         );
                     }
@@ -14329,7 +14329,12 @@ impl OpenLiterature {
             return;
         };
         self.update.phase = update::UpdatePhase::Installing;
-        self.update.message = tr!("正在启动安装程序…", "Launching the installer…").to_string();
+        self.update.message = tr!(
+            "正在保存笔记并准备安装…",
+            "Saving notes and preparing installation…"
+        )
+        .to_string();
+        self.persist_open_notes(cx);
         match update::install(&path) {
             Ok(quit) => {
                 if let Some(version) = self.update.latest.clone() {
@@ -14337,13 +14342,24 @@ impl OpenLiterature {
                     self.update_installed_notice = Some(version);
                 }
                 if quit {
+                    self.update.message = tr!(
+                        "正在关闭应用并安装更新，完成后会自动重新打开…",
+                        "Closing the app to install the update; it will reopen automatically…"
+                    )
+                    .to_string();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
-                            .timer(Duration::from_millis(900))
+                            .timer(Duration::from_millis(400))
                             .await;
                         let _ = this.update(cx, |_, cx| cx.quit());
                     })
                     .detach();
+                } else {
+                    self.update.message = tr!(
+                        "已启动安装程序，请按提示完成安装。",
+                        "The installer is open; follow its steps to finish."
+                    )
+                    .to_string();
                 }
             }
             Err(error) => {
@@ -14594,8 +14610,8 @@ impl OpenLiterature {
                 .line_height(px(13.))
                 .text_color(rgb(theme::colors().faint))
                 .child(tr!(
-                    "发现新版本后会后台自动下载；安装由你手动触发，安装前请保存笔记。",
-                    "New versions download in the background; installation is manual. Save your notes first."
+                    "发现新版本后会后台自动下载；macOS 与 Windows 会先保存笔记，再关闭应用、静默升级并自动重新打开。",
+                    "New versions download in the background. On macOS and Windows, installing saves your notes, closes the app, upgrades silently, and reopens it automatically."
                 )),
         );
         card
