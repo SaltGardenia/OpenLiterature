@@ -41,6 +41,7 @@ use crate::{
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
+        translate_page::{TranslatePage, TranslatePageEvent},
         web_page::WebPage,
     },
     update,
@@ -566,6 +567,7 @@ enum PageKind {
     LibraryStats,
     CitationGraph,
     BibExport,
+    Translate,
     Templates,
     Prompts,
     Models,
@@ -701,7 +703,7 @@ impl TopMenu {
                 TopMenuAction::Graph,
                 TopMenuAction::CitationGraph,
             ],
-            Self::Tools => &[TopMenuAction::ExportBib],
+            Self::Tools => &[TopMenuAction::ExportBib, TopMenuAction::Translate],
             Self::Agent => &[
                 TopMenuAction::Prompts,
                 TopMenuAction::Skills,
@@ -723,6 +725,7 @@ enum TopMenuAction {
     Graph,
     CitationGraph,
     ExportBib,
+    Translate,
     Prompts,
     Skills,
     Mcp,
@@ -739,6 +742,7 @@ impl TopMenuAction {
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
+            Self::Translate => tr!("划词翻译", "Selection translation"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
@@ -1296,6 +1300,10 @@ enum TabContent {
     },
     BibExport {
         entity: Entity<BibExportPage>,
+        _subscription: gpui::Subscription,
+    },
+    Translate {
+        entity: Entity<TranslatePage>,
         _subscription: gpui::Subscription,
     },
 }
@@ -2604,6 +2612,43 @@ impl OpenLiterature {
         }
     }
 
+    fn open_translate_tab(&mut self, cx: &mut Context<Self>) {
+        let existing = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::Translate { entity, .. }) => Some((tab.id, entity.clone())),
+            _ => None,
+        });
+        if let Some((id, entity)) = existing {
+            entity.update(cx, |page, cx| page.refresh_agent(cx));
+            self.active_tab = Some(id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| TranslatePage::new(cx));
+        let subscription =
+            cx.subscribe(
+                &entity,
+                |this, _, event: &TranslatePageEvent, cx| match event {
+                    TranslatePageEvent::OpenModels => {
+                        this.open_agent_tool_page(AgentToolPage::Models, cx)
+                    }
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Translate,
+            content: Some(TabContent::Translate {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     fn pin_citation_keys(&mut self, keys: Vec<(i64, String)>, cx: &mut Context<Self>) {
         let mut changed = 0usize;
         let mut failed = 0usize;
@@ -3287,6 +3332,7 @@ impl OpenLiterature {
                     path.clone(),
                     cx,
                 ),
+                PdfEvent::OpenTranslateSettings => this.open_translate_tab(cx),
             },
         );
         let id = self.next_tab_id;
@@ -3409,6 +3455,7 @@ impl OpenLiterature {
                         path.clone(),
                         cx,
                     ),
+                    ReadingEvent::OpenTranslateSettings => this.open_translate_tab(cx),
                     ReadingEvent::NoteSaved {
                         item_id,
                         note_path,
@@ -3547,6 +3594,7 @@ impl OpenLiterature {
             | Some(TabContent::Stats { .. })
             | Some(TabContent::CitationGraph { .. })
             | Some(TabContent::BibExport { .. })
+            | Some(TabContent::Translate { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -3671,6 +3719,7 @@ impl OpenLiterature {
             PageKind::LibraryStats => tr!("文献库统计", "Library analytics").to_string(),
             PageKind::CitationGraph => tr!("引用关系图", "Citation graph").to_string(),
             PageKind::BibExport => tr!("导出 BibTeX", "Export BibTeX").to_string(),
+            PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -3738,6 +3787,7 @@ impl OpenLiterature {
             PageKind::LibraryStats => "columns",
             PageKind::CitationGraph => "network",
             PageKind::BibExport => "download",
+            PageKind::Translate => "globe",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -7956,7 +8006,7 @@ impl OpenLiterature {
                 kind,
                 Some(PageKind::Graph | PageKind::LibraryStats | PageKind::CitationGraph)
             ),
-            TopMenu::Tools => matches!(kind, Some(PageKind::BibExport)),
+            TopMenu::Tools => matches!(kind, Some(PageKind::BibExport | PageKind::Translate)),
             TopMenu::Agent => matches!(
                 kind,
                 Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
@@ -7998,6 +8048,7 @@ impl OpenLiterature {
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
             TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
+            TopMenuAction::Translate => self.open_translate_tab(cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
@@ -10161,6 +10212,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let translate_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Translate { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -10252,6 +10312,17 @@ impl OpenLiterature {
                 None => div().into_any_element(),
             },
             Some((PageKind::BibExport, _, _, _, _)) => match bib_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::Translate, _, _, _, _)) => match translate_entity {
                 Some(page) => div()
                     .flex()
                     .flex_col()
