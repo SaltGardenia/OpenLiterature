@@ -35,6 +35,21 @@ const ANNOTATION_COLORS: [u32; 8] = [
 #[derive(Clone, Debug)]
 pub enum PdfEvent {
     Closed,
+    /// The reader's current sentence selection changed. `None` clears the
+    /// inline reference offered above the agent composer.
+    SelectionChanged {
+        text: Option<String>,
+        page: Option<usize>,
+        title: String,
+        path: PathBuf,
+    },
+    /// The user asked the agent about the selected sentence.
+    AskAi {
+        text: String,
+        page: usize,
+        title: String,
+        path: PathBuf,
+    },
 }
 
 impl EventEmitter<PdfEvent> for PdfWorkspace {}
@@ -221,6 +236,9 @@ pub struct PdfWorkspace {
     selection: Option<TextSelection>,
     selected_text: Option<SelectedText>,
     selection_finished: bool,
+    /// Last selection offered to the agent composer, so drag updates only
+    /// notify the app when the text actually changes.
+    published_selection: Option<String>,
     selected_annotation: Option<u64>,
     selection_annotation_mode: AnnotationKind,
     annotations_open: bool,
@@ -304,6 +322,7 @@ impl PdfWorkspace {
             selection: None,
             selected_text: None,
             selection_finished: false,
+            published_selection: None,
             selected_annotation: None,
             selection_annotation_mode: AnnotationKind::Highlight,
             annotations_open: false,
@@ -446,6 +465,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.publish_selection(cx);
         if self.mode == ReadMode::Page {
             self.enqueue_page(self.page);
         } else {
@@ -464,6 +484,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.publish_selection(cx);
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         if mode == ReadMode::Scroll {
             self.enqueue_scroll_window(cx);
@@ -483,6 +504,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.publish_selection(cx);
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         self.enqueue_page(page);
         self.pump_render(cx);
@@ -613,6 +635,7 @@ impl PdfWorkspace {
             }
             Tool::Note | Tool::Eraser => {}
         }
+        self.publish_selection(cx);
         cx.notify();
     }
 
@@ -628,6 +651,7 @@ impl PdfWorkspace {
             self.selection = None;
             self.selected_text = None;
             self.selection_finished = false;
+            self.publish_selection(cx);
             cx.notify();
             return None;
         }
@@ -642,6 +666,7 @@ impl PdfWorkspace {
             self.selection = None;
             self.selected_text = None;
             self.selection_finished = false;
+            self.publish_selection(cx);
             cx.notify();
             return None;
         }
@@ -649,6 +674,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.publish_selection(cx);
         cx.notify();
         id
     }
@@ -688,6 +714,7 @@ impl PdfWorkspace {
         self.selected_text = None;
         self.selection_finished = false;
         self.selected_annotation = Some(id);
+        self.publish_selection(cx);
         self.comment_editor.update(cx, |editor, cx| {
             editor.set_value(comment, window, cx);
         });
@@ -962,6 +989,61 @@ impl PdfWorkspace {
         cx.write_to_clipboard(ClipboardItem::new_string(selected.text.clone()));
         self.notice = Some(tr!("已复制选中文字", "Copied selected text").to_string());
         cx.notify();
+    }
+
+    /// Publish the current sentence selection to the app so the agent composer
+    /// can offer it as an inline reference. Only finished, non-empty
+    /// selections are surfaced; clearing the selection clears the reference.
+    fn publish_selection(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .selection_finished
+            .then(|| self.selected_text.as_ref())
+            .flatten()
+            .map(|selected| {
+                selected
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|text| !text.is_empty());
+        if text == self.published_selection {
+            return;
+        }
+        self.published_selection = text.clone();
+        let page = text
+            .as_ref()
+            .and_then(|_| self.selection.map(|selection| selection.page + 1));
+        cx.emit(PdfEvent::SelectionChanged {
+            text,
+            page,
+            title: self.item_title.clone(),
+            path: self.pdf_path.clone(),
+        });
+    }
+
+    fn ask_ai_about_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_text.as_ref() else {
+            return;
+        };
+        let text = selected
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            return;
+        }
+        let page = self
+            .selection
+            .map(|selection| selection.page + 1)
+            .unwrap_or(self.page + 1);
+        cx.emit(PdfEvent::AskAi {
+            text,
+            page,
+            title: self.item_title.clone(),
+            path: self.pdf_path.clone(),
+        });
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1279,6 +1361,7 @@ impl PdfWorkspace {
                 this.selection = None;
                 this.selected_text = None;
                 this.selection_finished = false;
+                this.publish_selection(cx);
                 cx.notify();
             }))
             .child(
@@ -1827,7 +1910,7 @@ impl PdfWorkspace {
             right = right.max(rect.x + rect.w);
             bottom = bottom.max(rect.y + rect.h);
         }
-        let popup_width = 330.0;
+        let popup_width = 400.0;
         let popup_height = 78.0;
         let center_x = (left + right) / 2.0 * width;
         let popup_left =
@@ -1940,7 +2023,7 @@ impl PdfWorkspace {
             );
         }
         div()
-            .w(px(330.))
+            .w(px(400.))
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1980,6 +2063,7 @@ impl PdfWorkspace {
                                 this.selection = None;
                                 this.selected_text = None;
                                 this.selection_finished = false;
+                                this.publish_selection(cx);
                                 cx.notify();
                             }))
                             .child(ui::icon("x", 9., theme::colors().faint)),
@@ -2012,6 +2096,34 @@ impl PdfWorkspace {
                         cx,
                     ))
                     .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pdf-selection-ask-ai")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgba((theme::colors().accent << 8) | 0x22))
+                            .hover(|style| style.opacity(0.9))
+                            .tooltip(ui::tooltip(tr!(
+                                "针对选中句子新建 Agent 对话",
+                                "Ask the agent about this sentence"
+                            )))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ask_ai_about_selection(cx);
+                            }))
+                            .child(ui::icon("sparkles", 10., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(tr!("问问 AI", "Ask AI")),
+                            ),
+                    )
                     .child(
                         div()
                             .id("pdf-selection-copy")

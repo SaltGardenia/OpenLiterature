@@ -37,6 +37,7 @@ mod pdf;
 mod schedule;
 mod skills;
 mod web;
+mod workspace_page;
 
 pub(super) const USER_AGENT: &str =
     "OpenLiterature/0.1 (literature agent; mailto:openliterature@example.com)";
@@ -318,6 +319,7 @@ pub fn specs() -> Vec<Value> {
     specs.extend(import_tools::specs());
     specs.extend(pdf::specs());
     specs.extend(web::specs());
+    specs.extend(workspace_page::specs());
     specs.extend(files::specs());
     specs.extend(general::specs());
     specs.extend(skills::specs());
@@ -371,6 +373,7 @@ fn run(
                 import_tools::execute(root, selected, name, args),
                 pdf::execute(root, selected, name, args),
                 web::execute(root, selected, name, args),
+                workspace_page::execute(name, args),
                 files::execute(root, selected, name, args),
                 general::execute(root, name, args, cancel),
                 skills::execute(root, selected, name, args),
@@ -1884,6 +1887,8 @@ pub fn tool_label(name: &str) -> String {
     match name {
         "search_papers" => "检索文献",
         "fetch_url" => "读取网页",
+        "workspace_page_read" => "读取工作区页面",
+        "workspace_page_act" => "操作工作区页面",
         "library_list" => "查看书库",
         "library_get" => "读取条目",
         "library_update" => "更新元数据",
@@ -1924,6 +1929,7 @@ pub fn tool_label(name: &str) -> String {
         "zotero_import" => "迁移 Zotero",
         "pdf_info" => "PDF 信息",
         "pdf_read" => "读取 PDF",
+        "pdf_search" => "检索 PDF",
         "pdf_outline" => "PDF 大纲",
         "pdf_to_markdown" => "PDF 转 Markdown",
         "pdf_ocr" => "OCR",
@@ -2009,8 +2015,9 @@ pub fn system_prompt(
 - 书库读写：library_list、library_get、library_update、library_stats、library_duplicates、library_merge、library_trash、library_export。
 - 结构组织：collection_list/create/update/delete/items、tag_list/rename/delete、reading_status_set/list、relation_add/remove、project_list/create/update/delete/items。
 - 导入迁移：library_import（arXiv/DOI）、library_add_pdf（URL）、library_import_pdf（本地 PDF）、library_scan_dir（目录扫描）、library_import_file（BibTeX/RIS/CSL JSON）、zotero_import。
-- PDF：pdf_info、pdf_read、pdf_to_markdown、pdf_ocr、pdf_annotations、pdf_render_pages、pdf_compare。
+- PDF：pdf_info、pdf_search、pdf_read、pdf_to_markdown、pdf_ocr、pdf_annotations、pdf_render_pages、pdf_compare。
 - 学术网络：search_papers、paper_lookup、paper_references、paper_citations、paper_related、paper_versions、paper_status、author_search、venue_search、search_crossref、search_arxiv、search_semantic_scholar、fetch_url。
+- 主工作区网页：workspace_page_read（读取当前打开的外部页面）、workspace_page_act（点击/输入/滚动/执行页面 JS）。
 - 文件与引用：file_list/read/write/move/search、read/write/edit/apply_patch、glob、grep、bibtex_check、latex_check。
 - 通用执行：bash（Windows 为 pwsh）、job_list/job_output/job_kill、web_search、web_fetch、present。
 - 扩展：skill/skill_list/skill_read、schedule_create/list/view/edit/update/delete、export_xlsx、export_pptx、mcp_list/list_mcp_resources/list_mcp_resource_templates/read_mcp_resource；配置的 MCP 工具以 mcp__<server>__<tool> 出现。
@@ -2022,7 +2029,9 @@ pub fn system_prompt(
 3. 检索优先 search_papers；经典/高影响用 sort=”cited”，最新进展用 sort=”recent”。需要会议/期刊限定时用 venue 或 venue_search 先确认名称。
 4. 导入用 library_import 并优先传 arXiv id；有开放获取 pdf_url 时一并传入。提示已存在时不要重复导入，用 library_list 找到后更新。
 5. 导入后用 library_get 核对标题、作者、年份、venue、DOI、摘要；缺失字段用 library_update 补齐。不要编造作者、年份、DOI、页码或摘要；无法确认的字段留空并说明。
-6. 阅读论文先 pdf_read（1-based 页码），扫描版用 pdf_ocr。需要全文分析时先 pdf_to_markdown 或分批 pdf_read，不要假设 PDF 内容。
+6. 阅读论文先 pdf_search 定位关键词、再用 pdf_read 读命中的页码（1-based）；扫描版用 pdf_ocr。需要全文分析时先 pdf_to_markdown 或分批 pdf_read，不要假设 PDF 内容。
+6.1 用户选中论文句子提问时，先用 pdf_search 在该 PDF 中检索句子里的关键短语，再用 pdf_read 读取命中的页面及相邻页，回答要引用页码，不要只凭这句话猜测上下文。
+6.2 用户提到“这个页面/当前网页”时先用 workspace_page_read 读取主工作区当前外部页面；要点击条目、填入搜索框或滚动时用 workspace_page_act，元素编号来自最近一次快照。没有打开外部页面时明确说明。
 7. 引用脉络用 paper_references（向前）和 paper_citations（向后）；版本关系用 paper_versions 找候选，再用 relation_add kind=version_of 记录。撤稿/更正检查用 paper_status。
 8. 分类用 collection_create 建树，再 collection_items 批量加入；标签用 library_update 的 add_tags/remove_tags，同义标签用 tag_rename 合并。
 9. 写笔记用 note_write，默认 append 到 notes.md；总结建议包含：一句话结论、研究问题、方法、关键结果、局限、与库内其他工作的关系（相关处用 [[笔记标题]] 双链）。用用户使用的语言，默认中文。

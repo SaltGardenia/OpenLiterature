@@ -22,7 +22,7 @@ use gpui_platform::application;
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
 use crate::{
-    agent::{AgentEvent, AgentPanel, ReferenceTarget},
+    agent::{AgentEvent, AgentPanel, ReferenceTarget, SelectionReference},
     assets, config,
     data::{
         self, library_db, meta,
@@ -579,6 +579,40 @@ impl WebPageKind {
             Self::Coolpaper => "coolpaper",
             Self::HuggingFace => "Hugging Face",
             Self::PapersWithCode => "paper with code",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ccfddl => "ccfddl",
+            Self::Coolpaper => "coolpaper",
+            Self::HuggingFace => "huggingface",
+            Self::PapersWithCode => "paperswithcode",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        let normalized = key
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "ccfddl" => Some(Self::Ccfddl),
+            "coolpaper" => Some(Self::Coolpaper),
+            "huggingface" | "huggingfacedailypaper" => Some(Self::HuggingFace),
+            "paperswithcode" | "paperwithcode" => Some(Self::PapersWithCode),
+            _ => None,
+        }
+    }
+
+    fn from_page_kind(kind: &PageKind) -> Option<Self> {
+        match kind {
+            PageKind::Ccfddl => Some(Self::Ccfddl),
+            PageKind::Coolpaper => Some(Self::Coolpaper),
+            PageKind::HuggingFace => Some(Self::HuggingFace),
+            PageKind::PapersWithCode => Some(Self::PapersWithCode),
+            _ => None,
         }
     }
 
@@ -1436,6 +1470,9 @@ struct OpenLiterature {
     onboarding_error: Option<String>,
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
+    /// Last external page the user opened or viewed. Tool calls fall back to
+    /// it when the active tab is not a web page.
+    last_web_page: Option<WebPageKind>,
     next_tab_id: u64,
     ccfddl_page: Option<WebPage>,
     ccfddl_error: Option<String>,
@@ -1450,6 +1487,9 @@ struct OpenLiterature {
     selected_dir: PathBuf,
     tree_selection: HashSet<PathBuf>,
     tree_anchor: Option<PathBuf>,
+    /// Sentence selected in the active PDF reader, offered to the agent
+    /// composer alongside the library-tree references.
+    pdf_selection_reference: Option<ReferenceTarget>,
     tree_rows: Vec<TreeRow>,
     tree_dirty: bool,
     tree_scroll: UniformListScrollHandle,
@@ -1915,6 +1955,19 @@ impl OpenLiterature {
             .detach();
         }
 
+        // Page tools enqueue requests from the background executor; this UI
+        // task evaluates them in the embedded page and reports back through
+        // the page's AgentResult IPC message.
+        {
+            let requests = crate::agent::page_bridge::init();
+            cx.spawn(async move |this, cx| {
+                while let Ok(request) = requests.recv().await {
+                    let _ = this.update(cx, |this, cx| this.dispatch_page_request(request, cx));
+                }
+            })
+            .detach();
+        }
+
         let mut app = Self {
             library: loaded.library,
             notice: loaded.notice,
@@ -1944,6 +1997,7 @@ impl OpenLiterature {
             onboarding_error: None,
             tabs,
             active_tab: Some(1),
+            last_web_page: None,
             next_tab_id: 2,
             ccfddl_page: None,
             ccfddl_error: None,
@@ -1958,6 +2012,7 @@ impl OpenLiterature {
             selected_dir,
             tree_selection: HashSet::new(),
             tree_anchor: None,
+            pdf_selection_reference: None,
             tree_rows: Vec::new(),
             tree_dirty: true,
             tree_scroll: UniformListScrollHandle::new(),
@@ -2187,6 +2242,61 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn active_web_page_kind(&self) -> Option<WebPageKind> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.active_tab)?;
+        WebPageKind::from_page_kind(&tab.kind)
+    }
+
+    /// The page tools use the active tab when it is a web page, and otherwise
+    /// remember the last external page the user was viewing.
+    fn current_web_page_kind(&self) -> Option<WebPageKind> {
+        self.active_web_page_kind().or(self.last_web_page)
+    }
+
+    fn dispatch_page_request(
+        &mut self,
+        request: crate::agent::page_bridge::PageRequest,
+        _cx: &mut Context<Self>,
+    ) {
+        let kind = match request.page.as_deref() {
+            Some(page) => WebPageKind::from_key(page),
+            None => self.current_web_page_kind(),
+        };
+        let Some(kind) = kind else {
+            let message = if request.page.is_some() {
+                tr!(
+                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode",
+                    "Unknown external page; expected ccfddl, coolpaper, huggingface or paperswithcode"
+                )
+                .to_string()
+            } else {
+                tr!(
+                    "主工作区当前没有打开外部页面，请先打开 ccfddl、coolpaper、Hugging Face 或 paper with code",
+                    "No external page is open in the workspace; open ccfddl, coolpaper, Hugging Face or paper with code first"
+                )
+                .to_string()
+            };
+            crate::agent::page_bridge::complete(request.id, Err(message));
+            return;
+        };
+        let Some(page) = self.web_page(kind) else {
+            crate::agent::page_bridge::complete(
+                request.id,
+                Err(tr!(
+                    "该页面尚未创建或创建失败，请先在主工作区打开一次",
+                    "The page has not been created or failed to load; open it in the workspace first"
+                )
+                .to_string()),
+            );
+            return;
+        };
+        let script = crate::agent::page_bridge::command_script(request.id, &request.command);
+        page.evaluate_script(&script);
+    }
+
     fn web_page(&self, kind: WebPageKind) -> Option<&WebPage> {
         match kind {
             WebPageKind::Ccfddl => self.ccfddl_page.as_ref(),
@@ -2223,7 +2333,7 @@ impl OpenLiterature {
         };
         match WebPage::new(window, cx, kind.url(), script) {
             Ok(page) => {
-                let messages = (kind != WebPageKind::Ccfddl).then(|| page.messages());
+                let messages = page.messages();
                 match kind {
                     WebPageKind::Ccfddl => {
                         self.ccfddl_page = Some(page);
@@ -2242,9 +2352,7 @@ impl OpenLiterature {
                         self.papers_with_code_error = None;
                     }
                 }
-                if let Some(messages) = messages {
-                    self.listen_to_page(kind, messages, cx);
-                }
+                self.listen_to_page(kind, messages, cx);
             }
             Err(error) => match kind {
                 WebPageKind::Ccfddl => self.ccfddl_error = Some(error.to_string()),
@@ -2264,6 +2372,7 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         self.ensure_web_page(kind, window, cx);
+        self.last_web_page = Some(kind);
         let page_kind = match kind {
             WebPageKind::Ccfddl => PageKind::Ccfddl,
             WebPageKind::Coolpaper => PageKind::Coolpaper,
@@ -2333,6 +2442,18 @@ impl OpenLiterature {
                         if ui::web_page::is_web_url(&url) {
                             cx.open_url(&url);
                         }
+                    }
+                    ui::web_page::PageMessage::AgentResult { id, ok, result } => {
+                        let value = serde_json::from_str(&result)
+                            .unwrap_or(serde_json::Value::String(result));
+                        crate::agent::page_bridge::complete(
+                            id,
+                            if ok {
+                                Ok(value)
+                            } else {
+                                Err(value.as_str().unwrap_or("页面脚本执行失败").to_string())
+                            },
+                        );
                     }
                 });
             }
@@ -2608,11 +2729,37 @@ impl OpenLiterature {
             return;
         };
         let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), window, cx));
-        let subscription = cx.subscribe(&workspace, |this, workspace, event: &PdfEvent, cx| {
-            if matches!(event, PdfEvent::Closed) {
-                this.close_tab_for_pdf_entity(workspace.entity_id(), cx);
-            }
-        });
+        let subscription =
+            cx.subscribe(
+                &workspace,
+                |this, workspace, event: &PdfEvent, cx| match event {
+                    PdfEvent::Closed => this.close_tab_for_pdf_entity(workspace.entity_id(), cx),
+                    PdfEvent::SelectionChanged {
+                        text,
+                        page,
+                        title,
+                        path,
+                    } => this.set_pdf_selection_reference(
+                        text.clone(),
+                        *page,
+                        title.clone(),
+                        path.clone(),
+                        cx,
+                    ),
+                    PdfEvent::AskAi {
+                        text,
+                        page,
+                        title,
+                        path,
+                    } => this.ask_ai_about_pdf_selection(
+                        text.clone(),
+                        *page,
+                        title.clone(),
+                        path.clone(),
+                        cx,
+                    ),
+                },
+            );
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
@@ -2699,6 +2846,13 @@ impl OpenLiterature {
             return;
         };
         let tab = self.tabs.remove(index);
+        if WebPageKind::from_page_kind(&tab.kind) == self.last_web_page {
+            self.last_web_page = self
+                .tabs
+                .iter()
+                .rev()
+                .find_map(|tab| WebPageKind::from_page_kind(&tab.kind));
+        }
         if tab.kind == PageKind::Settings {
             self.settings_open = false;
             self.shortcut_recording = None;
@@ -2746,6 +2900,10 @@ impl OpenLiterature {
             )
         }) {
             let id = tab.id;
+            if self.pdf_selection_reference.is_some() {
+                self.pdf_selection_reference = None;
+                self.sync_agent_references(cx);
+            }
             self.close_tab_inner(id, cx);
         }
     }
@@ -6156,6 +6314,15 @@ impl Render for OpenLiterature {
         if context_changed {
             cx.notify();
         }
+        let page_context = self
+            .current_web_page_kind()
+            .map(|kind| format!("{}（{}）", kind.name(), kind.url()));
+        let page_changed = self
+            .agent
+            .update(cx, |agent, cx| agent.set_active_page(page_context, cx));
+        if page_changed {
+            cx.notify();
+        }
         let mut body = div()
             .relative()
             .flex()
@@ -7891,12 +8058,71 @@ impl OpenLiterature {
                     path: path.clone(),
                     name,
                     is_dir: path.is_dir(),
+                    selection: None,
                 }
             })
             .collect::<Vec<_>>();
         references.sort_by(|left, right| left.name.cmp(&right.name));
+        if let Some(selection) = self.pdf_selection_reference.clone() {
+            references.insert(0, selection);
+        }
         self.agent
             .update(cx, |agent, cx| agent.set_references(references, cx));
+    }
+
+    fn set_pdf_selection_reference(
+        &mut self,
+        text: Option<String>,
+        page: Option<usize>,
+        title: String,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let next = text.filter(|text| !text.trim().is_empty()).map(|text| {
+            let page = page.unwrap_or(1);
+            let mut excerpt = text.chars().take(42).collect::<String>();
+            if text.chars().count() > 42 {
+                excerpt.push('…');
+            }
+            ReferenceTarget {
+                path,
+                name: format!("{} {page} · {excerpt}", tr!("第", "p.")),
+                is_dir: false,
+                selection: Some(SelectionReference { text, title, page }),
+            }
+        });
+        if self.pdf_selection_reference == next {
+            return;
+        }
+        self.pdf_selection_reference = next;
+        self.sync_agent_references(cx);
+    }
+
+    fn ask_ai_about_pdf_selection(
+        &mut self,
+        text: String,
+        page: usize,
+        title: String,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if i18n::is_zh() {
+            format!(
+                "我在论文《{title}》第 {page} 页选中了这句话：\n\n「{text}」\n\n请先用 pdf_search 在这篇论文中检索与这句话相关的上下文，必要时再用 pdf_read 读取该页及相邻页，然后回答：这句话是什么意思？它在论文论证中起什么作用？\n\nPDF 路径：{}",
+                path.display()
+            )
+        } else {
+            format!(
+                "I selected this sentence on page {page} of “{title}”:\n\n“{text}”\n\nFirst search this paper with pdf_search for the surrounding context, then read the page and its neighbours with pdf_read if needed. Answer: what does this sentence mean, and what role does it play in the paper's argument?\n\nPDF path: {}",
+                path.display()
+            )
+        };
+        self.show_details = true;
+        self.pdf_selection_reference = None;
+        self.sync_agent_references(cx);
+        self.agent
+            .update(cx, |agent, cx| agent.ask_about_selection(prompt, cx));
+        cx.notify();
     }
 
     fn rebuild_tree_rows(&mut self) {
@@ -8426,6 +8652,9 @@ impl OpenLiterature {
                             if let PageKind::Item(item_id) = kind {
                                 this.selected = Some(item_id);
                                 this.reset_detail_scroll();
+                            }
+                            if let Some(page) = WebPageKind::from_page_kind(&kind) {
+                                this.last_web_page = Some(page);
                             }
                             this.active_tab = Some(tab_id);
                             this.search_menu_open = false;

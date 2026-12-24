@@ -3,6 +3,7 @@
 pub mod config;
 pub mod llm;
 pub mod mcp;
+pub mod page_bridge;
 pub mod panel;
 pub mod scheduler;
 pub mod skills;
@@ -10,7 +11,7 @@ pub mod tools;
 
 use serde::{Deserialize, Serialize};
 
-pub use panel::{AgentEvent, AgentPanel, ReferenceTarget};
+pub use panel::{AgentEvent, AgentPanel, ReferenceTarget, SelectionReference};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolCall {
