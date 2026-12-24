@@ -1584,6 +1584,8 @@ struct OpenLiterature {
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
     tab_menu: Option<TabMenu>,
+    /// Position of the titlebar's online-library menu while it is open.
+    online_library_menu: Option<gpui::Point<Pixels>>,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -2152,6 +2154,7 @@ impl OpenLiterature {
             columns_menu: None,
             tag_menu: None,
             tab_menu: None,
+            online_library_menu: None,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -6947,6 +6950,11 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        if self.online_library_menu.is_some() {
+            self.online_library_menu = None;
+            cx.notify();
+            return;
+        }
         if self.tag_menu.is_some() {
             self.tag_menu = None;
             cx.notify();
@@ -7118,6 +7126,51 @@ impl OpenLiterature {
                     theme::colors().muted
                 },
             ))
+    }
+
+    /// Text-only titlebar action. The right side of the titlebar shows words
+    /// instead of icons so the actions stay readable without tooltips.
+    fn titlebar_text_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        tooltip_text: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .bg(if active {
+                rgb(theme::colors().active)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
+            .on_click(cx.listener(on_click))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(if active {
+                        theme::semibold()
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if active {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(label),
+            )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -7399,6 +7452,25 @@ impl Render for OpenLiterature {
         if self.tab_menu.is_some() {
             root = root.child(self.render_tab_menu(cx));
         }
+        if self.online_library_menu.is_some() {
+            // Dismiss the editor-style menu on any click outside it.
+            root = root.child(
+                div()
+                    .id("online-library-menu-backdrop")
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .bg(rgba(0x00000000))
+                    .occlude()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.online_library_menu = None;
+                        cx.notify();
+                    })),
+            );
+            root = root.child(self.render_online_library_menu(cx));
+        }
         if self.column_resize.is_some() {
             root = root.child(self.render_column_resize_overlay(cx));
         }
@@ -7473,6 +7545,8 @@ impl OpenLiterature {
                 .iter()
                 .any(|tab| tab.id == id && tab.kind == PageKind::PapersWithCode)
         });
+        let online_library_active =
+            coolpaper_active || huggingface_active || papers_with_code_active;
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -7489,42 +7563,14 @@ impl OpenLiterature {
             .border_b_1()
             .border_color(rgb(theme::colors().border))
             .child(
+                // Reserve the traffic-light / window-edge area without showing
+                // an app icon or wordmark in the titlebar.
                 div()
-                    .id("titlebar-brand")
-                    .window_control_area(WindowControlArea::Drag)
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                    .id("titlebar-leading-space")
+                    .w(brand_padding)
                     .h_full()
-                    .pl(brand_padding)
-                    .pr(px(14.))
-                    .child(
-                        div()
-                            .id("titlebar-home")
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .tooltip(ui::tooltip(tr!("打开主页", "Open home")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_home_tab(cx);
-                            }))
-                            .child(
-                                gpui::img("branding/icon-256.png".to_string())
-                                    .size(px(24.))
-                                    .rounded(px(6.))
-                                    .overflow_hidden(),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(16.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child("OpenLiterature"),
-                            ),
-                    ),
+                    .flex_shrink_0()
+                    .window_control_area(WindowControlArea::Drag),
             )
             .child(
                 div()
@@ -7591,42 +7637,50 @@ impl OpenLiterature {
                             this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
                         },
                     ))
-                    .child(self.icon_button_with_tooltip(
-                        "open-coolpaper",
-                        "newspaper",
-                        tr!(
-                            "打开 papers.cool 论文推荐",
-                            "Open papers.cool paper recommendations"
-                        ),
-                        coolpaper_active,
-                        cx,
-                        |this, _, window, cx| {
-                            this.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
-                        },
-                    ))
-                    .child(self.icon_button_with_tooltip(
-                        "open-huggingface",
-                        "smile",
-                        tr!(
-                            "打开 Hugging Face 每日论文",
-                            "Open Hugging Face daily papers"
-                        ),
-                        huggingface_active,
-                        cx,
-                        |this, _, window, cx| {
-                            this.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
-                        },
-                    ))
-                    .child(self.icon_button_with_tooltip(
-                        "open-papers-with-code",
-                        "code",
-                        tr!("打开 Papers with Code", "Open Papers with Code"),
-                        papers_with_code_active,
-                        cx,
-                        |this, _, window, cx| {
-                            this.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
-                        },
-                    )),
+                    .child(
+                        div()
+                            .id("open-online-library")
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .bg(if online_library_active {
+                                rgb(theme::colors().active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("在线文献库", "Online libraries")))
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                this.online_library_menu = if this.online_library_menu.is_some() {
+                                    None
+                                } else {
+                                    Some(event.position())
+                                };
+                                this.columns_menu = None;
+                                this.tag_menu = None;
+                                this.tab_menu = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(if online_library_active {
+                                        theme::semibold()
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if online_library_active {
+                                        theme::colors().text_strong
+                                    } else {
+                                        theme::colors().text
+                                    }))
+                                    .child(tr!("在线文献库", "Online libraries")),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -7738,7 +7792,6 @@ impl OpenLiterature {
                                         this.settings_section = SettingsSection::About;
                                         this.open_settings(window, cx);
                                     }))
-                                    .child(ui::icon("download", 9., theme::colors().accent))
                                     .child(
                                         div()
                                             .text_size(px(9.))
@@ -7749,18 +7802,20 @@ impl OpenLiterature {
                             )
                         },
                     )
-                    .child(self.icon_button(
+                    .child(self.titlebar_text_button(
                         "open-settings",
-                        "settings",
+                        tr!("设置", "Settings"),
+                        tr!("打开设置", "Open settings"),
                         false,
                         cx,
                         |this, _, window, cx| {
                             this.open_settings(window, cx);
                         },
                     ))
-                    .child(self.icon_button(
+                    .child(self.titlebar_text_button(
                         "toggle-sidebar",
-                        "panel-left",
+                        tr!("侧边栏", "Sidebar"),
+                        tr!("显示或隐藏左侧边栏", "Toggle the left sidebar"),
                         self.show_sidebar,
                         cx,
                         |this, _, _, cx| {
@@ -7768,9 +7823,10 @@ impl OpenLiterature {
                             cx.notify();
                         },
                     ))
-                    .child(self.icon_button(
+                    .child(self.titlebar_text_button(
                         "toggle-details",
-                        "panel-right",
+                        "Agent",
+                        tr!("显示或隐藏右侧边栏", "Toggle the right sidebar"),
                         self.show_details,
                         cx,
                         |this, _, _, cx| {
@@ -8033,6 +8089,70 @@ impl OpenLiterature {
         self.columns = default_columns();
         self.persist_columns();
         cx.notify();
+    }
+
+    /// A text-only menu under the titlebar's 在线文献库 button, styled like an
+    /// editor menu rather than a context menu.
+    fn render_online_library_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(position) = self.online_library_menu else {
+            return div().into_any_element();
+        };
+        let mut panel = div()
+            .id("online-library-menu")
+            .occlude()
+            .absolute()
+            .left(position.x - px(64.))
+            .top(position.y + px(14.))
+            .w(px(224.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg();
+        for (index, (kind, label)) in [
+            (
+                WebPageKind::Coolpaper,
+                tr!("Papers.cool 论文推荐", "Papers.cool recommendations"),
+            ),
+            (
+                WebPageKind::HuggingFace,
+                tr!("Hugging Face 每日论文", "Hugging Face daily papers"),
+            ),
+            (
+                WebPageKind::PapersWithCode,
+                tr!("Papers with Code", "Papers with Code"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("online-library-item", index))
+                    .h(px(30.))
+                    .mx(px(4.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.online_library_menu = None;
+                        this.open_web_page_tab(kind, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(label),
+                    ),
+            );
+        }
+        panel.into_any_element()
     }
 
     fn render_columns_menu(&self, cx: &mut Context<Self>) -> Div {
