@@ -18,14 +18,17 @@ gpui-component = "1.1.0"
 # `font-kit` enables the CoreText text shaper on macOS. Without it the macOS
 # backend falls back to `NoopTextSystem` and renders no text at all.
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+hmac = "0.13"
 raw-window-handle = "0.6"
 regex = "1"
 roxmltree = "0.21"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 unicode-segmentation = "1.12"
+uuid = { version = "1", features = ["v4"] }
 ureq = { version = "3", features = ["json", "win-system-proxy"] }
 rust_xlsxwriter = "0.90"
 zip = { version = "2", default-features = false, features = ["deflate"] }

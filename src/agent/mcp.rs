@@ -1212,7 +1212,9 @@ pub fn running_servers() -> Vec<ServerInfo> {
         .collect()
 }
 
-pub fn dynamic_specs() -> Vec<Value> {
+/// Dynamic MCP tools paired with the server that owns them. The server id is
+/// the on-demand group suffix (`mcp:<server>`).
+pub fn dynamic_specs_with_server() -> Vec<(String, Value)> {
     let Some(manager) = manager() else {
         return Vec::new();
     };
@@ -1221,16 +1223,37 @@ pub fn dynamic_specs() -> Vec<Value> {
         .tools
         .iter()
         .map(|tool| {
-            json!({
-                "type": "function",
-                "function": {
-                    "name": tool.alias,
-                    "description": format!("[MCP {}] {}", tool.server, tool.description),
-                    "parameters": tool.parameters,
-                }
-            })
+            (
+                tool.server.clone(),
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.alias,
+                        "description": format!("[MCP {}] {}", tool.server, tool.description),
+                        "parameters": tool.parameters,
+                    }
+                }),
+            )
         })
         .collect()
+}
+
+pub fn dynamic_specs() -> Vec<Value> {
+    dynamic_specs_with_server()
+        .into_iter()
+        .map(|(_, spec)| spec)
+        .collect()
+}
+
+/// The MCP server that owns a public tool alias.
+pub fn server_of_tool(alias: &str) -> Option<String> {
+    let manager = manager()?;
+    let manager = manager.lock().unwrap_or_else(|error| error.into_inner());
+    manager
+        .tools
+        .iter()
+        .find(|tool| tool.alias == alias)
+        .map(|tool| tool.server.clone())
 }
 
 pub fn is_mcp_tool(name: &str) -> bool {

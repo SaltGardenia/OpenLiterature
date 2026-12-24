@@ -5,7 +5,7 @@
 //! called from a background executor by the agent loop.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -22,6 +22,7 @@ use crate::{
         meta,
         model::{Creator, Item, Library},
     },
+    i18n::tr,
     theme,
 };
 
@@ -117,8 +118,26 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-pub fn specs() -> Vec<Value> {
+fn static_specs() -> Vec<Value> {
     let mut specs = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "load_tools",
+                "description": "Load additional tool groups for this conversation. The system prompt lists the available groups and their tools. Tools in a group become callable only in the next model step; loading never removes the core tools. Call this before using a tool that is not in the current tool list.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "groups": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Group keys from the system prompt catalog, for example [\"import\", \"pdf-tools\"] or [\"mcp:github\"]."
+                        }
+                    },
+                    "required": ["groups"]
+                }
+            }
+        }),
         json!({
             "type": "function",
             "function": {
@@ -343,8 +362,466 @@ pub fn specs() -> Vec<Value> {
     specs.extend(schedule::specs());
     specs.extend(office::specs());
     specs.extend(mcp::specs());
+    specs
+}
+
+/// Every registered tool, including MCP tools. Used by the CLI and by tests;
+/// model requests use [`specs_for`] so unloaded groups stay off the wire.
+pub fn specs() -> Vec<Value> {
+    let mut specs = static_specs();
     specs.extend(crate::agent::mcp::dynamic_specs());
     specs
+}
+
+/// Tools every request carries: orientation, reading, note taking, planning
+/// and the loader itself. Everything else is opt-in by group.
+pub const CORE_TOOLS: &[&str] = &[
+    "search_papers",
+    "paper_lookup",
+    "fetch_url",
+    "library_list",
+    "library_get",
+    "library_update",
+    "note_read",
+    "note_write",
+    "pdf_info",
+    "pdf_search",
+    "pdf_read",
+    "read",
+    "grep",
+    "todo_write",
+    "skill",
+    "skill_list",
+    "mcp_list",
+    "load_tools",
+];
+
+struct ToolGroupDefinition {
+    key: &'static str,
+    tools: &'static [&'static str],
+}
+
+/// On-demand groups. A group name is stable because it is written into the
+/// conversation transcript by `load_tools`; changing one breaks old chats.
+const TOOL_GROUPS: &[ToolGroupDefinition] = &[
+    ToolGroupDefinition {
+        key: "library-org",
+        tools: &[
+            "library_stats",
+            "library_duplicates",
+            "library_merge",
+            "library_trash",
+            "library_export",
+            "collection_list",
+            "collection_create",
+            "collection_update",
+            "collection_delete",
+            "collection_items",
+            "tag_list",
+            "tag_rename",
+            "tag_delete",
+            "reading_status_list",
+            "reading_status_set",
+            "relation_add",
+            "relation_remove",
+            "project_list",
+            "project_create",
+            "project_update",
+            "project_delete",
+            "project_items",
+            "attachment_add",
+            "attachment_remove",
+            "citation_format",
+        ],
+    },
+    ToolGroupDefinition {
+        key: "import",
+        tools: &[
+            "library_import",
+            "library_add_pdf",
+            "library_import_pdf",
+            "library_import_file",
+            "library_scan_dir",
+            "zotero_import",
+        ],
+    },
+    ToolGroupDefinition {
+        key: "pdf-tools",
+        tools: &[
+            "pdf_outline",
+            "pdf_to_markdown",
+            "pdf_ocr",
+            "pdf_annotations",
+            "pdf_render_pages",
+            "pdf_compare",
+            "pdf_rename",
+        ],
+    },
+    ToolGroupDefinition {
+        key: "academic",
+        tools: &[
+            "search_arxiv",
+            "search_crossref",
+            "search_semantic_scholar",
+            "paper_references",
+            "paper_citations",
+            "paper_related",
+            "paper_versions",
+            "paper_status",
+            "author_search",
+            "venue_search",
+        ],
+    },
+    ToolGroupDefinition {
+        key: "files-shell",
+        tools: &[
+            "write",
+            "edit",
+            "apply_patch",
+            "file_list",
+            "file_read",
+            "file_write",
+            "file_move",
+            "file_search",
+            "glob",
+            "bash",
+            "pwsh",
+            "job_list",
+            "job_output",
+            "job_kill",
+            "web_search",
+            "web_fetch",
+        ],
+    },
+    ToolGroupDefinition {
+        key: "workspace",
+        tools: &["workspace_page_read", "workspace_page_act", "present"],
+    },
+    ToolGroupDefinition {
+        key: "schedule",
+        tools: &[
+            "schedule_create",
+            "schedule_list",
+            "schedule_view",
+            "schedule_edit",
+            "schedule_update",
+            "schedule_delete",
+        ],
+    },
+    ToolGroupDefinition {
+        key: "office",
+        tools: &["export_xlsx", "export_pptx"],
+    },
+    ToolGroupDefinition {
+        key: "citations",
+        tools: &["bibtex_check", "bibtex_transform", "latex_check"],
+    },
+    ToolGroupDefinition {
+        key: "skills",
+        tools: &["skill_read"],
+    },
+    ToolGroupDefinition {
+        key: "mcp",
+        tools: &[
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "read_mcp_resource",
+        ],
+    },
+];
+
+pub fn is_core_tool(name: &str) -> bool {
+    CORE_TOOLS.contains(&name)
+}
+
+fn static_group_for_tool(name: &str) -> Option<&'static str> {
+    TOOL_GROUPS
+        .iter()
+        .find(|group| group.tools.contains(&name))
+        .map(|group| group.key)
+}
+
+/// The group a tool belongs to, including `mcp:<server>` for dynamic tools.
+pub fn group_for_tool(name: &str) -> Option<String> {
+    if is_core_tool(name) {
+        return None;
+    }
+    if let Some(group) = static_group_for_tool(name) {
+        return Some(group.to_string());
+    }
+    if name.starts_with("mcp__") {
+        return crate::agent::mcp::server_of_tool(name).map(|server| format!("mcp:{server}"));
+    }
+    None
+}
+
+fn spec_name(spec: &Value) -> Option<&str> {
+    spec.pointer("/function/name").and_then(Value::as_str)
+}
+
+/// Names in one model-facing tool list. The agent loop uses this snapshot to
+/// reject calls to tools that the current step did not declare.
+pub fn spec_names(specs: &[Value]) -> HashSet<String> {
+    specs
+        .iter()
+        .filter_map(spec_name)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// The model-facing tool list for one step: core tools first, then loaded
+/// groups appended in the order the conversation loaded them. Appending keeps
+/// every earlier block stable for providers that cache the tool prefix.
+pub fn specs_for(loaded_groups: &[String]) -> Vec<Value> {
+    let all = static_specs();
+    let mut specs = Vec::new();
+    for spec in &all {
+        if spec_name(spec).is_some_and(is_core_tool) {
+            specs.push(spec.clone());
+        }
+    }
+    let mcp_specs = crate::agent::mcp::dynamic_specs_with_server();
+    for key in loaded_groups {
+        if let Some(group) = TOOL_GROUPS.iter().find(|group| group.key == key) {
+            for spec in &all {
+                if spec_name(spec).is_some_and(|name| group.tools.contains(&name)) {
+                    specs.push(spec.clone());
+                }
+            }
+        } else if let Some(server) = key.strip_prefix("mcp:") {
+            for (candidate, spec) in &mcp_specs {
+                if candidate == server {
+                    specs.push(spec.clone());
+                }
+            }
+        }
+    }
+    specs
+}
+
+fn static_tool_names() -> HashSet<String> {
+    static_specs()
+        .iter()
+        .filter_map(spec_name)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub fn group_summary(key: &str) -> String {
+    match key {
+        "library-org" => tr!(
+            "分类、标签、阅读状态、关系、项目、附件、统计与导出",
+            "Collections, tags, reading status, relations, projects, attachments, stats and export"
+        )
+        .to_string(),
+        "import" => tr!(
+            "从 arXiv、DOI、URL、本地 PDF、BibTeX 或 Zotero 导入文献",
+            "Import from arXiv, DOI, URL, local PDF, BibTeX or Zotero"
+        )
+        .to_string(),
+        "pdf-tools" => tr!(
+            "PDF 转 Markdown、OCR、标注、渲染、对比与重命名",
+            "PDF to Markdown, OCR, annotations, rendering, comparison and rename"
+        )
+        .to_string(),
+        "academic" => tr!(
+            "引用脉络、版本、撤稿检查与各学术数据库检索",
+            "Citation graph, versions, retraction checks and scholarly databases"
+        )
+        .to_string(),
+        "files-shell" => tr!(
+            "文件写入、补丁、命令、后台任务与网页搜索",
+            "File writes, patches, shell, background jobs and web search"
+        )
+        .to_string(),
+        "workspace" => tr!(
+            "读写主工作区内嵌网页、交付文件",
+            "Read and operate the embedded workspace page, present deliverables"
+        )
+        .to_string(),
+        "schedule" => tr!("创建和管理定时任务", "Create and manage scheduled tasks").to_string(),
+        "office" => tr!("导出 Excel / PowerPoint", "Export Excel / PowerPoint").to_string(),
+        "citations" => tr!(
+            "BibTeX / LaTeX 检查与转换",
+            "BibTeX and LaTeX checks and transforms"
+        )
+        .to_string(),
+        "skills" => tr!("读取 skill 详细说明", "Read detailed skill instructions").to_string(),
+        "mcp" => tr!("MCP 资源列表与读取", "List and read MCP resources").to_string(),
+        _ => match key.strip_prefix("mcp:") {
+            Some(server) => format!(
+                "{} {}",
+                tr!("MCP server 提供的工具：", "Tools from MCP server"),
+                server
+            ),
+            None => String::new(),
+        },
+    }
+}
+
+pub fn is_known_group(group: &str) -> bool {
+    TOOL_GROUPS.iter().any(|definition| definition.key == group)
+        || group.strip_prefix("mcp:").is_some_and(|server| {
+            crate::agent::mcp::dynamic_specs_with_server()
+                .iter()
+                .any(|(candidate, _)| candidate == server)
+        })
+}
+
+pub fn available_group_keys() -> Vec<String> {
+    let mut groups = TOOL_GROUPS
+        .iter()
+        .map(|group| group.key.to_string())
+        .collect::<Vec<_>>();
+    let mut servers = crate::agent::mcp::dynamic_specs_with_server()
+        .into_iter()
+        .map(|(server, _)| format!("mcp:{server}"))
+        .collect::<Vec<_>>();
+    servers.sort();
+    servers.dedup();
+    groups.extend(servers);
+    groups
+}
+
+/// Every currently available tool in one group, including MCP tools.
+pub fn group_tool_names(group: &str) -> Vec<String> {
+    if let Some(definition) = TOOL_GROUPS
+        .iter()
+        .find(|definition| definition.key == group)
+    {
+        let available = static_tool_names();
+        return definition
+            .tools
+            .iter()
+            .filter(|name| available.contains(**name))
+            .map(|name| (*name).to_string())
+            .collect();
+    }
+    if let Some(server) = group.strip_prefix("mcp:") {
+        return crate::agent::mcp::dynamic_specs_with_server()
+            .into_iter()
+            .filter(|(candidate, _)| candidate == server)
+            .filter_map(|(_, spec)| spec_name(&spec).map(ToOwned::to_owned))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn summarize_description(description: &str) -> String {
+    let line = description.lines().next().unwrap_or("").trim();
+    let mut chars = line.chars();
+    let mut summary: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
+/// System-prompt catalog of groups that are still unloaded. Loaded groups are
+/// already visible in the request's tool list, so they do not repeat here.
+pub fn catalog_text(loaded_groups: &[String]) -> String {
+    let available = static_tool_names();
+    let mut lines = Vec::new();
+    for definition in TOOL_GROUPS {
+        if loaded_groups.iter().any(|group| group == definition.key) {
+            continue;
+        }
+        let tools = definition
+            .tools
+            .iter()
+            .filter(|name| available.contains(**name))
+            .copied()
+            .collect::<Vec<_>>();
+        if tools.is_empty() {
+            continue;
+        }
+        lines.push(format!(
+            "- `{}` — {}\n  工具：{}",
+            definition.key,
+            group_summary(definition.key),
+            tools.join("、")
+        ));
+    }
+    let mut mcp_specs = crate::agent::mcp::dynamic_specs_with_server();
+    mcp_specs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| spec_name(&a.1).cmp(&spec_name(&b.1)))
+    });
+    let mut current_server: Option<String> = None;
+    let mut entries: Vec<String> = Vec::new();
+    let flush = |server: &str, entries: &mut Vec<String>, lines: &mut Vec<String>| {
+        if entries.is_empty() {
+            return;
+        }
+        lines.push(format!(
+            "- `mcp:{server}` — {}\n  工具：{}",
+            group_summary(&format!("mcp:{server}")),
+            entries.join("\n  ")
+        ));
+        entries.clear();
+    };
+    for (server, spec) in mcp_specs {
+        let key = format!("mcp:{server}");
+        if loaded_groups.iter().any(|group| group == &key) {
+            continue;
+        }
+        if current_server.as_deref() != Some(server.as_str()) {
+            if let Some(previous) = current_server.take() {
+                flush(&previous, &mut entries, &mut lines);
+            }
+            current_server = Some(server.clone());
+        }
+        let Some(name) = spec_name(&spec) else {
+            continue;
+        };
+        let description = spec
+            .pointer("/function/description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let summary = summarize_description(description);
+        entries.push(if summary.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} — {summary}")
+        });
+    }
+    if let Some(server) = current_server {
+        flush(&server, &mut entries, &mut lines);
+    }
+    if lines.is_empty() {
+        tr!(
+            "（全部按需工具组都已加载）",
+            "(All on-demand tool groups are loaded)"
+        )
+        .to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Error returned when the model calls a tool whose group was not loaded.
+pub fn unloaded_tool_outcome(name: &str) -> ToolOutcome {
+    let group = group_for_tool(name);
+    let message = match &group {
+        Some(group) => format!(
+            "工具 {name} 尚未加载。请先调用 load_tools({{\"groups\":[\"{group}\"]}})，下一步再调用 {name}。"
+        ),
+        None => format!(
+            "未知工具 {name}。它不在当前工具列表或按需工具组目录中；请查看系统提示中的工具组。"
+        ),
+    };
+    ToolOutcome {
+        content: json!({
+            "ok": false,
+            "error": message,
+            "tool": name,
+            "group": group,
+        })
+        .to_string(),
+        is_error: true,
+        summary: tr!("工具未加载", "Tool not loaded").to_string(),
+        ..ToolOutcome::default()
+    }
 }
 
 pub fn execute(
@@ -378,6 +855,7 @@ fn run(
     cancel: &AtomicBool,
 ) -> Result<ToolOutcome> {
     match name {
+        "load_tools" => bail!("load_tools 只能在 Agent 会话内使用"),
         "search_papers" => search_papers(args, cancel),
         "fetch_url" => fetch_url(args, cancel),
         "library_list" => library_list(root, args),
@@ -2000,6 +2478,7 @@ pub fn tool_label(name: &str) -> String {
         "schedule_delete" => "删除定时任务",
         "export_xlsx" => "导出 Excel",
         "export_pptx" => "导出 PPT",
+        "load_tools" => "加载工具组",
         "mcp_list" => "MCP 状态",
         "list_mcp_resources" | "list_mcp_resource_templates" => "MCP 资源",
         "read_mcp_resource" => "读取 MCP 资源",
@@ -2018,6 +2497,7 @@ pub fn system_prompt(
     library_items: usize,
     tags: &[String],
     permission: super::permissions::PermissionMode,
+    loaded_groups: &[String],
 ) -> String {
     let tags = if tags.is_empty() {
         "（暂无）".to_string()
@@ -2025,6 +2505,12 @@ pub fn system_prompt(
         tags.iter().take(40).cloned().collect::<Vec<_>>().join(", ")
     };
     let permission_line = permission.prompt();
+    let loaded_line = if loaded_groups.is_empty() {
+        "（无）".to_string()
+    } else {
+        loaded_groups.join("、")
+    };
+    let catalog = catalog_text(loaded_groups);
     let mut prompt = format!(
         r#"你是 OpenLiterature 内置的文献整理 agent，运行在用户的本地书库中。你的工作不是聊天，而是可靠地完成文献库整理、阅读、分析与写作：检索论文、导入与迁移、修复元数据、组织结构、读取 PDF、追踪引用、写笔记和导出成果。
 
@@ -2035,18 +2521,24 @@ pub fn system_prompt(
 - 权限模式：{permission_line}
 - {selected_line}
 
-工具地图：
-- 书库读写：library_list、library_get、library_update、library_stats、library_duplicates、library_merge、library_trash、library_export。
-- 结构组织：collection_list/create/update/delete/items、tag_list/rename/delete、reading_status_set/list、relation_add/remove、project_list/create/update/delete/items。
-- 导入迁移：library_import（arXiv/DOI）、library_add_pdf（URL）、library_import_pdf（本地 PDF）、library_scan_dir（目录扫描）、library_import_file（BibTeX/RIS/CSL JSON）、zotero_import。
-- PDF：pdf_info、pdf_search、pdf_read、pdf_to_markdown、pdf_ocr、pdf_annotations、pdf_render_pages、pdf_compare。
-- 学术网络：search_papers、paper_lookup、paper_references、paper_citations、paper_related、paper_versions、paper_status、author_search、venue_search、search_crossref、search_arxiv、search_semantic_scholar、fetch_url。
-- 主工作区网页：workspace_page_read（读取当前打开的外部页面）、workspace_page_act（点击/输入/滚动/执行页面 JS）。
-- 文件与引用：file_list/read/write/move/search、read/write/edit/apply_patch、glob、grep、bibtex_check、latex_check。
-- 通用执行：bash（Windows 为 pwsh）、job_list/job_output/job_kill、web_search、web_fetch、present。
-- 扩展：skill/skill_list/skill_read、schedule_create/list/view/edit/update/delete、export_xlsx、export_pptx、mcp_list/list_mcp_resources/list_mcp_resource_templates/read_mcp_resource；配置的 MCP 工具以 mcp__<server>__<tool> 出现。
+工具加载：
+- 当前请求只包含核心工具和已加载工具组的完整定义；不在当前工具列表里的工具不能直接调用。
+- 需要其他能力时，先调用 load_tools({{"groups":["组名"]}})。成功加载的工具从下一步请求开始可用。
+- 当前已加载工具组：{loaded_groups}
+- 加载只增不减，在本对话内持续有效；新对话会重置。
+
+核心工具（始终可用）：
+- 书库：library_list、library_get、library_update、note_read、note_write。
+- PDF：pdf_info、pdf_search、pdf_read。
+- 学术：search_papers、paper_lookup、fetch_url。
+- 文件：read、grep。
+- 规划与扩展：todo_write、skill、skill_list、mcp_list、load_tools。
+
+按需工具组（调用 load_tools 加载）：
+{catalog}
 
 工作方式：
+0. 先确认当前工具列表。需要未加载的能力时，先按上面的目录调用 load_tools，下一步再调用；不要猜工具名，也不要调用未加载的工具。
 1. 先理解任务。多步骤任务先用 todo_write 建清单，并在阶段完成时更新。
 2. 先读后写。修改前用 library_get 或 pdf_info 确认对象；不要凭标题猜测 item_id。通用文件修改先 read，再用 edit 或 apply_patch；找文件用 glob，搜内容用 grep，不要用 cat、sed、find 或 shell grep。
 2.1 shell（Windows 为 pwsh）用于运行脚本、转换或验证，命令要短小明确；长任务用 run_in_background 启动，再用 job_output 收集，不要空转等待。删除或移动前确认解析后的绝对路径。
@@ -2081,6 +2573,8 @@ pub fn system_prompt(
         library_items = library_items,
         tags = tags,
         selected_line = selected_line,
+        loaded_groups = loaded_line,
+        catalog = catalog,
     );
     prompt.push_str(&crate::agent::skills::prompt_section(root));
     prompt
@@ -2131,6 +2625,153 @@ mod tests {
                 Some("object")
             );
         }
+    }
+
+    #[test]
+    fn every_static_tool_is_core_or_in_exactly_one_group() {
+        let names = spec_names(&static_specs());
+        let mut seen = HashSet::new();
+        for name in &names {
+            assert!(seen.insert(name.clone()), "tool {name} appears twice");
+            if is_core_tool(name) {
+                assert!(
+                    static_group_for_tool(name).is_none(),
+                    "core tool {name} also belongs to a group"
+                );
+            } else {
+                assert!(
+                    static_group_for_tool(name).is_some(),
+                    "tool {name} is neither core nor grouped"
+                );
+            }
+        }
+        for group in TOOL_GROUPS {
+            for tool in group.tools {
+                assert!(
+                    names.contains(*tool) || *tool == "pwsh",
+                    "group {} names unknown tool {tool}",
+                    group.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loading_a_group_adds_only_that_group() {
+        let core = spec_names(&specs_for(&[]));
+        assert!(core.contains("load_tools"));
+        assert!(core.contains("library_list"));
+        assert!(!core.contains("library_import"));
+        assert!(!core.contains("collection_create"));
+        assert!(!core.contains("bash"));
+
+        let loaded = vec!["import".to_string()];
+        let core_specs = specs_for(&[]);
+        let with_import_specs = specs_for(&loaded);
+        let core_names = core_specs.iter().filter_map(spec_name).collect::<Vec<_>>();
+        let with_import_names = with_import_specs
+            .iter()
+            .filter_map(spec_name)
+            .collect::<Vec<_>>();
+        assert_eq!(&with_import_names[..core_names.len()], &core_names[..]);
+        let with_import = spec_names(&with_import_specs);
+        assert!(with_import.contains("library_import"));
+        assert!(with_import.contains("zotero_import"));
+        assert!(!with_import.contains("collection_create"));
+    }
+
+    #[test]
+    fn loaded_groups_append_in_load_order() {
+        let loaded = vec!["academic".to_string(), "import".to_string()];
+        let specs = specs_for(&loaded);
+        let names = specs.iter().filter_map(spec_name).collect::<Vec<_>>();
+        let academic = names
+            .iter()
+            .position(|name| *name == "paper_references")
+            .unwrap();
+        let import = names
+            .iter()
+            .position(|name| *name == "library_import")
+            .unwrap();
+        assert!(
+            academic < import,
+            "groups must append in load order, not catalog order"
+        );
+    }
+
+    #[test]
+    fn core_tools_stay_a_small_fraction_of_the_registry() {
+        let full = serde_json::to_string(&specs()).unwrap().len();
+        let core = serde_json::to_string(&specs_for(&[])).unwrap().len();
+        assert!(
+            core * 2 < full,
+            "core tool specs grew too large: {core} bytes vs {full} total"
+        );
+    }
+
+    #[test]
+    fn catalog_lists_unloaded_groups_and_omits_loaded_ones() {
+        let catalog = catalog_text(&[]);
+        for group in [
+            "library-org",
+            "import",
+            "pdf-tools",
+            "academic",
+            "files-shell",
+        ] {
+            assert!(catalog.contains(&format!("`{group}`")), "missing {group}");
+        }
+        let loaded = vec!["import".to_string()];
+        let catalog = catalog_text(&loaded);
+        assert!(!catalog.contains("- `import`"));
+        assert!(catalog.contains("- `pdf-tools`"));
+    }
+
+    #[test]
+    fn group_names_resolve_their_tools() {
+        let names = group_tool_names("import");
+        assert!(names.contains(&"library_import".to_string()));
+        assert!(names.contains(&"zotero_import".to_string()));
+        assert!(!names.contains(&"collection_create".to_string()));
+        assert!(is_known_group("import"));
+        assert!(!is_known_group("does-not-exist"));
+    }
+
+    #[test]
+    fn unloaded_tool_errors_name_the_group_to_load() {
+        let outcome = unloaded_tool_outcome("library_import");
+        assert!(outcome.is_error);
+        assert!(outcome.content.contains("import"));
+        assert!(outcome.content.contains("load_tools"));
+    }
+
+    #[test]
+    fn system_prompt_switches_between_catalog_and_loaded_groups() {
+        let root = tempfile::tempdir().unwrap();
+        let prompt = system_prompt(
+            root.path(),
+            "",
+            0,
+            &[],
+            crate::agent::permissions::PermissionMode::ReadOnly,
+            &[],
+        );
+        assert!(prompt.contains("工具加载"));
+        assert!(prompt.contains("`library-org`"));
+        assert!(prompt.contains("`import`"));
+        assert!(prompt.contains("当前已加载工具组：（无）"));
+
+        let loaded = vec!["import".to_string()];
+        let prompt = system_prompt(
+            root.path(),
+            "",
+            0,
+            &[],
+            crate::agent::permissions::PermissionMode::ReadOnly,
+            &loaded,
+        );
+        assert!(prompt.contains("当前已加载工具组：import"));
+        assert!(!prompt.contains("- `import`"));
     }
 
     #[test]
