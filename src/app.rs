@@ -9626,13 +9626,7 @@ impl OpenLiterature {
             } else {
                 theme::colors().text
             }))
-            .hover(|style| {
-                style.text_color(rgb(if active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().text_strong
-                }))
-            })
+            .hover(|style| style.text_color(rgb(theme::colors().accent)))
             .on_children_prepainted(move |bounds, _, _| {
                 if let Some(label) = bounds.first() {
                     anchors.borrow_mut().insert(menu, label.origin.x - px(7.));
@@ -9688,57 +9682,10 @@ impl OpenLiterature {
             .child(menu.label())
     }
 
+    /// The titlebar indicator only reflects direct menu interaction. The
+    /// content page below must not light up the menu it happens to belong to.
     fn top_menu_active(&self, menu: TopMenu) -> bool {
-        if self.open_top_menu == Some(menu) {
-            return true;
-        }
-        if self.open_top_menu.is_some() {
-            return false;
-        }
-        let kind = self.active_tab.and_then(|id| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| &tab.kind)
-        });
-        match menu {
-            TopMenu::View => matches!(
-                kind,
-                Some(PageKind::Graph | PageKind::LibraryStats | PageKind::CitationGraph)
-            ),
-            TopMenu::Tools => matches!(
-                kind,
-                Some(
-                    PageKind::Templates
-                        | PageKind::Ccfddl
-                        | PageKind::BibExport
-                        | PageKind::Translate
-                        | PageKind::FullTranslate
-                )
-            ),
-            TopMenu::Agent => matches!(
-                kind,
-                Some(
-                    PageKind::Automations
-                        | PageKind::Prompts
-                        | PageKind::Models
-                        | PageKind::Skills
-                        | PageKind::Mcp
-                )
-            ),
-            TopMenu::Online => matches!(
-                kind,
-                Some(
-                    PageKind::Scholar
-                        | PageKind::Scopus
-                        | PageKind::CvfOpenAccess
-                        | PageKind::Arxiv
-                        | PageKind::Coolpaper
-                        | PageKind::HuggingFace
-                        | PageKind::PapersWithCode
-                )
-            ),
-        }
+        self.open_top_menu == Some(menu)
     }
 
     fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
