@@ -8,6 +8,7 @@
   if (host.indexOf("scholar.google.") === 0) site = "scholar";
   else if (host.indexOf("scopus.com") === 0 || host.slice(-11) === ".scopus.com") site = "scopus";
   else if (host === "openaccess.thecvf.com") site = "cvf";
+  else if (host === "arxiv.org" || host === "www.arxiv.org") site = "arxiv";
   if (!site) return;
 
   var post = function (message) {
@@ -64,6 +65,21 @@
   var doiFrom = function (value) {
     var match = clean(value).match(/10\.\d{4,9}\/[^\s"<>]+/);
     return match ? match[0].replace(/[.,;)\]}'"]+$/, "") : "";
+  };
+
+  var arxivIdFrom = function (value) {
+    if (!value) return "";
+    try {
+      var url = new URL(value, location.href);
+      var match = url.pathname.match(/^\/(?:abs|pdf)\/(.+)$/i);
+      if (!match) return "";
+      return decodeURIComponent(match[1])
+        .replace(/\.pdf$/i, "")
+        .replace(/\/+$/, "")
+        .replace(/v\d+$/i, "");
+    } catch (e) {
+      return "";
+    }
   };
 
   var uniqueId = function (prefix, value) {
@@ -271,11 +287,105 @@
     }
   };
 
+  var arxiv = function () {
+    var pageId = arxivIdFrom(location.href);
+    if (pageId) {
+      var heading = document.querySelector("h1.title");
+      if (!heading || entries[pageId]) return;
+      var pageTitle = stripTitlePrefix(heading.textContent)
+        .replace(/^Title:\s*/i, "")
+        .trim();
+      if (!pageTitle) return;
+      addButton(heading, {
+        id: pageId,
+        branch: "arxiv",
+        url: "https://arxiv.org/abs/" + pageId,
+        pdfUrl: "",
+        doi: "",
+        title: pageTitle,
+        authors: [],
+        publication: "",
+        year: "",
+        abstract: "",
+      });
+      return;
+    }
+
+    var decorated = {};
+    var addResult = function (idLink, titleElement) {
+      if (!idLink || !titleElement) return;
+      var id = arxivIdFrom(idLink.getAttribute("href"));
+      if (!id || decorated[id] || entries[id]) return;
+      var title = stripTitlePrefix(titleElement.textContent)
+        .replace(/^Title:\s*/i, "")
+        .trim();
+      if (title.length < 4) return;
+      decorated[id] = true;
+      addButton(titleElement, {
+        id: id,
+        branch: "arxiv",
+        url: "https://arxiv.org/abs/" + id,
+        pdfUrl: "",
+        doi: "",
+        title: title,
+        authors: [],
+        publication: "",
+        year: "",
+        abstract: "",
+      });
+    };
+
+    // Listing pages keep the title as plain text after the identifier link;
+    // search results use the same pattern inside `li.arxiv-result`.
+    var results = document.querySelectorAll("li.arxiv-result, dt");
+    for (var r = 0; r < results.length; r++) {
+      var result = results[r];
+      var idLink = result.querySelector('a[href*="/abs/"]');
+      if (!idLink) continue;
+      if (result.tagName === "LI") {
+        addResult(
+          idLink,
+          result.querySelector("p.title:not(.list-title)") || result.querySelector(".title"),
+        );
+      } else {
+        var dd = result.nextElementSibling;
+        addResult(idLink, dd && dd.tagName === "DD" ? dd.querySelector(".list-title") : null);
+      }
+    }
+
+    var links = document.querySelectorAll('a[href*="/abs/"]');
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var id = arxivIdFrom(link.getAttribute("href"));
+      if (!id || decorated[id] || entries[id]) continue;
+      var rawTitle = clean(link.textContent);
+      if (!rawTitle || /^arxiv:/i.test(rawTitle) || /^\[?(?:pdf|html|other)\]?$/i.test(rawTitle)) {
+        continue;
+      }
+      var title = stripTitlePrefix(rawTitle);
+      if (title.length < 4) continue;
+      decorated[id] = true;
+      addButton(link, {
+        id: id,
+        branch: "arxiv",
+        url: "https://arxiv.org/abs/" + id,
+        pdfUrl: "",
+        doi: "",
+        title: title,
+        authors: [],
+        publication: "",
+        year: "",
+        abstract: "",
+      });
+    }
+  };
+
   var decorate = function () {
     if (!document.body) return;
     if (site === "scholar") scholar();
     else if (site === "scopus") scopus();
     else if (site === "cvf") cvf();
+    else if (site === "arxiv") arxiv();
   };
 
   var scheduled = false;
@@ -335,7 +445,7 @@
       post({
         type: "import",
         id: id,
-        branch: "web",
+        branch: entry.branch || "web",
         url: entry.url,
         pdfUrl: entry.pdfUrl,
         doi: entry.doi,

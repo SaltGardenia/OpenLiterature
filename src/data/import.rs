@@ -133,10 +133,8 @@ pub fn import_coolpaper(
     if id.is_empty() {
         bail!("papers.cool 条目缺少标识");
     }
-    if !id
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-'))
-    {
+    let valid_id = valid_page_import_id(branch, id);
+    if !valid_id {
         bail!("无效的 papers.cool 标识");
     }
 
@@ -205,6 +203,15 @@ pub fn import_web_page(root: &Path, request: &WebImportRequest) -> Result<PageIm
     let (pdf_bytes, pdf_error) = prepare_pdf(&agent, &paper.pdf_url);
     let summary = commit_paper(root, paper, pdf_bytes, pdf_error)?;
     Ok(PageImport::Imported(summary))
+}
+
+fn valid_page_import_id(branch: &str, id: &str) -> bool {
+    id.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-'))
+        || (branch == "arxiv"
+            && id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-' | '/')))
 }
 
 fn paper_from_web_request(request: &WebImportRequest) -> Paper {
@@ -1034,14 +1041,18 @@ fn parse_identifier(input: &str) -> Result<(Identifier, String)> {
     let lower = trimmed.to_lowercase();
 
     if lower.contains("arxiv.org/abs/") || lower.contains("arxiv.org/pdf/") {
-        let id = trimmed
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".pdf")
+        let marker = if lower.contains("arxiv.org/abs/") {
+            "arxiv.org/abs/"
+        } else {
+            "arxiv.org/pdf/"
+        };
+        let start = lower.find(marker).unwrap_or_default() + marker.len();
+        let id = trimmed[start..]
             .split(['?', '#'])
             .next()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .trim_end_matches(".pdf");
         return Ok((Identifier::Arxiv, id.to_string()));
     }
     if let Some(rest) = lower.strip_prefix("arxiv:") {
@@ -1067,7 +1078,22 @@ fn parse_identifier(input: &str) -> Result<(Identifier, String)> {
 }
 
 fn is_arxiv_id(value: &str) -> bool {
-    let base = value.split('v').next().unwrap_or(value);
+    let base = match value.rsplit_once('v') {
+        Some((base, version))
+            if !version.is_empty() && version.chars().all(|ch| ch.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => value,
+    };
+    if let Some((archive, number)) = base.split_once('/') {
+        return !archive.is_empty()
+            && archive
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.'))
+            && number.len() == 7
+            && number.chars().all(|ch| ch.is_ascii_digit());
+    }
     let mut parts = base.split('.');
     matches!(
         (parts.next(), parts.next(), parts.next()),
@@ -1439,10 +1465,29 @@ mod tests {
             (Identifier::Arxiv, "1810.04805".to_string())
         );
         assert_eq!(
+            parse_identifier("https://arxiv.org/abs/hep-th/9901001").unwrap(),
+            (Identifier::Arxiv, "hep-th/9901001".to_string())
+        );
+        assert_eq!(
+            parse_identifier("https://arxiv.org/pdf/math.GT/0309136v2.pdf").unwrap(),
+            (Identifier::Arxiv, "math.GT/0309136v2".to_string())
+        );
+        assert!(is_arxiv_id("1706.03762v5"));
+        assert!(is_arxiv_id("hep-th/9901001"));
+        assert!(!is_arxiv_id("not a paper"));
+        assert_eq!(
             parse_identifier("https://doi.org/10.1145/3292500.3330701").unwrap(),
             (Identifier::Doi, "10.1145/3292500.3330701".to_string())
         );
         assert!(parse_identifier("not a paper").is_err());
+    }
+
+    #[test]
+    fn accepts_old_style_arxiv_ids_only_for_arxiv() {
+        assert!(valid_page_import_id("arxiv", "hep-th/9901001"));
+        assert!(valid_page_import_id("arxiv", "2501.12345"));
+        assert!(!valid_page_import_id("venue", "hep-th/9901001"));
+        assert!(!valid_page_import_id("arxiv", "bad id"));
     }
 
     #[test]
