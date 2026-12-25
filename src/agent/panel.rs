@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent::{
         ChatMessage, TodoItem, TodoStatus, Usage, automation, config, llm, mcp, permissions,
-        skills, tools,
+        platform_import, skills, tools,
     },
     i18n::tr,
     theme,
@@ -165,6 +165,7 @@ struct ProviderForm {
     editing: Option<usize>,
     name: gpui::Entity<TextInput>,
     base_url: gpui::Entity<TextInput>,
+    api_format: config::ApiFormat,
     api_key: gpui::Entity<TextInput>,
     models: Vec<String>,
     /// Draft model switches, saved alongside the model list.
@@ -201,7 +202,9 @@ struct CompactionSpec {
     provider_name: String,
     endpoint: String,
     api_key: String,
+    api_format: config::ApiFormat,
     model: String,
+    prompt: String,
     wire_messages: Vec<serde_json::Value>,
     plan: CompactionPlan,
 }
@@ -210,7 +213,10 @@ struct RequestSpec {
     provider_name: String,
     endpoint: String,
     api_key: String,
+    api_format: config::ApiFormat,
     model: String,
+    system: String,
+    history: Vec<ChatMessage>,
     messages: Vec<serde_json::Value>,
     tools: Vec<serde_json::Value>,
     max_steps: u32,
@@ -376,6 +382,8 @@ pub struct AgentPanel {
     settings_error: Option<String>,
     settings_notice: Option<String>,
     settings_page: Option<SettingsPage>,
+    platform_import_open: bool,
+    platform_scans: Vec<platform_import::PlatformScan>,
     next_entry_id: u64,
     last_scroll: Instant,
     pending_submit: bool,
@@ -520,6 +528,8 @@ impl AgentPanel {
             settings_error: None,
             settings_notice: None,
             settings_page: None,
+            platform_import_open: false,
+            platform_scans: Vec::new(),
             next_entry_id: 1,
             last_scroll: Instant::now(),
             pending_submit: false,
@@ -1434,8 +1444,8 @@ impl AgentPanel {
         }
         if self.effective_route().is_none() {
             let message = tr!(
-                "尚未配置供应商和模型。请先在设置页添加，或从 ZCode 导入。",
-                "No provider/model configured. Add one in Settings or import from ZCode."
+                "尚未配置供应商和模型。请先在设置页添加，或从其他 Agent 平台导入。",
+                "No provider/model configured. Add one in Settings or import from another agent app."
             )
             .to_string();
             self.error = Some(message.clone());
@@ -1488,12 +1498,13 @@ impl AgentPanel {
 
     fn begin_compaction(&mut self, cx: &mut Context<Self>) -> Option<CompactionSpec> {
         let plan = plan_compaction(&self.messages)?;
-        let (provider_name, endpoint, api_key, model) = {
+        let (provider_name, endpoint, api_key, api_format, model) = {
             let (provider, model) = self.effective_route()?;
             (
                 provider.name.clone(),
                 provider.endpoint(),
                 provider.api_key.clone(),
+                provider.api_format,
                 model,
             )
         };
@@ -1516,7 +1527,9 @@ impl AgentPanel {
             provider_name,
             endpoint,
             api_key,
+            api_format,
             model,
+            prompt: prompt.clone(),
             wire_messages: vec![serde_json::json!({
                 "role": "user",
                 "content": prompt,
@@ -1608,7 +1621,10 @@ impl AgentPanel {
             provider_name: provider.name.clone(),
             endpoint: provider.endpoint(),
             api_key: provider.api_key.clone(),
+            api_format: provider.api_format,
             model,
+            system,
+            history,
             messages,
             tools: if self.automation_run.is_some() {
                 tools::specs_for_automation_run(&self.loaded_tool_groups)
@@ -1726,22 +1742,40 @@ impl AgentPanel {
                     let provider_name = compact.provider_name.clone();
                     let endpoint = compact.endpoint.clone();
                     let api_key = compact.api_key.clone();
+                    let api_format = compact.api_format;
                     let model = compact.model.clone();
+                    let prompt = compact.prompt.clone();
                     let wire_messages = compact.wire_messages.clone();
                     let worker_cancel = cancel.clone();
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
-                            llm::stream_chat(
-                                &provider_name,
-                                &endpoint,
-                                &api_key,
-                                &model,
-                                &wire_messages,
-                                &[],
-                                &worker_cancel,
-                                |_| {},
-                            )
+                            match api_format {
+                                config::ApiFormat::Openai => llm::stream_chat(
+                                    &provider_name,
+                                    &endpoint,
+                                    &api_key,
+                                    &model,
+                                    &wire_messages,
+                                    &[],
+                                    &worker_cancel,
+                                    |_| {},
+                                ),
+                                config::ApiFormat::Anthropic => {
+                                    let history = vec![ChatMessage::user(prompt)];
+                                    llm::stream_chat_anthropic(
+                                        &provider_name,
+                                        &endpoint,
+                                        &api_key,
+                                        &model,
+                                        "",
+                                        &history,
+                                        &[],
+                                        &worker_cancel,
+                                        |_| {},
+                                    )
+                                }
+                            }
                         })
                         .await;
                     if cancel.load(Ordering::Relaxed) {
@@ -1853,7 +1887,10 @@ impl AgentPanel {
                     let provider_name = spec.provider_name.clone();
                     let endpoint = spec.endpoint.clone();
                     let api_key = spec.api_key.clone();
+                    let api_format = spec.api_format;
                     let model = spec.model.clone();
+                    let system = spec.system.clone();
+                    let history = spec.history.clone();
                     let messages = spec.messages.clone();
                     let tool_specs = spec.tools.clone();
                     let worker_cancel = cancel.clone();
@@ -1870,18 +1907,33 @@ impl AgentPanel {
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
-                            llm::stream_chat(
-                                &provider_name,
-                                &endpoint,
-                                &api_key,
-                                &model,
-                                &messages,
-                                &tool_specs,
-                                &worker_cancel,
-                                move |event| {
-                                    let _ = tx.send_blocking(event);
-                                },
-                            )
+                            match api_format {
+                                config::ApiFormat::Openai => llm::stream_chat(
+                                    &provider_name,
+                                    &endpoint,
+                                    &api_key,
+                                    &model,
+                                    &messages,
+                                    &tool_specs,
+                                    &worker_cancel,
+                                    move |event| {
+                                        let _ = tx.send_blocking(event);
+                                    },
+                                ),
+                                config::ApiFormat::Anthropic => llm::stream_chat_anthropic(
+                                    &provider_name,
+                                    &endpoint,
+                                    &api_key,
+                                    &model,
+                                    &system,
+                                    &history,
+                                    &tool_specs,
+                                    &worker_cancel,
+                                    move |event| {
+                                        let _ = tx.send_blocking(event);
+                                    },
+                                ),
+                            }
                         })
                         .await;
                     let _ = drain.await;
@@ -2273,11 +2325,12 @@ impl AgentPanel {
         self.context_limit_form = None;
         self.settings_error = None;
         let provider = index.and_then(|index| self.config.providers.get(index));
-        let (name, base_url, models, disabled_models) = provider
+        let (name, base_url, api_format, models, disabled_models) = provider
             .map(|provider| {
                 (
                     provider.name.clone(),
                     provider.base_url.clone(),
+                    provider.api_format,
                     provider.models.clone(),
                     provider.disabled_models.clone(),
                 )
@@ -2312,6 +2365,7 @@ impl AgentPanel {
             editing: index,
             name: name_input,
             base_url: base_input,
+            api_format,
             api_key: key_input,
             models,
             disabled_models,
@@ -2328,6 +2382,7 @@ impl AgentPanel {
         let editing = form.editing;
         let name = form.name.read(cx).content().trim().to_string();
         let base_url = form.base_url.read(cx).content().trim().to_string();
+        let api_format = form.api_format;
         let api_key = form.api_key.read(cx).content().trim().to_string();
         let models = config::normalize_model_ids(form.models.iter().cloned());
         let disabled_models = config::normalize_model_ids(form.disabled_models.iter().cloned())
@@ -2359,6 +2414,7 @@ impl AgentPanel {
             if let Some(provider) = self.config.providers.get_mut(index) {
                 provider.name = name;
                 provider.base_url = base_url.trim_end_matches('/').to_string();
+                provider.api_format = api_format;
                 if !api_key.is_empty() {
                     provider.api_key = api_key;
                 }
@@ -2372,6 +2428,7 @@ impl AgentPanel {
                 id,
                 name,
                 base_url: base_url.trim_end_matches('/').to_string(),
+                api_format,
                 api_key,
                 models,
                 disabled_models,
@@ -2427,6 +2484,14 @@ impl AgentPanel {
                 form.disabled_models.retain(|current| current != &model);
                 form.error = None;
             }
+        }
+        cx.notify();
+    }
+
+    fn set_provider_form_api_format(&mut self, format: config::ApiFormat, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            form.api_format = format;
+            form.error = None;
         }
         cx.notify();
     }
@@ -2491,33 +2556,92 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn import_zcode(&mut self, cx: &mut Context<Self>) {
-        match config::import_zcode_into(&mut self.config) {
-            Ok(count) => match config::save_agent(&self.config) {
-                Ok(()) => {
-                    self.settings_notice = Some(if count == 0 {
-                        tr!(
-                            "没有找到可导入的 OpenAI 兼容供应商",
-                            "No OpenAI-compatible providers found"
-                        )
-                        .to_string()
-                    } else {
-                        format!(
-                            "{} {count} {}",
-                            tr!("已从 ZCode 导入", "Imported"),
-                            tr!("个供应商", "providers from ZCode")
-                        )
-                    });
-                    self.settings_error = None;
-                    self.status = tr!("就绪", "Ready").to_string();
-                }
-                Err(error) => {
-                    self.settings_error =
-                        Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
-                }
-            },
-            Err(error) => self.settings_error = Some(error),
+    fn toggle_platform_import(&mut self, cx: &mut Context<Self>) {
+        self.platform_import_open = !self.platform_import_open;
+        if self.platform_import_open {
+            self.platform_scans = platform_import::scan_all();
+            self.settings_error = None;
         }
+        cx.notify();
+    }
+
+    fn import_platform(&mut self, platform: platform_import::Platform, cx: &mut Context<Self>) {
+        let scan = platform_import::scan(platform);
+        self.import_platform_scans(vec![scan], cx);
+    }
+
+    fn import_all_platforms(&mut self, cx: &mut Context<Self>) {
+        self.import_platform_scans(platform_import::scan_all(), cx);
+    }
+
+    fn import_platform_scans(
+        &mut self,
+        scans: Vec<platform_import::PlatformScan>,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.config.clone();
+        let mut added = 0;
+        let mut updated = 0;
+        let mut notes = Vec::new();
+        let mut errors = Vec::new();
+        let mut platforms = 0;
+        for scan in &scans {
+            if let Some(error) = &scan.error {
+                errors.push(error.clone());
+            }
+            if scan.providers.is_empty() {
+                continue;
+            }
+            let report = platform_import::import_scan_into(&mut self.config, scan);
+            if report.total() > 0 {
+                platforms += 1;
+            }
+            added += report.added;
+            updated += report.updated;
+            notes.extend(report.notes);
+        }
+        if added + updated == 0 {
+            self.platform_scans = scans;
+            self.settings_notice = None;
+            self.settings_error = Some(if errors.is_empty() {
+                tr!(
+                    "没有找到可导入的供应商配置",
+                    "No importable provider configuration found"
+                )
+                .to_string()
+            } else {
+                errors.join("；")
+            });
+            cx.notify();
+            return;
+        }
+        if !self.persist_agent_settings() {
+            self.config = previous;
+            cx.notify();
+            return;
+        }
+        self.prune_model_tests();
+        self.refresh_route_status();
+        self.platform_scans = platform_import::scan_all();
+        let mut message = format!(
+            "{} {} {}（{} {}，{} {}）",
+            tr!("已从", "Imported"),
+            platforms,
+            tr!("个平台导入", "platform(s)"),
+            tr!("新增", "new"),
+            added,
+            tr!("更新", "updated"),
+            updated
+        );
+        if !notes.is_empty() {
+            message.push_str(&format!("；{} {}", notes.len(), tr!("条提示", "note(s)")));
+        }
+        self.settings_notice = Some(message);
+        self.settings_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        };
         cx.notify();
     }
 
@@ -2773,10 +2897,11 @@ impl AgentPanel {
         if !provider.enabled || !provider.models.iter().any(|candidate| candidate == model) {
             return;
         }
-        let (provider_name, endpoint, api_key) = (
+        let (provider_name, endpoint, api_key, api_format) = (
             provider.name.clone(),
             provider.endpoint(),
             provider.api_key.clone(),
+            provider.api_format,
         );
         let model_id = model.to_string();
         self.model_tests
@@ -2787,7 +2912,17 @@ impl AgentPanel {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    llm::test_connection(&provider_name, &endpoint, &api_key, &model_id)
+                    match api_format {
+                        config::ApiFormat::Openai => {
+                            llm::test_connection(&provider_name, &endpoint, &api_key, &model_id)
+                        }
+                        config::ApiFormat::Anthropic => llm::test_connection_anthropic(
+                            &provider_name,
+                            &endpoint,
+                            &api_key,
+                            &model_id,
+                        ),
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -4213,8 +4348,8 @@ impl AgentPanel {
                             .text_color(rgb(theme::colors().muted))
                             .child(if self.config.providers.is_empty() {
                                 tr!(
-                                    "还没有供应商。请到“设置 → 模型”添加，或从 ZCode 导入。",
-                                    "No providers yet. Add one in Settings → Models, or import from ZCode."
+                                    "还没有供应商。请到“设置 → 模型”添加，或从其他 Agent 平台导入。",
+                                    "No providers yet. Add one in Settings → Models, or import from another agent app."
                                 )
                             } else {
                                 tr!(
@@ -5001,14 +5136,30 @@ impl AgentPanel {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_zcode(cx);
+                                this.toggle_platform_import(cx);
                             }))
-                            .child(ui::icon("download", 10., theme::colors().muted))
+                            .child(ui::icon(
+                                "download",
+                                10.,
+                                if self.platform_import_open {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(rgb(theme::colors().muted))
-                                    .child(tr!("从 ZCode 导入", "Import from ZCode")),
+                                    .text_color(rgb(if self.platform_import_open {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child(if self.platform_import_open {
+                                        tr!("收起导入", "Hide import")
+                                    } else {
+                                        tr!("从其他平台导入", "Import from other apps")
+                                    }),
                             ),
                     ),
             )
@@ -5018,10 +5169,13 @@ impl AgentPanel {
                     .line_height(px(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
-                        "使用 OpenAI 兼容接口。供应商和模型可以分别启用；停用的项不会用于对话。模型行的插头图标会发起一次真实连通测试。",
-                        "OpenAI-compatible endpoints. Providers and models can be switched on or off independently; disabled entries are never used for chat. The plug icon on a model row sends one real connectivity probe."
+                        "支持 OpenAI 兼容与 Anthropic Messages 接口。供应商和模型可以分别启用；停用的项不会用于对话。模型行的插头图标会发起一次真实连通测试。",
+                        "OpenAI-compatible and Anthropic Messages endpoints. Providers and models can be switched on or off independently; disabled entries are never used for chat. The plug icon on a model row sends one real connectivity probe."
                     )),
             );
+        if self.platform_import_open {
+            section = section.child(self.platform_import_panel(cx));
+        }
 
         let form = self.provider_form.as_ref();
         for (index, provider) in self.config.providers.iter().enumerate() {
@@ -6011,7 +6165,14 @@ impl AgentPanel {
                             .gap_2()
                             .child(ui::section_label(tr!("接口", "ENDPOINT")))
                             .child(ui::chip(
-                                tr!("OPENAI 兼容", "OPENAI COMPATIBLE"),
+                                match provider.api_format {
+                                    config::ApiFormat::Openai => {
+                                        tr!("OPENAI 兼容", "OPENAI COMPATIBLE")
+                                    }
+                                    config::ApiFormat::Anthropic => {
+                                        tr!("ANTHROPIC MESSAGES", "ANTHROPIC MESSAGES")
+                                    }
+                                },
                                 theme::colors().faint,
                             ))
                             .child(div().flex_1())
@@ -6388,6 +6549,307 @@ impl AgentPanel {
             )
     }
 
+    fn platform_import_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut panel = div()
+            .id("agent-platform-import-panel")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("download", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("导入现有 Agent 平台", "Import existing agent apps")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .line_height(px(14.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "读取本机已配置的接口与密钥；密钥仍只保存在本机，不写入工作区。导入后可随时停用或删除。",
+                                        "Reads endpoints and keys already configured on this machine. Keys stay machine-local and are never written to the workspace. Imported entries can be disabled or deleted at any time."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-platform-import-close")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.platform_import_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            );
+        for scan in &self.platform_scans {
+            let name = tr!(scan.platform.name_zh(), scan.platform.name_en());
+            let importable = scan.providers.len();
+            let status = if scan.error.is_some() {
+                tr!("读取失败", "Read failed").to_string()
+            } else if scan.account_only {
+                tr!("账号登录", "Account login").to_string()
+            } else if importable > 0 {
+                format!("{} {}", importable, tr!("个供应商", "provider(s)"))
+            } else if scan.detected {
+                tr!("未找到可导入项", "Nothing importable").to_string()
+            } else {
+                tr!("未检测到", "Not detected").to_string()
+            };
+            let status_color = if scan.error.is_some() {
+                theme::colors().red
+            } else if importable > 0 {
+                theme::colors().green
+            } else if scan.account_only {
+                theme::colors().accent
+            } else {
+                theme::colors().faint
+            };
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py(px(6.))
+                .when(scan.detected, |row| {
+                    row.border_t_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                })
+                .child(
+                    div()
+                        .w(px(132.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(if scan.detected {
+                                    theme::colors().text
+                                } else {
+                                    theme::colors().faint
+                                }))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(status_color))
+                                .child(status),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(
+                                    scan.path
+                                        .as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| "-".to_string()),
+                                ),
+                        )
+                        .when(!scan.notes.is_empty(), |info| {
+                            info.child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .line_height(px(13.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(
+                                        scan.notes
+                                            .iter()
+                                            .take(2)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join("；"),
+                                    ),
+                            )
+                        }),
+                );
+            if scan.error.is_some() {
+                row = row.child(
+                    div()
+                        .max_w(px(160.))
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().red))
+                        .child(scan.error.clone().unwrap_or_default()),
+                );
+            }
+            if !scan.account_only {
+                let platform = scan.platform;
+                let enabled = !scan.providers.is_empty();
+                row = row.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("agent-import-{}", platform.id()).into(),
+                        ))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(if enabled {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .bg(rgb(if enabled {
+                            theme::colors().panel
+                        } else {
+                            theme::colors().panel_alt
+                        }))
+                        .when(enabled, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.import_platform(platform, cx);
+                                }))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(if enabled {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().faint
+                                }))
+                                .child(tr!("导入", "Import")),
+                        ),
+                );
+            }
+            panel = panel.child(row);
+        }
+        panel = panel.child(ui::divider()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!(
+                            "支持 OpenAI 兼容与 Anthropic Messages；Responses、Gemini 原生与账号登录无法直接导入。",
+                            "OpenAI-compatible and Anthropic Messages are supported. Responses, Gemini-native and account-only apps cannot be imported directly."
+                        )),
+                )
+                .child(
+                    div()
+                        .id("agent-import-all")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(rgb(theme::colors().accent))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.import_all_platforms(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(theme::colors().bg))
+                                .child(tr!("导入全部已检测", "Import all detected")),
+                        ),
+                ),
+        );
+        panel
+    }
+
+    fn provider_format_button(
+        &self,
+        format: config::ApiFormat,
+        current: config::ApiFormat,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = format == current;
+        let (id, label) = match format {
+            config::ApiFormat::Openai => (
+                "agent-provider-format-openai",
+                tr!("OpenAI 兼容", "OpenAI compatible"),
+            ),
+            config::ApiFormat::Anthropic => (
+                "agent-provider-format-anthropic",
+                tr!("Anthropic Messages", "Anthropic Messages"),
+            ),
+        };
+        div()
+            .id(id)
+            .h(px(26.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::colors().accent
+            } else {
+                theme::colors().border
+            }))
+            .bg(rgb(if selected {
+                theme::colors().panel
+            } else {
+                theme::colors().panel_alt
+            }))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_provider_form_api_format(format, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .child(label),
+            )
+    }
+
     fn provider_form_card(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
         let editing = form.editing.is_some();
         let mut panel = div()
@@ -6451,8 +6913,8 @@ impl AgentPanel {
                                 )
                             } else {
                                 tr!(
-                                    "填写 OpenAI 兼容接口地址与密钥，再添加至少一个模型。",
-                                    "Enter an OpenAI-compatible endpoint and key, then add at least one model."
+                                    "填写接口地址与密钥，选择协议后添加至少一个模型。",
+                                    "Enter an endpoint and key, choose a protocol, then add at least one model."
                                 )
                             }),
                     ),
@@ -6473,6 +6935,29 @@ impl AgentPanel {
                             self.provider_field(tr!("Base URL", "BASE URL"), form.base_url.clone()),
                         ),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("接口协议", "PROTOCOL")),
+                    )
+                    .child(self.provider_format_button(
+                        config::ApiFormat::Openai,
+                        form.api_format,
+                        cx,
+                    ))
+                    .child(self.provider_format_button(
+                        config::ApiFormat::Anthropic,
+                        form.api_format,
+                        cx,
+                    )),
             )
             .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
             .child(

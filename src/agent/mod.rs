@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod page_bridge;
 pub mod panel;
 pub mod permissions;
+pub mod platform_import;
 pub mod skills;
 pub mod tools;
 

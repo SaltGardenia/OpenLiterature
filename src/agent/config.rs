@@ -2,9 +2,10 @@
 //!
 //! Providers are stored in the portable workspace config, while API keys live
 //! in a machine-local secret store next to the workspace locator. On first
-//! launch we also import OpenAI-compatible providers that ZCode keeps in
+//! launch we also import providers that ZCode keeps in
 //! `~/.zcode/v2/provider_config.json`, which is how the `mavis` model route
-//! becomes available without copying secrets into the source tree.
+//! becomes available without copying secrets into the source tree. Other agent
+//! apps are imported on demand through [`super::platform_import`].
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -36,12 +37,36 @@ pub fn push_model_id(models: &mut Vec<String>, model: &str) -> bool {
     true
 }
 
+/// Wire protocol used by a provider. Imports preserve the protocol the source
+/// application was configured with instead of assuming every endpoint speaks
+/// OpenAI chat completions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiFormat {
+    #[default]
+    Openai,
+    Anthropic,
+}
+
+impl ApiFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Openai => "OpenAI compatible",
+            Self::Anthropic => "Anthropic Messages",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    /// Wire protocol. Older workspace configs omit it and therefore default to
+    /// OpenAI chat completions.
+    #[serde(default)]
+    pub api_format: ApiFormat,
     /// Loaded from the machine-local secret store, never serialized into the
     /// synced workspace config.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -65,6 +90,7 @@ impl Default for ProviderConfig {
             id: String::new(),
             name: String::new(),
             base_url: String::new(),
+            api_format: ApiFormat::Openai,
             api_key: String::new(),
             models: Vec::new(),
             disabled_models: Vec::new(),
@@ -77,10 +103,23 @@ impl Default for ProviderConfig {
 impl ProviderConfig {
     pub fn endpoint(&self) -> String {
         let base = self.base_url.trim().trim_end_matches('/');
-        if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
+        match self.api_format {
+            ApiFormat::Openai => {
+                if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else {
+                    format!("{base}/chat/completions")
+                }
+            }
+            ApiFormat::Anthropic => {
+                if base.ends_with("/messages") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
         }
     }
 
@@ -313,6 +352,10 @@ impl AgentConfig {
             if !incoming.api_key.trim().is_empty() {
                 existing.api_key = std::mem::take(&mut incoming.api_key);
             }
+            // The source application is authoritative for how its endpoint is
+            // spoken to; keeping an old protocol after a re-import would break
+            // the provider.
+            existing.api_format = incoming.api_format;
             let incoming_disabled = incoming.disabled_models.clone();
             for model in incoming.models.drain(..) {
                 if !existing.models.iter().any(|current| current == &model) {
@@ -392,29 +435,69 @@ pub fn zcode_config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".zcode").join("v2").join("provider_config.json"))
 }
 
-/// Read OpenAI-compatible providers from ZCode's provider configuration.
-/// Returns an empty list when ZCode is not installed.
-pub fn read_zcode_providers() -> Result<Vec<ProviderConfig>, String> {
-    let Some(path) = zcode_config_path() else {
-        return Ok(Vec::new());
+/// Result of inspecting one platform's local configuration. The settings page
+/// caches these so opening the import panel does not read files on every frame.
+#[derive(Clone, Debug, Default)]
+pub struct ZCodeScan {
+    pub path: Option<PathBuf>,
+    pub providers: Vec<ProviderConfig>,
+    pub skipped: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub fn scan_zcode() -> ZCodeScan {
+    let path = zcode_config_path();
+    let mut scan = ZCodeScan {
+        path: path.clone(),
+        ..ZCodeScan::default()
+    };
+    let Some(path) = path else {
+        return scan;
     };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("读取 {} 失败：{error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return scan,
+        Err(error) => {
+            scan.error = Some(format!("读取 {} 失败：{error}", path.display()));
+            return scan;
+        }
     };
-    let value: Value =
-        serde_json::from_str(&text).map_err(|error| format!("解析 ZCode 配置失败：{error}"))?;
-    Ok(parse_zcode_providers(&value))
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            scan.error = Some(format!("解析 ZCode 配置失败：{error}"));
+            return scan;
+        }
+    };
+    let (providers, skipped) = parse_zcode_providers_with_skips(&value);
+    scan.providers = providers;
+    scan.skipped = skipped;
+    scan
 }
 
+/// Read providers from ZCode's provider configuration. Returns an empty list
+/// when ZCode is not installed.
+pub fn read_zcode_providers() -> Result<Vec<ProviderConfig>, String> {
+    let scan = scan_zcode();
+    if let Some(error) = scan.error {
+        return Err(error);
+    }
+    Ok(scan.providers)
+}
+
+#[cfg(test)]
 fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
+    parse_zcode_providers_with_skips(value).0
+}
+
+fn parse_zcode_providers_with_skips(value: &Value) -> (Vec<ProviderConfig>, Vec<String>) {
     let mut output = Vec::new();
+    let mut skipped = Vec::new();
     let Some(rules) = value
         .pointer("/config/providerConfigRules/providerRules")
         .and_then(Value::as_array)
     else {
-        return output;
+        return (output, skipped);
     };
     let model_rules = value
         .pointer("/config/modelConfigRules/providerModelRules")
@@ -432,6 +515,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .trim();
         let enabled = rule.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         if name.is_empty() || provider_id.is_empty() {
+            skipped.push("一个 ZCode 供应商缺少名称或 ID".to_string());
             continue;
         }
         let config = rule.get("config").unwrap_or(&Value::Null);
@@ -439,9 +523,15 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .pointer("/api/type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if api_type != "openai-chat-completions" {
-            continue;
-        }
+        // ZCode treats a missing api type as Anthropic Messages.
+        let api_format = match api_type {
+            "" | "anthropic" | "anthropic-messages" => ApiFormat::Anthropic,
+            "openai-chat-completions" => ApiFormat::Openai,
+            other => {
+                skipped.push(format!("{name} 使用 {other} 协议，暂不支持"));
+                continue;
+            }
+        };
         let access_type = config
             .pointer("/access/type")
             .and_then(Value::as_str)
@@ -452,6 +542,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .unwrap_or_default()
             .to_string();
         if access_type != "api-key" && api_key.is_empty() {
+            skipped.push(format!("{name} 使用账号登录或缺少 API Key"));
             continue;
         }
         let base_url = config
@@ -461,6 +552,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .trim()
             .to_string();
         if base_url.is_empty() {
+            skipped.push(format!("{name} 缺少 Base URL"));
             continue;
         }
 
@@ -494,6 +586,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             id: provider_id.to_string(),
             name: name.to_string(),
             base_url,
+            api_format,
             api_key,
             models,
             disabled_models,
@@ -501,7 +594,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             enabled,
         });
     }
-    output
+    (output, skipped)
 }
 
 /// Merge ZCode's providers into the agent config. Existing providers keep
@@ -623,8 +716,9 @@ mod tests {
             }
         });
         let providers = parse_zcode_providers(&value);
-        assert_eq!(providers.len(), 2);
+        assert_eq!(providers.len(), 3);
         assert_eq!(providers[0].name, "marvis");
+        assert_eq!(providers[0].api_format, ApiFormat::Openai);
         assert!(providers[0].enabled);
         assert_eq!(providers[0].base_url, "http://127.0.0.1:4605/v1");
         assert_eq!(
@@ -636,10 +730,13 @@ mod tests {
             providers[0].endpoint(),
             "http://127.0.0.1:4605/v1/chat/completions"
         );
-        assert_eq!(providers[1].name, "wb");
-        assert!(!providers[1].enabled);
-        assert_eq!(providers[1].models, ["hy4flash-free"]);
-        assert_eq!(providers[1].disabled_models, ["hy4flash-free"]);
+        assert_eq!(providers[1].name, "Anthropic");
+        assert_eq!(providers[1].api_format, ApiFormat::Anthropic);
+        assert_eq!(providers[1].endpoint(), "https://example.com/v1/messages");
+        assert_eq!(providers[2].name, "wb");
+        assert!(!providers[2].enabled);
+        assert_eq!(providers[2].models, ["hy4flash-free"]);
+        assert_eq!(providers[2].disabled_models, ["hy4flash-free"]);
     }
 
     #[test]
@@ -652,6 +749,7 @@ mod tests {
                 api_key: String::new(),
                 models: vec!["a".into(), "b".into()],
                 disabled_models: Vec::new(),
+                api_format: ApiFormat::Openai,
                 context_limits: BTreeMap::new(),
                 enabled: true,
             }],
@@ -674,6 +772,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["a".into(), "b".into()],
             disabled_models: vec!["a".into()],
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -703,6 +802,7 @@ mod tests {
             api_key: String::new(),
             models: models.iter().map(|model| (*model).into()).collect(),
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled,
         };
@@ -738,6 +838,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["a".into(), "b".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -769,6 +870,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["a".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -798,6 +900,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["a".into(), "b".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -834,6 +937,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["a".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -853,6 +957,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["a".into(), "b".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -878,6 +983,7 @@ mod tests {
             api_key: "secret".into(),
             models: vec!["deepseek-v4-1-flash-261017".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -912,6 +1018,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["alpha".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -930,6 +1037,7 @@ mod tests {
             api_key: String::new(),
             models: vec!["alpha".into(), "beta".into()],
             disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -938,5 +1046,24 @@ mod tests {
         assert_eq!(provider.models, ["beta"]);
         assert_eq!(provider.context_limit_for("alpha"), None);
         assert_eq!(provider.context_limit_for("beta"), None);
+    }
+    #[test]
+    fn builds_endpoints_for_both_supported_protocols() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://api.example.com/v1".into(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            provider.endpoint(),
+            "https://api.example.com/v1/chat/completions"
+        );
+        provider.api_format = ApiFormat::Anthropic;
+        assert_eq!(provider.endpoint(), "https://api.example.com/v1/messages");
+        provider.base_url = "https://api.example.com".into();
+        assert_eq!(provider.endpoint(), "https://api.example.com/v1/messages");
+        provider.base_url = "https://api.example.com/v1/messages".into();
+        assert_eq!(provider.endpoint(), "https://api.example.com/v1/messages");
     }
 }
