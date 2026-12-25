@@ -9,7 +9,7 @@ import badgeLinux from '../../img/badge-linux.svg'
 import badgeLicense from '../../img/badge-license.svg'
 import badgeRust from '../../img/badge-rust.svg'
 import badgeQq from '../../img/badge-qq.svg'
-import Demo from './Demo'
+import Demo from './demo/DemoApp'
 import { useI18n } from './i18n.jsx'
 
 const REPO = 'https://github.com/SaltGardenia/OpenLiterature'
