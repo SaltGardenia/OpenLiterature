@@ -16,7 +16,7 @@ use crate::data::{
     },
 };
 
-const LIBRARY_DB: &str = "library.sqlite";
+pub(crate) const LIBRARY_DB: &str = "library.sqlite";
 
 pub fn load(database: &Path) -> Result<Library> {
     if !database.is_file() {
@@ -2410,28 +2410,46 @@ pub fn rename_pdf(root: &Path, item_id: i64, item_key: &str, new_name: &str) -> 
     Ok(relative)
 }
 
-/// Move an item folder into `.trash` and remove its index rows.
+/// Move an item folder into `.trash` and remove its index rows. The folder and
+/// a small database snapshot are retained so the recycle bin can restore the
+/// item's content, status, collections, projects and relations.
 pub fn trash_item(root: &Path, item_id: i64, key: &str) -> Result<PathBuf> {
     let folder = root.join("items").join(key);
     let trash = root.join(".trash");
     fs::create_dir_all(&trash)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let name = key.rsplit('/').next().unwrap_or(key);
-    let mut destination = trash.join(format!("{name}-{stamp}"));
-    let mut counter = 2;
-    while destination.exists() {
-        destination = trash.join(format!("{name}-{stamp}-{counter}"));
-        counter += 1;
+    if !folder.exists() {
+        remove_item(root, item_id, key)?;
+        return Ok(trash);
     }
-    if folder.is_dir() {
-        fs::rename(&folder, &destination)
-            .with_context(|| format!("moving {} to {}", folder.display(), destination.display()))?;
-    }
+    let snapshot = load(&root.join(LIBRARY_DB)).ok().and_then(|library| {
+        library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(trash_item_snapshot)
+    });
+    let entry = crate::data::trash::move_to_trash(
+        root,
+        &folder,
+        crate::data::trash::TrashKind::Item,
+        Some(key),
+        snapshot,
+    )?;
     remove_item(root, item_id, key)?;
-    Ok(destination)
+    Ok(entry.location)
+}
+
+fn trash_item_snapshot(item: &Item) -> serde_json::Value {
+    serde_json::json!({
+        "status": item.status,
+        "collectionIds": item.collection_ids,
+        "projectIds": item.project_ids,
+        "relations": item.relations.iter().map(|relation| serde_json::json!({
+            "targetKey": relation.target_key,
+            "kind": relation.kind,
+            "note": relation.note,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Merge `source` into `target`: tags, collections, projects, relations,
@@ -3136,7 +3154,7 @@ Hello **world**",
         let item = library.items.iter().find(|item| item.key == key).unwrap();
         let trashed = trash_item(&root, item.id, &item.key).unwrap();
         assert!(trashed.starts_with(root.join(".trash")));
-        assert!(trashed.is_file() == false);
+        assert!(!trashed.is_file());
         assert!(!folder.exists());
         assert!(load(&root.join(LIBRARY_DB)).unwrap().items.is_empty());
     }
