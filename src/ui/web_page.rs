@@ -25,6 +25,18 @@ pub enum PageMessage {
         url: String,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default, rename = "pdfUrl")]
+        pdf_url: String,
+        #[serde(default)]
+        doi: String,
+        #[serde(default)]
+        authors: Vec<String>,
+        #[serde(default)]
+        publication: String,
+        #[serde(default)]
+        year: String,
+        #[serde(default, rename = "abstract")]
+        abstract_note: String,
         #[serde(default, rename = "codeUrl")]
         code_url: String,
         #[serde(default, rename = "projectUrl")]
@@ -678,6 +690,12 @@ mod tests {
                 branch: "arxiv".to_string(),
                 url: "https://arxiv.org/abs/2612.37726".to_string(),
                 title: Some("A paper".to_string()),
+                pdf_url: String::new(),
+                doi: String::new(),
+                authors: Vec::new(),
+                publication: String::new(),
+                year: String::new(),
+                abstract_note: String::new(),
                 code_url: "https://github.com/example/repo".to_string(),
                 project_url: "https://example.org/project".to_string(),
             })
@@ -693,6 +711,12 @@ mod tests {
                 branch: "venue".to_string(),
                 url: String::new(),
                 title: None,
+                pdf_url: String::new(),
+                doi: String::new(),
+                authors: Vec::new(),
+                publication: String::new(),
+                year: String::new(),
+                abstract_note: String::new(),
                 code_url: String::new(),
                 project_url: String::new(),
             })

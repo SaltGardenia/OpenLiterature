@@ -7,6 +7,7 @@ pub mod graph_view;
 pub mod huggingface;
 pub mod library_stats;
 pub mod note_workspace;
+pub mod online_import;
 pub mod papers_with_code;
 pub mod pdf_workspace;
 pub mod reading_workspace;
