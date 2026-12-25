@@ -675,15 +675,15 @@ impl FullTranslatePage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(8.5))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().faint))
                             .child(detail),
                     ),
@@ -774,8 +774,8 @@ impl FullTranslatePage {
                     .child(ui::section_label(tr!("全文翻译", "FULL TRANSLATION")))
                     .child(
                         div()
-                            .text_size(px(8.))
-                            .line_height(px(12.))
+                            .text_size(theme::ui_text(8.))
+                            .line_height(theme::ui_text(12.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "选择翻译模式并配置对应服务",
@@ -877,7 +877,7 @@ impl FullTranslatePage {
                     .min_w(px(0.))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(if active {
                                 theme::colors().accent
@@ -888,8 +888,8 @@ impl FullTranslatePage {
                     )
                     .child(
                         div()
-                            .text_size(px(8.))
-                            .line_height(px(11.))
+                            .text_size(theme::ui_text(8.))
+                            .line_height(theme::ui_text(11.))
                             .text_color(rgb(theme::colors().faint))
                             .child(detail),
                     ),
@@ -897,7 +897,7 @@ impl FullTranslatePage {
         if let Some((label, color)) = status {
             item = item.child(
                 div()
-                    .text_size(px(7.))
+                    .text_size(theme::ui_text(7.))
                     .font_family(theme::MONO)
                     .text_color(rgb(color))
                     .child(label),
@@ -949,22 +949,22 @@ impl FullTranslatePage {
                     .min_w(px(420.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("YOUYATRANSLATE"),
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
+                            .text_size(theme::ui_text(24.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("全文翻译", "Full translation")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "有鸭译保留原文页面，在右侧或下一页生成译文；条目页的「获取全文翻译」可启动任务。默认不选择任何服务，必须由你明确点选。",
@@ -997,7 +997,7 @@ impl FullTranslatePage {
                             .child(ui::icon("refresh", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!("刷新模型", "Refresh models")),
                             ),
@@ -1030,22 +1030,22 @@ impl FullTranslatePage {
                     .min_w(px(420.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("COCOTRANSLATE"),
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
+                            .text_size(theme::ui_text(24.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("椰子翻译", "CocoTranslate")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "云端 AI 精译，上传 PDF 后生成双语对照与纯译文；按椰子翻译账户的模型和额度计费。",
@@ -1080,7 +1080,7 @@ impl FullTranslatePage {
                             .child(ui::icon("external-link", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!("打开官网", "Open website")),
                             ),
@@ -1104,7 +1104,7 @@ impl FullTranslatePage {
                     .child(ui::icon("refresh", 11., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(if self.coco_login_pending {
                                 tr!(
@@ -1151,8 +1151,8 @@ impl FullTranslatePage {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().text))
                             .child(message.clone()),
                     ),
@@ -1190,15 +1190,15 @@ impl FullTranslatePage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("尚未登录", "Not signed in")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.5))
-                                    .line_height(px(12.))
+                                    .text_size(theme::ui_text(8.5))
+                                    .line_height(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "点击登录后会在浏览器打开 cocotranslate.com 授权页，完成后自动返回应用。",
@@ -1224,7 +1224,7 @@ impl FullTranslatePage {
                             .on_click(cx.listener(|this, _, _, cx| this.start_coco_login(cx)))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().accent))
                                     .child(if self.coco_login_pending {
                                         tr!("等待登录…", "Waiting…")
@@ -1265,7 +1265,7 @@ impl FullTranslatePage {
                         .bg(rgb(theme::colors().selection))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(theme::ui_text(12.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(theme::colors().accent))
                                 .child(
@@ -1289,7 +1289,7 @@ impl FullTranslatePage {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ui_text(10.5))
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(theme::colors().text_strong))
                                         .child(name.to_string()),
@@ -1305,7 +1305,7 @@ impl FullTranslatePage {
                                 .when(!email.is_empty(), |style| {
                                     style.child(
                                         div()
-                                            .text_size(px(8.))
+                                            .text_size(theme::ui_text(8.))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(theme::colors().faint))
                                             .child(email.to_string()),
@@ -1330,7 +1330,7 @@ impl FullTranslatePage {
                         .child(ui::icon("refresh", 9., theme::colors().muted))
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(tr!("刷新", "Refresh")),
                         ),
@@ -1348,7 +1348,7 @@ impl FullTranslatePage {
                         .on_click(cx.listener(|this, _, _, cx| this.logout_coco(cx)))
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(tr!("退出登录", "Sign out")),
                         ),
@@ -1361,13 +1361,13 @@ impl FullTranslatePage {
     fn coco_usage_line(&self) -> Div {
         let Some(account) = &self.coco_account else {
             return div()
-                .text_size(px(8.))
+                .text_size(theme::ui_text(8.))
                 .text_color(rgb(theme::colors().faint))
                 .child(tr!("额度信息暂不可用", "Usage is unavailable"));
         };
         if account.usage.buckets.is_empty() {
             return div()
-                .text_size(px(8.))
+                .text_size(theme::ui_text(8.))
                 .text_color(rgb(theme::colors().faint))
                 .child(tr!("暂无本月用量记录", "No usage recorded this month"));
         }
@@ -1379,7 +1379,7 @@ impl FullTranslatePage {
             };
             line = line.child(
                 div()
-                    .text_size(px(7.5))
+                    .text_size(theme::ui_text(7.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(label),
@@ -1432,7 +1432,7 @@ impl FullTranslatePage {
                     }))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -1503,7 +1503,7 @@ impl FullTranslatePage {
                     })
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -1517,7 +1517,7 @@ impl FullTranslatePage {
                 if !needs.is_empty() {
                     chip = chip.child(
                         div()
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .text_color(rgb(theme::colors().faint))
                             .child(needs),
                     );
@@ -1525,7 +1525,7 @@ impl FullTranslatePage {
                 if model.availability.as_deref() == Some("maintenance") {
                     chip = chip.child(
                         div()
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .text_color(rgb(theme::colors().orange))
                             .child(tr!("维护中", "maintenance")),
                     );
@@ -1535,7 +1535,7 @@ impl FullTranslatePage {
         } else {
             models = models.child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(if self.coco_busy {
                         tr!("正在加载模型…", "Loading models…")
@@ -1575,8 +1575,8 @@ impl FullTranslatePage {
             )
             .child(
                 div()
-                    .text_size(px(8.))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "模型可用性由椰子翻译账户与套餐决定；切换只影响之后启动的任务。",
@@ -1619,7 +1619,7 @@ impl FullTranslatePage {
                     }))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -1684,7 +1684,7 @@ impl FullTranslatePage {
                             })
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .text_color(rgb(if auto_open {
                                         theme::colors().accent
                                     } else {
@@ -1696,8 +1696,8 @@ impl FullTranslatePage {
             )
             .child(
                 div()
-                    .text_size(px(8.))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "椰子翻译单次最多 150 页 / 100 MB。术语表、套餐和用量详情请在椰子翻译官网管理。",
@@ -1739,8 +1739,8 @@ impl FullTranslatePage {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().text))
                             .child(message),
                     ),
@@ -1768,7 +1768,7 @@ impl FullTranslatePage {
                     ))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(message.clone()),
                     ),
@@ -1812,14 +1812,14 @@ impl FullTranslatePage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("还没有可用的 Agent 模型", "No agent models configured")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "先在 Agent → 模型 中添加供应商和模型，再回到这里选择。",
@@ -1846,7 +1846,7 @@ impl FullTranslatePage {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().accent))
                                     .child(tr!("打开模型设置", "Open model settings")),
                             ),
@@ -1862,14 +1862,14 @@ impl FullTranslatePage {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(theme::ui_text(10.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
                         .child(provider.name.clone()),
                 )
                 .child(
                     div()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(provider.base_url.clone()),
@@ -1891,7 +1891,7 @@ impl FullTranslatePage {
             if provider.models.is_empty() {
                 models = models.child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("该供应商还没有模型", "This provider has no models")),
                 );
@@ -1930,7 +1930,7 @@ impl FullTranslatePage {
                         })
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .text_color(rgb(if active {
                                     theme::colors().accent
                                 } else {
@@ -1997,14 +1997,14 @@ impl FullTranslatePage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("Google 翻译 · 免费接口", "Google Translate · free endpoint")),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "无需 API Key，长文按段发送；需要可访问 Google 的网络。",
@@ -2029,8 +2029,8 @@ impl FullTranslatePage {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(8.))
-                            .line_height(px(12.))
+                            .text_size(theme::ui_text(8.))
+                            .line_height(theme::ui_text(12.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "切换服务只影响之后启动的任务；不会在启动应用或打开 PDF 时自动翻译。",
@@ -2052,7 +2052,7 @@ impl FullTranslatePage {
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_service(cx)))
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(theme::colors().muted))
                                         .child(tr!("清除选择", "Clear selection")),
                                 ),
@@ -2091,7 +2091,7 @@ impl FullTranslatePage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_target(code, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -2131,7 +2131,7 @@ impl FullTranslatePage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_layout(value, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -2172,7 +2172,7 @@ impl FullTranslatePage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_output(value, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -2225,7 +2225,7 @@ impl FullTranslatePage {
                     })
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -2283,8 +2283,8 @@ impl FullTranslatePage {
             )
             .child(
                 div()
-                    .text_size(px(8.))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "左右分栏适合宽屏阅读；逐页交替适合平板或小窗口。参考文献页默认保留原文。",
@@ -2303,7 +2303,7 @@ impl FullTranslatePage {
                     div()
                         .w(px(72.))
                         .flex_shrink_0()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(label.to_uppercase()),
@@ -2343,8 +2343,8 @@ impl FullTranslatePage {
             ))
             .child(
                 div()
-                    .text_size(px(8.))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "术语表每项写成「原文=译名」，用分号或换行分隔。翻译时会把整页文本发给所选服务；未发表或保密文稿请先确认数据使用要求。",

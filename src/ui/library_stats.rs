@@ -109,15 +109,15 @@ impl LibraryStatsPage {
                     .min_w(px(320.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("LIBRARY INTELLIGENCE"),
                     )
                     .child(
                         div()
-                            .text_size(px(30.))
-                            .line_height(px(34.))
+                            .text_size(theme::ui_text(30.))
+                            .line_height(theme::ui_text(34.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("文献库统计", "Library analytics")),
@@ -125,8 +125,8 @@ impl LibraryStatsPage {
                     .child(
                         div()
                             .max_w(px(660.))
-                            .text_size(px(10.5))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "从资产覆盖、阅读状态、年度产出、主题结构到笔记深度与双链关系，快速判断本地书库的研究密度与缺口。",
@@ -148,7 +148,7 @@ impl LibraryStatsPage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!("资料完整度", "LIBRARY SCORE")),
@@ -160,8 +160,8 @@ impl LibraryStatsPage {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(32.))
-                                            .line_height(px(34.))
+                                            .text_size(theme::ui_text(32.))
+                                            .line_height(theme::ui_text(34.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().accent))
                                             .child(format!("{}", data.coverage_score)),
@@ -169,7 +169,7 @@ impl LibraryStatsPage {
                                     .child(
                                         div()
                                             .pb(px(5.))
-                                            .text_size(px(9.))
+                                            .text_size(theme::ui_text(9.))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(theme::colors().faint))
                                             .child("/ 100"),
@@ -190,14 +190,14 @@ impl LibraryStatsPage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!("当前样本", "CURRENT SAMPLE")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(18.))
+                                    .text_size(theme::ui_text(18.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(format!(
@@ -238,7 +238,7 @@ impl LibraryStatsPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(if active {
                                 theme::semibold()
                             } else {
@@ -264,7 +264,7 @@ impl LibraryStatsPage {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(format!(
@@ -443,7 +443,7 @@ impl LibraryStatsPage {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(eyebrow),
@@ -452,23 +452,23 @@ impl LibraryStatsPage {
             )
             .child(
                 div()
-                    .text_size(px(27.))
-                    .line_height(px(30.))
+                    .text_size(theme::ui_text(27.))
+                    .line_height(theme::ui_text(30.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(value),
             )
             .child(
                 div()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().faint))
                     .child(detail),
             )
             .child(div().h(px(28.)).flex().items_end().child(visual))
             .child(
                 div()
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(label),
@@ -534,7 +534,7 @@ impl LibraryStatsPage {
                         div()
                             .w(px(104.))
                             .flex_shrink_0()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(row.label),
                     )
@@ -557,7 +557,7 @@ impl LibraryStatsPage {
                             .w(px(54.))
                             .flex_shrink_0()
                             .text_align(TextAlign::Right)
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("{} / {}", row.count, data.scope_items)),
@@ -567,7 +567,7 @@ impl LibraryStatsPage {
                             .w(px(34.))
                             .flex_shrink_0()
                             .text_align(TextAlign::Right)
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(row.color))
                             .child(format!("{rate}%")),
@@ -637,13 +637,13 @@ impl LibraryStatsPage {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().text))
                             .child(slice.label),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!(
@@ -682,8 +682,8 @@ impl LibraryStatsPage {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "切换上方范围可查看不同子集的阅读结构与资产覆盖。",
@@ -765,7 +765,7 @@ impl LibraryStatsPage {
                     .min_w(px(0.))
                     .flex()
                     .justify_center()
-                    .text_size(px(7.5))
+                    .text_size(theme::ui_text(7.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(bucket.label.clone()),
@@ -943,7 +943,7 @@ impl LibraryStatsPage {
                                 .w(px(112.))
                                 .flex_shrink_0()
                                 .truncate()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().text))
                                 .child(format!("#{}", tag.name)),
                         )
@@ -965,7 +965,7 @@ impl LibraryStatsPage {
                             div()
                                 .w(px(42.))
                                 .text_align(TextAlign::Right)
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format_count(tag.count)),
@@ -1028,7 +1028,7 @@ impl LibraryStatsPage {
                                 .justify_center()
                                 .rounded_full()
                                 .bg(rgba((author.color << 8) | 0x20))
-                                .text_size(px(8.))
+                                .text_size(theme::ui_text(8.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(author.color))
                                 .child(initials(&author.name)),
@@ -1038,7 +1038,7 @@ impl LibraryStatsPage {
                                 .w(px(120.))
                                 .flex_shrink_0()
                                 .truncate()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().text))
                                 .child(author.name.clone()),
                         )
@@ -1060,7 +1060,7 @@ impl LibraryStatsPage {
                             div()
                                 .w(px(26.))
                                 .text_align(TextAlign::Right)
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format!("{}", author.count)),
@@ -1069,7 +1069,7 @@ impl LibraryStatsPage {
                             div()
                                 .w(px(18.))
                                 .text_align(TextAlign::Right)
-                                .text_size(px(7.5))
+                                .text_size(theme::ui_text(7.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format!("{:02}", index + 1)),
@@ -1132,7 +1132,7 @@ impl LibraryStatsPage {
                     .flex_1()
                     .min_w(px(20.))
                     .text_align(TextAlign::Center)
-                    .text_size(px(7.5))
+                    .text_size(theme::ui_text(7.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(bucket.label.clone()),
@@ -1170,7 +1170,7 @@ impl LibraryStatsPage {
                         )))
                         .child(
                             div()
-                                .text_size(px(8.))
+                                .text_size(theme::ui_text(8.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(if alpha > 0x78 {
                                     theme::colors().bg
@@ -1196,7 +1196,7 @@ impl LibraryStatsPage {
                             .w(px(118.))
                             .flex_shrink_0()
                             .truncate()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(format!("#{}", row.tag)),
                     )
@@ -1217,7 +1217,7 @@ impl LibraryStatsPage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("低", "LOW")),
@@ -1233,7 +1233,7 @@ impl LibraryStatsPage {
                     }))
                     .child(
                         div()
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("高", "HIGH")),
@@ -1376,7 +1376,7 @@ impl LibraryStatsPage {
                     .absolute()
                     .right_2()
                     .bottom_2()
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("笔记字数 →", "NOTE CHARS →")),
@@ -1386,7 +1386,7 @@ impl LibraryStatsPage {
                     .absolute()
                     .left_2()
                     .top_2()
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("↑ 双链数", "↑ LINKS")),
@@ -1407,7 +1407,7 @@ impl LibraryStatsPage {
                 ),
                 Some(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(format!("n = {point_count}"))
@@ -1418,8 +1418,8 @@ impl LibraryStatsPage {
             .child(legend)
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         format!(
@@ -1447,7 +1447,7 @@ impl LibraryStatsPage {
             .items_center()
             .gap_2()
             .pb(px(2.))
-            .text_size(px(7.5))
+            .text_size(theme::ui_text(7.5))
             .font_family(theme::MONO)
             .text_color(rgb(theme::colors().faint))
             .child(div().w(px(22.)).child("#"))
@@ -1498,7 +1498,7 @@ impl LibraryStatsPage {
                         .child(
                             div()
                                 .w(px(22.))
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format!("{:02}", index + 1)),
@@ -1513,7 +1513,7 @@ impl LibraryStatsPage {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .text_color(rgb(theme::colors().text_strong))
                                         .child(leader.title.clone()),
                                 )
@@ -1529,7 +1529,7 @@ impl LibraryStatsPage {
                             div()
                                 .w(px(46.))
                                 .text_align(TextAlign::Right)
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().muted))
                                 .child(format_compact(leader.note_chars)),
@@ -1538,7 +1538,7 @@ impl LibraryStatsPage {
                             div()
                                 .w(px(38.))
                                 .text_align(TextAlign::Right)
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().cyan))
                                 .child(format!("{}", leader.links)),
@@ -1568,7 +1568,7 @@ impl LibraryStatsPage {
                     ),
                     Some(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("TOP 8", "TOP 8"))
@@ -1624,15 +1624,15 @@ impl LibraryStatsPage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::ui_text(11.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().faint))
                             .child(detail),
                     ),
@@ -1649,8 +1649,8 @@ impl LibraryStatsPage {
             .child(ui::icon("info", 10., theme::colors().faint))
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "统计基于当前内存中的书库数据实时计算；双链数量按笔记中的 wikilink 去重后统计，点击散点或排行可打开条目。",
@@ -2353,7 +2353,7 @@ fn legend_dot(color: u32, label: &'static str) -> Div {
         .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
         .child(
             div()
-                .text_size(px(8.5))
+                .text_size(theme::ui_text(8.5))
                 .text_color(rgb(theme::colors().faint))
                 .child(label),
         )
@@ -2368,7 +2368,7 @@ fn empty_state(message: &'static str) -> Div {
         .justify_center()
         .rounded(px(6.))
         .bg(rgb(theme::colors().panel_alt))
-        .text_size(px(9.5))
+        .text_size(theme::ui_text(9.5))
         .text_color(rgb(theme::colors().faint))
         .child(message)
 }

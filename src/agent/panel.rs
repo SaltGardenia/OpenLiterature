@@ -1375,7 +1375,7 @@ impl AgentPanel {
                 div()
                     .px(px(9.))
                     .py(px(14.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!("还没有保存的对话", "No saved chats yet")),
             );
@@ -1409,14 +1409,14 @@ impl AgentPanel {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ui_text(10.5))
                                         .text_color(rgb(theme::colors().text))
                                         .child(conversation.title),
                                 )
                                 .child(
                                     div()
                                         .mt(px(2.))
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().faint))
                                         .child(format!(
@@ -3213,7 +3213,7 @@ impl AgentPanel {
             .border_color(rgb(theme::colors().border))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(theme::ui_text(11.5))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(tr!("Agent", "Agent")),
@@ -3336,7 +3336,7 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(theme::ui_text(13.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(tr!("整理你的文献库", "Curate your library")),
@@ -3344,8 +3344,8 @@ impl AgentPanel {
             .child(
                 div()
                     .max_w(px(300.))
-                    .text_size(px(10.))
-                    .line_height(px(16.))
+                    .text_size(theme::ui_text(10.))
+                    .line_height(theme::ui_text(16.))
                     .text_color(rgb(theme::colors().muted))
                     .text_center()
                     .child(tr!(
@@ -3373,7 +3373,7 @@ impl AgentPanel {
                     .child(ui::icon("settings", 12., theme::colors().bg))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().bg))
                             .child(tr!("配置模型", "Configure models")),
@@ -3405,8 +3405,8 @@ impl AgentPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().text))
                             .child(title),
                     ),
@@ -3436,8 +3436,8 @@ impl AgentPanel {
             } else {
                 theme::colors().selection_hover
             }))
-            .text_size(px(11.))
-            .line_height(px(17.))
+            .text_size(theme::ui_text(11.))
+            .line_height(theme::ui_text(17.))
             .text_color(rgb(theme::colors().text_strong))
             .overflow_hidden()
             .child(wrap_long_lines(text, 44));
@@ -3504,7 +3504,7 @@ impl AgentPanel {
         if let Some(time) = format_completion_time(completed_at) {
             row = row.child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(format!("{} {}", tr!("完成于", "Completed"), time)),
@@ -3691,7 +3691,7 @@ impl AgentPanel {
                 )
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().accent))
                         .child(label),
@@ -3721,7 +3721,7 @@ impl AgentPanel {
                 div()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(label),
@@ -3799,7 +3799,7 @@ impl AgentPanel {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(if *streaming {
@@ -3814,7 +3814,7 @@ impl AgentPanel {
                                         .flex_1()
                                         .min_w(px(0.))
                                         .truncate()
-                                        .text_size(px(9.))
+                                        .text_size(theme::ui_text(9.))
                                         .text_color(rgb(theme::colors().faint))
                                         .child(preview),
                                 )
@@ -3831,8 +3831,8 @@ impl AgentPanel {
                                 .border_color(rgb(theme::colors().border_soft))
                                 .min_w(px(0.))
                                 .overflow_hidden()
-                                .text_size(px(9.5))
-                                .line_height(px(15.))
+                                .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(15.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(wrap_long_lines(reasoning, 64)),
                         );
@@ -3842,7 +3842,7 @@ impl AgentPanel {
                     let dark = !theme::is_light_mode();
                     let style = TextViewStyle {
                         paragraph_gap: rems(0.45),
-                        heading_base_font_size: px(14.),
+                        heading_base_font_size: theme::ui_text(14.),
                         highlight_theme: if dark {
                             HighlightTheme::default_dark()
                         } else {
@@ -3856,8 +3856,8 @@ impl AgentPanel {
                             .w_full()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(11.5))
-                            .line_height(px(18.))
+                            .text_size(theme::ui_text(11.5))
+                            .line_height(theme::ui_text(18.))
                             .child(
                                 TextView::markdown(
                                     ElementId::Name(format!("agent-md-{id}").into()),
@@ -3870,7 +3870,7 @@ impl AgentPanel {
                 } else if *streaming {
                     block = block.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child("…"),
@@ -3941,7 +3941,7 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text))
                                     .child(tools::tool_label(name)),
@@ -3951,14 +3951,14 @@ impl AgentPanel {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(summary.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(color))
                                     .child(if *duration_ms > 0 {
@@ -4004,8 +4004,8 @@ impl AgentPanel {
                                         .w_full()
                                         .min_w(px(0.))
                                         .overflow_hidden()
-                                        .text_size(px(8.5))
-                                        .line_height(px(13.))
+                                        .text_size(theme::ui_text(8.5))
+                                        .line_height(theme::ui_text(13.))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().muted))
                                         .child(wrap_long_lines(&truncate(&pretty_args, 1600), 64)),
@@ -4037,8 +4037,8 @@ impl AgentPanel {
                                             .w_full()
                                             .min_w(px(0.))
                                             .overflow_hidden()
-                                            .text_size(px(8.5))
-                                            .line_height(px(13.))
+                                            .text_size(theme::ui_text(8.5))
+                                            .line_height(theme::ui_text(13.))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(if is_error {
                                                 theme::colors().red
@@ -4078,7 +4078,7 @@ impl AgentPanel {
                             .child(ui::icon("check", 10., theme::colors().green))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("任务清单", "Task list")),
@@ -4086,7 +4086,7 @@ impl AgentPanel {
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(format!("{completed}/{}", items.len())),
@@ -4112,8 +4112,8 @@ impl AgentPanel {
                         div().flex().items_start().gap_2().child(marker).child(
                             div()
                                 .flex_1()
-                                .text_size(px(9.5))
-                                .line_height(px(14.))
+                                .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(14.))
                                 .text_color(rgb(if todo.status == TodoStatus::Completed {
                                     theme::colors().faint
                                 } else {
@@ -4159,8 +4159,8 @@ impl AgentPanel {
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .text_size(px(9.5))
-                        .line_height(px(14.))
+                        .text_size(theme::ui_text(9.5))
+                        .line_height(theme::ui_text(14.))
                         .text_color(rgb(if *is_error {
                             theme::colors().red
                         } else {
@@ -4228,7 +4228,7 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(self.status.clone()),
@@ -4237,7 +4237,7 @@ impl AgentPanel {
                         row.child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format!("step {}", self.steps)),
@@ -4265,8 +4265,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().red))
                             .child(wrap_long_lines(error, 64)),
                     )
@@ -4320,7 +4320,7 @@ impl AgentPanel {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().text))
                     .child(format!(
                         "{}「{label}」",
@@ -4343,7 +4343,7 @@ impl AgentPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().bg))
                             .child(tr!("插入", "Insert")),
@@ -4389,7 +4389,7 @@ impl AgentPanel {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().text))
                     .child(tr!(
                         "正在编辑历史消息，发送后会删除其后的对话",
@@ -4411,7 +4411,7 @@ impl AgentPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!("取消", "Cancel")),
                     ),
@@ -4477,8 +4477,8 @@ impl AgentPanel {
                             .h_full()
                             .w_full()
                             .p(px(0.))
-                            .text_size(px(11.5))
-                            .line_height(px(18.))
+                            .text_size(theme::ui_text(11.5))
+                            .line_height(theme::ui_text(18.))
                             .token(|context, _, _| {
                                 div()
                                     .px(px(3.))
@@ -4581,7 +4581,7 @@ impl AgentPanel {
                         );
                         div()
                             .id("agent-context-meter")
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(if ctx >= trigger {
                                 theme::colors().yellow
@@ -4642,7 +4642,7 @@ impl AgentPanel {
                                         div()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(if configured {
                                                 theme::colors().muted
@@ -4778,8 +4778,8 @@ impl AgentPanel {
                     .p(px(12.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "没有匹配的技能或 MCP。可以在设置中导入，或继续输入普通消息。",
@@ -4877,7 +4877,7 @@ impl AgentPanel {
                                 .w(px(120.))
                                 .flex_shrink_0()
                                 .truncate()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(if active {
                                     theme::colors().accent
@@ -4891,7 +4891,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(if unavailable {
                                     theme::colors().faint
                                 } else {
@@ -4919,7 +4919,7 @@ impl AgentPanel {
                     .px(px(10.))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "↑↓ 选择 · Enter 插入 · Esc 关闭",
@@ -4981,7 +4981,7 @@ impl AgentPanel {
             .child(ui::icon(icon, 9., theme::colors().muted))
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(label),
             )
@@ -5044,8 +5044,8 @@ impl AgentPanel {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(if self.config.providers.is_empty() {
                                 tr!(
@@ -5076,7 +5076,7 @@ impl AgentPanel {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().bg))
                                     .child(tr!("打开设置", "Open Settings")),
                             ),
@@ -5111,7 +5111,7 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(provider.name.clone()),
@@ -5121,7 +5121,7 @@ impl AgentPanel {
                             .flex_shrink_0()
                             .truncate()
                             .max_w(px(140.))
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(provider.base_url.clone()),
@@ -5157,7 +5157,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(if selected {
                                     theme::colors().accent
@@ -5190,7 +5190,7 @@ impl AgentPanel {
                 .child(ui::icon("settings", 10., theme::colors().muted))
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("管理模型…", "Manage models…")),
                 ),
@@ -5324,7 +5324,7 @@ impl AgentPanel {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(if selected {
                                         color
@@ -5335,8 +5335,8 @@ impl AgentPanel {
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.))
-                                    .line_height(px(12.))
+                                    .text_size(theme::ui_text(8.))
+                                    .line_height(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(mode.description()),
                             ),
@@ -5400,7 +5400,7 @@ impl AgentPanel {
                     .child(ui::icon("unlock", 15., theme::colors().yellow))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(theme::ui_text(12.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("确认启用完全权限？", "Enable Full access?")),
@@ -5408,8 +5408,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "启用完全权限后，智能体将减少确认步骤，并可直接执行更多操作，包括敏感操作、文件修改、外部命令与 MCP 工具。仅建议在你信任当前任务时使用。",
@@ -5451,7 +5451,7 @@ impl AgentPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "我已了解风险，并愿意继续",
@@ -5485,7 +5485,7 @@ impl AgentPanel {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("取消", "Cancel")),
                             ),
@@ -5513,7 +5513,7 @@ impl AgentPanel {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(if acknowledged {
                                         theme::colors().bg
@@ -5859,7 +5859,7 @@ impl AgentPanel {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(if self.platform_import_open {
                                         theme::colors().accent
                                     } else {
@@ -5875,8 +5875,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "支持 OpenAI 兼容与 Anthropic Messages 接口。供应商和模型可以分别启用；停用的项不会用于对话。模型行的插头图标会发起一次真实连通测试。",
@@ -5923,7 +5923,7 @@ impl AgentPanel {
                     .child(ui::icon("plus", 12., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("添加供应商", "Add provider")),
@@ -5940,8 +5940,8 @@ impl AgentPanel {
                 .child(ui::section_label(tr!("上下文管理", "CONTEXT MANAGEMENT")))
                 .child(
                     div()
-                        .text_size(px(9.5))
-                        .line_height(px(15.))
+                        .text_size(theme::ui_text(9.5))
+                        .line_height(theme::ui_text(15.))
                         .text_color(rgb(theme::colors().muted))
                         .child(format!(
                             "{} {} tokens{} {} tokens {}",
@@ -5976,8 +5976,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().green))
                             .child(wrap_long_lines(notice, 96)),
                     ),
@@ -6003,8 +6003,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().red))
                             .child(wrap_long_lines(error, 96)),
                     )
@@ -6061,7 +6061,7 @@ impl AgentPanel {
             ))
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(if primary {
                         theme::colors().bg
                     } else {
@@ -6108,8 +6108,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "可添加多条路径。路径可以是 SKILL.md、单个技能文件夹，或包含多个技能的父目录；也支持仓库内的 .agents/skills、.claude/skills 等嵌套目录。内置的 <书库>/skills 与 config/skills 始终可用。",
@@ -6159,8 +6159,8 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "尚未添加额外路径。你仍可以使用书库自带的技能目录。",
@@ -6209,14 +6209,14 @@ impl AgentPanel {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().text))
                                         .child(path.display().to_string()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(if count == 0 {
                                             theme::colors().yellow
                                         } else {
@@ -6257,7 +6257,7 @@ impl AgentPanel {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("含内置目录", "Includes built-in folders")),
                 ),
@@ -6271,7 +6271,7 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "还没有发现技能。每个技能需要一个带 name 和 description 的 SKILL.md。",
@@ -6295,7 +6295,7 @@ impl AgentPanel {
                                 .w(px(150.))
                                 .flex_shrink_0()
                                 .truncate()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().text))
                                 .child(skill.name.clone()),
@@ -6305,7 +6305,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(skill.description.clone()),
                         )
@@ -6316,7 +6316,7 @@ impl AgentPanel {
                                 ))
                                 .max_w(px(140.))
                                 .truncate()
-                                .text_size(px(8.))
+                                .text_size(theme::ui_text(8.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .tooltip(ui::tooltip(skill.path.display().to_string()))
@@ -6327,7 +6327,7 @@ impl AgentPanel {
             if skills.len() > 80 {
                 section = section.child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(format!("+{}", skills.len() - 80)),
                 );
@@ -6340,8 +6340,8 @@ impl AgentPanel {
                     .w_full()
                     .min_w(px(0.))
                     .overflow_hidden()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().red))
                     .child(wrap_long_lines(&error, 96)),
             );
@@ -6366,8 +6366,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().green))
                             .child(wrap_long_lines(notice, 96)),
                     ),
@@ -6393,8 +6393,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().red))
                             .child(wrap_long_lines(error, 96)),
                     )
@@ -6453,8 +6453,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "支持 Claude Desktop 的 mcpServers、VS Code 的 servers，以及通用的 name→command 映射。可添加多条路径；保存后会立即启动本地 stdio server，并连接带 url 的 streamable HTTP server。旧版 SSE transport 暂不支持。",
@@ -6504,8 +6504,8 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "尚未添加 MCP 配置路径。可以指向 mcp.json、.mcp.json、claude_desktop_config.json，或包含这些文件的文件夹。",
@@ -6554,14 +6554,14 @@ impl AgentPanel {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().text))
                                         .child(path.display().to_string()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(if count == 0 {
                                             theme::colors().yellow
                                         } else {
@@ -6605,7 +6605,7 @@ impl AgentPanel {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("含手动配置", "Includes manual config")),
                 ),
@@ -6619,7 +6619,7 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "还没有 MCP server。添加配置路径后会自动解析并启动。",
@@ -6661,7 +6661,7 @@ impl AgentPanel {
                                         .flex_1()
                                         .min_w(px(0.))
                                         .truncate()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ui_text(10.5))
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(theme::colors().text))
                                         .child(server.name.clone()),
@@ -6670,7 +6670,7 @@ impl AgentPanel {
                                 .child(div().flex_1())
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().faint))
                                         .child(format!(
@@ -6684,7 +6684,7 @@ impl AgentPanel {
                             div()
                                 .id(ElementId::Name(format!("agent-mcp-target-{index}").into()))
                                 .truncate()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .tooltip(ui::tooltip(target.clone()))
@@ -6696,8 +6696,8 @@ impl AgentPanel {
                                     .w_full()
                                     .min_w(px(0.))
                                     .overflow_hidden()
-                                    .text_size(px(8.5))
-                                    .line_height(px(13.))
+                                    .text_size(theme::ui_text(8.5))
+                                    .line_height(theme::ui_text(13.))
                                     .text_color(rgb(theme::colors().red))
                                     .child(wrap_long_lines(&error, 64)),
                             )
@@ -6706,7 +6706,7 @@ impl AgentPanel {
                             card.child(
                                 div()
                                     .truncate()
-                                    .text_size(px(8.))
+                                    .text_size(theme::ui_text(8.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().muted))
                                     .child(server.tools.join(" · ")),
@@ -6722,8 +6722,8 @@ impl AgentPanel {
                     .w_full()
                     .min_w(px(0.))
                     .overflow_hidden()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().red))
                     .child(wrap_long_lines(&error, 96)),
             );
@@ -6748,8 +6748,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().green))
                             .child(wrap_long_lines(notice, 96)),
                     ),
@@ -6775,8 +6775,8 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().red))
                             .child(wrap_long_lines(error, 96)),
                     )
@@ -6902,7 +6902,7 @@ impl AgentPanel {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(12.))
+                                            .text_size(theme::ui_text(12.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(if enabled {
                                                 theme::colors().text_strong
@@ -6932,7 +6932,7 @@ impl AgentPanel {
                                     .child(div().size(px(6.)).rounded_full().bg(rgb(status_color)))
                                     .child(
                                         div()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .text_color(rgb(if enabled {
                                                 theme::colors().muted
                                             } else {
@@ -6942,13 +6942,13 @@ impl AgentPanel {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .text_color(rgb(theme::colors().faint))
                                             .child("·"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .text_color(rgb(theme::colors().faint))
                                             .child(model_count),
                                     ),
@@ -7048,7 +7048,7 @@ impl AgentPanel {
                                     )))
                                     .child(
                                         div()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .text_color(rgb(theme::colors().faint))
                                             .child(if key_configured {
                                                 tr!("密钥已保存", "Key saved")
@@ -7075,7 +7075,7 @@ impl AgentPanel {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(if enabled {
                                         theme::colors().muted
@@ -7100,7 +7100,7 @@ impl AgentPanel {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "开关控制可用性，插头图标测试连通",
@@ -7118,7 +7118,7 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.))
+                    .text_size(theme::ui_text(9.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("未配置模型", "No models configured")),
             );
@@ -7198,7 +7198,7 @@ impl AgentPanel {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(if !model_enabled {
                                 theme::colors().faint
@@ -7221,7 +7221,7 @@ impl AgentPanel {
                             .border_1()
                             .border_color(rgb(theme::colors().border))
                             .bg(rgb(theme::colors().elevated))
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("{} tokens", format_tokens(limit))),
@@ -7298,8 +7298,8 @@ impl AgentPanel {
         if !enabled {
             card = card.child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "停用的供应商不会出现在对话与翻译的模型选择中。",
@@ -7391,15 +7391,15 @@ impl AgentPanel {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(theme::ui_text(11.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("导入现有 Agent 平台", "Import existing agent apps")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.))
-                                    .line_height(px(14.))
+                                    .text_size(theme::ui_text(9.))
+                                    .line_height(theme::ui_text(14.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "读取本机已配置的接口与密钥；密钥仍只保存在本机，不写入工作区。导入后可随时停用或删除。",
@@ -7465,7 +7465,7 @@ impl AgentPanel {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(if scan.detected {
                                     theme::colors().text
@@ -7476,7 +7476,7 @@ impl AgentPanel {
                         )
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .text_color(rgb(status_color))
                                 .child(status),
                         ),
@@ -7491,7 +7491,7 @@ impl AgentPanel {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(
@@ -7507,8 +7507,8 @@ impl AgentPanel {
                                     .w_full()
                                     .min_w(px(0.))
                                     .overflow_hidden()
-                                    .text_size(px(8.5))
-                                    .line_height(px(13.))
+                                    .text_size(theme::ui_text(8.5))
+                                    .line_height(theme::ui_text(13.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(wrap_long_lines(
                                         &scan
@@ -7529,8 +7529,8 @@ impl AgentPanel {
                         .max_w(px(160.))
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .text_size(px(8.5))
-                        .line_height(px(13.))
+                        .text_size(theme::ui_text(8.5))
+                        .line_height(theme::ui_text(13.))
                         .text_color(rgb(theme::colors().red))
                         .child(wrap_long_lines(&scan.error.clone().unwrap_or_default(), 30)),
                 );
@@ -7570,7 +7570,7 @@ impl AgentPanel {
                         })
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(if enabled {
                                     theme::colors().accent
                                 } else {
@@ -7590,7 +7590,7 @@ impl AgentPanel {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
                             "支持 OpenAI 兼容与 Anthropic Messages；Responses、Gemini 原生与账号登录无法直接导入。",
@@ -7613,7 +7613,7 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(theme::colors().bg))
                                 .child(tr!("导入全部已检测", "Import all detected")),
@@ -7692,8 +7692,8 @@ impl AgentPanel {
                     .flex_1()
                     .min_w(px(0.))
                     .overflow_hidden()
-                    .text_size(px(9.5))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().text_strong))
                     .child(wrap_long_lines(&message, 72)),
             )
@@ -7765,7 +7765,7 @@ impl AgentPanel {
             }))
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(if selected {
                         theme::colors().accent
                     } else {
@@ -7817,7 +7817,7 @@ impl AgentPanel {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(theme::ui_text(12.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(if editing {
@@ -7828,8 +7828,8 @@ impl AgentPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(if editing {
                                 tr!(
@@ -7869,7 +7869,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .w(px(54.))
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("接口协议", "PROTOCOL")),
                     )
@@ -7887,8 +7887,8 @@ impl AgentPanel {
             .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().faint))
                     .child(if editing {
                         tr!(
@@ -7917,8 +7917,8 @@ impl AgentPanel {
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(theme::colors().red))
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().red))
                     .child(wrap_long_lines(error, 64)),
             );
@@ -7933,7 +7933,7 @@ impl AgentPanel {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
                             "保存后可在供应商卡片中切换模型。",
@@ -7959,7 +7959,7 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("取消", "Cancel")),
                         ),
@@ -7980,7 +7980,7 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(theme::colors().bg))
                                 .child(tr!("保存供应商", "Save provider")),
@@ -8012,7 +8012,7 @@ impl AgentPanel {
                 .pt(px(2.))
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("上下文长度（tokens）", "CONTEXT WINDOW (TOKENS)")),
@@ -8068,7 +8068,7 @@ impl AgentPanel {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(theme::colors().bg))
                                         .child(tr!("保存", "Save")),
@@ -8092,7 +8092,7 @@ impl AgentPanel {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .text_color(rgb(theme::colors().text))
                                         .child(tr!("取消", "Cancel")),
                                 ),
@@ -8117,7 +8117,7 @@ impl AgentPanel {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(theme::colors().faint))
                                             .child(tr!("恢复默认", "Reset")),
                                     ),
@@ -8130,8 +8130,8 @@ impl AgentPanel {
                         .w_full()
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .text_size(px(9.))
-                        .line_height(px(14.))
+                        .text_size(theme::ui_text(9.))
+                        .line_height(theme::ui_text(14.))
                         .text_color(rgb(theme::colors().red))
                         .child(wrap_long_lines(error, 64)),
                 );
@@ -8154,14 +8154,14 @@ impl AgentPanel {
                     .child(ui::icon("clock", 10., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("上下文长度", "CONTEXT WINDOW")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().text))
                             .child(format!("{} tokens", format_tokens(limit))),
@@ -8194,8 +8194,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(format!(
                         "{} {} tokens {}",
@@ -8221,7 +8221,7 @@ impl AgentPanel {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("至少添加一个", "At least one")),
                 ),
@@ -8239,8 +8239,8 @@ impl AgentPanel {
                     .border_color(rgb(theme::colors().border))
                     .child(
                         div()
-                            .text_size(px(9.))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "还没有模型。在下方输入模型 ID 后点击添加。",
@@ -8276,7 +8276,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(if model_enabled {
                                     theme::colors().text
@@ -8360,7 +8360,7 @@ impl AgentPanel {
                         .child(ui::icon("plus", 10., theme::colors().muted))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("添加模型", "Add model")),
                         ),
