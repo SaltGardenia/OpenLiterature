@@ -884,7 +884,7 @@ impl AutomationPage {
 
     fn field_label(&self, text: impl Into<SharedString>) -> Div {
         div()
-            .text_size(px(10.))
+            .text_size(theme::ui_text(10.))
             .font_family(theme::MONO)
             .text_color(rgb(theme::colors().faint))
             .child(text.into())
@@ -926,7 +926,7 @@ impl AutomationPage {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .bg(rgb(theme::colors().panel_alt))
-            .text_size(px(10.))
+            .text_size(theme::ui_text(10.))
             .text_color(rgb(color))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -964,7 +964,7 @@ impl AutomationPage {
             } else {
                 theme::colors().panel
             }))
-            .text_size(px(10.))
+            .text_size(theme::ui_text(10.))
             .text_color(rgb(if active {
                 theme::colors().accent
             } else {
@@ -991,22 +991,22 @@ impl AutomationPage {
                     .min_w(px(420.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("AUTOMATIONS"),
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
+                            .text_size(theme::ui_text(24.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("自动化任务", "Scheduled automations")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "按本地时区执行持久化任务；应用打开时由 Agent 运行，错过窗口不会补跑。也可以直接在对话中让 Agent 创建定时任务。",
@@ -1084,7 +1084,7 @@ impl AutomationPage {
                     .child(ui::icon("clock", 28., theme::colors().faint))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .text_color(rgb(theme::colors().muted))
                             .child(message),
                     ),
@@ -1207,7 +1207,7 @@ impl AutomationPage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(theme::ui_text(14.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(truncate(&automation.title, 120)),
@@ -1220,7 +1220,7 @@ impl AutomationPage {
                                     .child(ui::chip(status, color))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(theme::colors().accent))
                                             .child(automation::describe_schedule(automation)),
                                     )
@@ -1233,8 +1233,8 @@ impl AutomationPage {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .line_height(px(15.))
+                                    .text_size(theme::ui_text(10.))
+                                    .line_height(theme::ui_text(15.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(prompt),
                             ),
@@ -1247,7 +1247,7 @@ impl AutomationPage {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(format!("{} {}", tr!("下次", "Next"), next))
                     .child(format!("{} {}", tr!("上次", "Last"), last))
@@ -1367,14 +1367,14 @@ impl AutomationPage {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("AUTOMATION"),
                     )
                     .child(
                         div()
-                            .text_size(px(20.))
+                            .text_size(theme::ui_text(20.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(if let Some(automation) = automation {
@@ -1443,8 +1443,8 @@ impl AutomationPage {
                                             .bordered(false)
                                             .h_full()
                                             .w_full()
-                                            .text_size(px(11.))
-                                            .line_height(px(17.)),
+                                            .text_size(theme::ui_text(11.))
+                                            .line_height(theme::ui_text(17.)),
                                     ),
                             ),
                     ),
@@ -1460,7 +1460,7 @@ impl AutomationPage {
                                 .border_1()
                                 .border_color(rgb(theme::colors().warning_border))
                                 .p(px(10.))
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!(
                                     "此任务由对话创建并绑定到原会话。管理页保留它的调度；如需改频率，请让 Agent 用 CronUpdate 修改。",
@@ -1645,7 +1645,7 @@ impl AutomationPage {
                                     .items_center()
                                     .gap_2()
                                     .cursor_pointer()
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ui_text(10.5))
                                     .text_color(rgb(if selected {
                                         theme::colors().accent
                                     } else {
@@ -1668,7 +1668,7 @@ impl AutomationPage {
                                 div()
                                     .px(px(9.))
                                     .py(px(10.))
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!("尚未配置模型", "No models configured")),
                             );
@@ -1719,7 +1719,7 @@ impl AutomationPage {
                                     .items_center()
                                     .gap_2()
                                     .cursor_pointer()
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ui_text(10.5))
                                     .text_color(rgb(if selected {
                                         theme::colors().accent
                                     } else {
@@ -1748,7 +1748,7 @@ impl AutomationPage {
                     .border_1()
                     .border_color(rgb(theme::colors().warning_border))
                     .p(px(10.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().red))
                     .child(error.clone()),
             );
@@ -1942,7 +1942,7 @@ impl AutomationPage {
             return self.card().child(
                 div()
                     .py(px(24.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!("还没有运行记录", "No runs yet")),
             );
@@ -1971,14 +1971,14 @@ impl AutomationPage {
                             .child(ui::chip(trigger, theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(automation::format_timestamp(run.scheduled_at)),
                             )
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().faint))
                                     .child(run.run_id.clone()),
                             ),
@@ -1986,7 +1986,7 @@ impl AutomationPage {
                     .when(!error.is_empty(), |card| {
                         card.child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().red))
                                 .child(error),
                         )
@@ -1994,7 +1994,7 @@ impl AutomationPage {
                     .when(run.session_id.is_some(), |card| {
                         card.child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(format!(
                                     "{} {}",
@@ -2032,7 +2032,7 @@ impl Render for AutomationPage {
                     .rounded(px(6.))
                     .bg(rgb(theme::colors().selection))
                     .p(px(9.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().accent))
                     .child(notice.clone()),
             );
@@ -2045,7 +2045,7 @@ impl Render for AutomationPage {
                     .border_1()
                     .border_color(rgb(theme::colors().warning_border))
                     .p(px(9.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().red))
                     .child(error.clone()),
             );

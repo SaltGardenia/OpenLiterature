@@ -18,8 +18,8 @@ impl Render for TooltipLabel {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .shadow_lg()
-            .text_size(px(10.))
-            .line_height(px(14.))
+            .text_size(theme::ui_text(10.))
+            .line_height(theme::ui_text(14.))
             .text_color(rgb(theme::colors().text))
             .child(self.text.clone())
     }
@@ -43,7 +43,7 @@ pub fn icon(name: &str, size: f32, color: u32) -> impl IntoElement {
 
 pub fn section_label(text: &str) -> Div {
     div()
-        .text_size(px(9.5))
+        .text_size(theme::ui_text(9.5))
         .font_family(theme::MONO)
         .font_weight(theme::medium())
         .text_color(rgb(theme::colors().faint))
@@ -52,7 +52,7 @@ pub fn section_label(text: &str) -> Div {
 
 pub fn keycap(text: &str) -> Div {
     div()
-        .h(px(17.))
+        .h(theme::ui_text(13.))
         .px(px(5.))
         .flex()
         .items_center()
@@ -60,7 +60,7 @@ pub fn keycap(text: &str) -> Div {
         .border_1()
         .border_color(rgb(theme::colors().border))
         .bg(rgb(theme::colors().panel))
-        .text_size(px(9.))
+        .text_size(theme::ui_text(9.))
         .font_family(theme::MONO)
         .text_color(rgb(theme::colors().muted))
         .child(text.to_string())
@@ -68,7 +68,7 @@ pub fn keycap(text: &str) -> Div {
 
 pub fn chip(text: &str, color: u32) -> Div {
     div()
-        .h(px(20.))
+        .h(theme::ui_text(16.))
         .px(px(7.))
         .flex()
         .items_center()
@@ -76,7 +76,7 @@ pub fn chip(text: &str, color: u32) -> Div {
         .bg(rgb(theme::colors().elevated))
         .border_1()
         .border_color(rgb(theme::colors().border))
-        .text_size(px(10.))
+        .text_size(theme::ui_text(10.))
         .text_color(rgb(color))
         .child(text.to_string())
 }
@@ -85,7 +85,7 @@ pub fn chip(text: &str, color: u32) -> Div {
 /// from [`theme::TAG_PALETTE`] so no two visible tags share a color.
 pub fn tag_chip(text: &str, color: u32) -> Div {
     div()
-        .h(px(20.))
+        .h(theme::ui_text(16.))
         .px(px(7.))
         .flex()
         .items_center()
@@ -93,7 +93,7 @@ pub fn tag_chip(text: &str, color: u32) -> Div {
         .bg(rgba((color << 8) | 0x18))
         .border_1()
         .border_color(rgba((color << 8) | 0x55))
-        .text_size(px(10.))
+        .text_size(theme::ui_text(10.))
         .text_color(rgb(color))
         .child(text.to_string())
 }

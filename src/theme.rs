@@ -152,6 +152,59 @@ pub const FONT_SCHEMES: &[(&str, &str, &str)] = &[
 static UI_FONT: RwLock<Option<String>> = RwLock::new(None);
 static READING_FONT_MILLI: AtomicU32 = AtomicU32::new(15_000);
 static READING_LINE_MILLI: AtomicU32 = AtomicU32::new(1_700);
+static UI_FONT_SIZE_MILLI: AtomicU32 = AtomicU32::new(14_000);
+
+/// ZCode's interface font is 14px and its setting accepts 12–20px. The rest
+/// of its hierarchy derives from that base: 13px captions, 12px secondary
+/// text and 10px metadata. The same range keeps our denser chrome legible.
+pub const UI_FONT_DEFAULT: f32 = 14.0;
+pub const UI_FONT_MIN: f32 = 12.0;
+pub const UI_FONT_MAX: f32 = 20.0;
+
+pub fn set_ui_font_size(size: f32) {
+    let size = size.clamp(UI_FONT_MIN, UI_FONT_MAX).round();
+    UI_FONT_SIZE_MILLI.store((size * 1000.0).round() as u32, Ordering::Relaxed);
+}
+
+pub fn ui_font_size() -> f32 {
+    UI_FONT_SIZE_MILLI.load(Ordering::Relaxed) as f32 / 1000.0
+}
+
+/// Interface sizes were originally drawn on a much smaller 8–11px scale.
+/// This maps those design values onto ZCode's 14/13/12/10px hierarchy while
+/// preserving their relative order. Display headings grow more gently so they
+/// do not overwhelm the denser application chrome.
+fn ui_design_scale(size: f32) -> f32 {
+    if size <= 13.0 {
+        1.3
+    } else if size <= 20.0 {
+        1.2
+    } else {
+        1.1
+    }
+}
+
+/// Converts a legacy interface design size into the current UI font size.
+/// Kept pure so the mapping can be tested without mutating global state.
+pub(crate) fn ui_font_px(size: f32, setting: f32) -> f32 {
+    let scale = setting.clamp(UI_FONT_MIN, UI_FONT_MAX).round() / UI_FONT_DEFAULT;
+    ((size * ui_design_scale(size) * scale) * 10.0).round() / 10.0
+}
+
+/// Interface text size. Every UI label, row and line height goes through this
+/// helper so Settings → General → 界面字号 can resize the whole application;
+/// the reading typography below stays independent.
+pub fn ui_text(size: f32) -> Pixels {
+    px(ui_font_px(size, ui_font_size()))
+}
+
+/// Fixed interface dimensions (card heights, control boxes) follow the
+/// interface size setting without the extra 1.2–1.3 design uplift applied to
+/// text, so a 48px card stays 48px at the default size and grows only when the
+/// user asks for a larger UI.
+pub fn ui_metric(size: f32) -> Pixels {
+    px(size * ui_font_size() / UI_FONT_DEFAULT)
+}
 
 pub fn set_ui_font(family: &str) {
     if let Ok(mut font) = UI_FONT.write() {
@@ -166,6 +219,7 @@ pub fn set_reading_typography(font_size: f32, line_height: f32) {
 
 pub fn apply_ui_config(ui: &crate::config::UiConfig) {
     set_ui_font(&ui.font_family);
+    set_ui_font_size(ui.ui_font_size);
     set_reading_typography(ui.font_size, ui.line_height);
 }
 
@@ -247,5 +301,34 @@ pub fn item_type_color(item_type: &str) -> u32 {
         "webpage" | "blogPost" => c.red,
         "note" => c.muted,
         _ => c.faint,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_font_scale_follows_the_zcode_hierarchy() {
+        // Old 10–11.5px body labels now land on ZCode's 13–15px text,
+        // while tiny badges stay below the 14px base.
+        let close = |actual: f32, expected: f32| {
+            assert!(
+                (actual - expected).abs() <= 0.051,
+                "expected {expected}, got {actual}"
+            );
+        };
+        close(ui_font_px(10.0, UI_FONT_DEFAULT), 13.0);
+        close(ui_font_px(9.5, UI_FONT_DEFAULT), 12.35);
+        close(ui_font_px(8.5, UI_FONT_DEFAULT), 11.05);
+        close(ui_font_px(11.5, UI_FONT_DEFAULT), 14.95);
+        close(ui_font_px(30.0, UI_FONT_DEFAULT), 33.0);
+    }
+
+    #[test]
+    fn ui_font_scale_clamps_to_the_supported_range() {
+        assert_eq!(ui_font_px(10.0, 4.0), ui_font_px(10.0, UI_FONT_MIN));
+        assert_eq!(ui_font_px(10.0, 99.0), ui_font_px(10.0, UI_FONT_MAX));
+        assert!(ui_font_px(10.0, UI_FONT_MAX) > ui_font_px(10.0, UI_FONT_MIN));
     }
 }
