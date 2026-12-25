@@ -17549,45 +17549,59 @@ impl OpenLiterature {
                 .agent
                 .update(cx, |agent, cx| agent.render_mcp_settings(cx)),
         };
-        div()
+        let mut page_view = div()
             .id(id)
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
             .h_full()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(920.))
-                    .p(px(26.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
+                    .id(ElementId::Name(format!("{id}-scroll").into()))
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(920.))
+                            .p(px(26.))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_size(px(19.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child(title),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(19.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .line_height(px(16.))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(detail),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .line_height(px(16.))
-                                    .text_color(rgb(theme::colors().muted))
-                                    .child(detail),
-                            ),
-                    )
-                    .child(content),
-            )
-            .into_any_element()
+                            .child(content),
+                    ),
+            );
+        if page == AgentToolPage::Models {
+            page_view = page_view.child(
+                self.agent
+                    .update(cx, |agent, cx| agent.render_model_test_feedback(cx)),
+            );
+        }
+        page_view.into_any_element()
     }
 
     fn render_trash_page(&mut self, cx: &mut Context<Self>) -> Div {

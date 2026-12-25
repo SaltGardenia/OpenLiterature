@@ -181,13 +181,23 @@ struct ContextLimitForm {
     error: Option<String>,
 }
 
-/// Result of the settings page's per-model connectivity probe. Kept in the
-/// panel so the row can show the last outcome until the page is reopened.
+/// Transient connectivity feedback. ZCode keeps the outcome out of the model
+/// row and shows a dismissible, auto-expiring toast instead; we mirror that so
+/// stale successes or failures never linger in the settings page.
 #[derive(Clone, Debug)]
-enum ModelTestState {
-    Running,
-    Success { latency_ms: u128 },
+enum ModelFeedbackKind {
+    Pending,
+    Success,
     Failed(String),
+}
+
+#[derive(Clone, Debug)]
+struct ModelFeedback {
+    id: u64,
+    provider_id: String,
+    provider: String,
+    model: String,
+    kind: ModelFeedbackKind,
 }
 
 #[derive(Clone, Debug)]
@@ -375,10 +385,15 @@ pub struct AgentPanel {
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
     context_limit_form: Option<ContextLimitForm>,
-    /// Last connectivity probe for each provider/model pair.
-    model_tests: HashMap<(String, String), ModelTestState>,
+    /// Provider/model pairs with a connectivity probe currently in flight.
+    model_test_running: HashSet<(String, String)>,
     /// Kept alive while probes run; a dropped Task would cancel the request.
     model_test_tasks: HashMap<(String, String), Task<()>>,
+    /// Transient toast shown after a probe. Replaced by the next probe and
+    /// cleared automatically after the same delay ZCode uses.
+    model_feedback: Option<ModelFeedback>,
+    /// Kept alive for the feedback expiry; a dropped Task would cancel it.
+    model_feedback_task: Option<Task<()>>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
     settings_page: Option<SettingsPage>,
@@ -523,8 +538,10 @@ impl AgentPanel {
             expanded_tools: HashSet::new(),
             provider_form: None,
             context_limit_form: None,
-            model_tests: HashMap::new(),
+            model_test_running: HashSet::new(),
             model_test_tasks: HashMap::new(),
+            model_feedback: None,
+            model_feedback_task: None,
             settings_error: None,
             settings_notice: None,
             settings_page: None,
@@ -2544,10 +2561,18 @@ impl AgentPanel {
         {
             self.context_limit_form = None;
         }
-        self.model_tests
-            .retain(|(provider_id, _), _| provider_id != &id);
+        self.model_test_running
+            .retain(|(provider_id, _)| provider_id != &id);
         self.model_test_tasks
             .retain(|(provider_id, _), _| provider_id != &id);
+        if self
+            .model_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.provider_id == id)
+        {
+            self.model_feedback = None;
+            self.model_feedback_task = None;
+        }
         if let Err(error) = config::save_agent(&self.config) {
             self.settings_error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
         } else {
@@ -2794,7 +2819,8 @@ impl AgentPanel {
         };
     }
 
-    /// Drop probe results that no longer belong to a provider or model.
+    /// Drop in-flight probes and feedback that no longer belong to a provider
+    /// or model.
     fn prune_model_tests(&mut self) {
         let valid: Vec<(String, String)> = self
             .config
@@ -2807,8 +2833,14 @@ impl AgentPanel {
                     .map(move |model| (provider.id.clone(), model.clone()))
             })
             .collect();
-        self.model_tests.retain(|key, _| valid.contains(key));
+        self.model_test_running.retain(|key| valid.contains(key));
         self.model_test_tasks.retain(|key, _| valid.contains(key));
+        if self.model_feedback.as_ref().is_some_and(|feedback| {
+            !valid.contains(&(feedback.provider_id.clone(), feedback.model.clone()))
+        }) {
+            self.model_feedback = None;
+            self.model_feedback_task = None;
+        }
     }
 
     fn set_provider_enabled(&mut self, provider_id: &str, enabled: bool, cx: &mut Context<Self>) {
@@ -2888,7 +2920,7 @@ impl AgentPanel {
 
     fn test_model_connection(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
         let key = (provider_id.to_string(), model.to_string());
-        if matches!(self.model_tests.get(&key), Some(ModelTestState::Running)) {
+        if self.model_test_running.contains(&key) {
             return;
         }
         let Some(provider) = self.config.provider(provider_id) else {
@@ -2904,33 +2936,73 @@ impl AgentPanel {
             provider.api_format,
         );
         let model_id = model.to_string();
-        self.model_tests
-            .insert(key.clone(), ModelTestState::Running);
+        let feedback_provider_id = provider_id.to_string();
+        let feedback_id = self.next_id();
+        self.model_test_running.insert(key.clone());
+        self.model_feedback = Some(ModelFeedback {
+            id: feedback_id,
+            provider_id: feedback_provider_id.clone(),
+            provider: provider_name.clone(),
+            model: model_id.clone(),
+            kind: ModelFeedbackKind::Pending,
+        });
+        // Drop the previous expiry so an older toast cannot clear this one.
+        self.model_feedback_task = None;
         self.settings_error = None;
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
+            let request_provider = provider_name.clone();
+            let request_model = model_id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     match api_format {
-                        config::ApiFormat::Openai => {
-                            llm::test_connection(&provider_name, &endpoint, &api_key, &model_id)
-                        }
-                        config::ApiFormat::Anthropic => llm::test_connection_anthropic(
-                            &provider_name,
+                        config::ApiFormat::Openai => llm::test_connection(
+                            &request_provider,
                             &endpoint,
                             &api_key,
-                            &model_id,
+                            &request_model,
+                        ),
+                        config::ApiFormat::Anthropic => llm::test_connection_anthropic(
+                            &request_provider,
+                            &endpoint,
+                            &api_key,
+                            &request_model,
                         ),
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let state = match result {
-                    Ok(latency_ms) => ModelTestState::Success { latency_ms },
-                    Err(error) => ModelTestState::Failed(format!("{error:#}")),
+                this.model_test_running.remove(&key);
+                let (kind, duration) = match result {
+                    // ZCode does not surface the round-trip latency: the row
+                    // returns to its normal state and the result expires.
+                    Ok(_) => (ModelFeedbackKind::Success, 3_500),
+                    Err(error) => (ModelFeedbackKind::Failed(format!("{error:#}")), 8_000),
                 };
-                this.model_tests.insert(key, state);
+                this.model_feedback = Some(ModelFeedback {
+                    id: feedback_id,
+                    provider_id: feedback_provider_id,
+                    provider: provider_name,
+                    model: model_id,
+                    kind,
+                });
+                let timer = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(duration))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .model_feedback
+                            .as_ref()
+                            .is_some_and(|feedback| feedback.id == feedback_id)
+                        {
+                            this.model_feedback = None;
+                            cx.notify();
+                        }
+                    });
+                });
+                this.model_feedback_task = Some(timer);
                 cx.notify();
             });
         });
@@ -5103,6 +5175,10 @@ impl AgentPanel {
             self.settings_page = Some(page);
             self.settings_notice = None;
             self.settings_error = None;
+            if page != SettingsPage::Models {
+                self.model_feedback = None;
+                self.model_feedback_task = None;
+            }
         }
     }
 
@@ -6279,8 +6355,7 @@ impl AgentPanel {
                     && provider_active
                     && active_model.as_deref() == Some(model.as_str());
                 let test_key = (provider.id.clone(), model.clone());
-                let test_state = self.model_tests.get(&test_key).cloned();
-                let test_running = matches!(test_state, Some(ModelTestState::Running));
+                let test_running = self.model_test_running.contains(&test_key);
 
                 let select_provider_id = provider.id.clone();
                 let select_model_name = model.clone();
@@ -6368,58 +6443,14 @@ impl AgentPanel {
                 }
                 row = row.child(select_area);
 
-                match &test_state {
-                    Some(ModelTestState::Running) => {
-                        row = row.child(
-                            div()
-                                .text_size(px(8.5))
-                                .text_color(rgb(theme::colors().accent))
-                                .child(tr!("测试中…", "Testing…")),
-                        );
-                    }
-                    Some(ModelTestState::Success { latency_ms }) => {
-                        row = row.child(
-                            div()
-                                .text_size(px(8.5))
-                                .text_color(rgb(theme::colors().green))
-                                .child(format!("{} · {} ms", tr!("连通", "Connected"), latency_ms)),
-                        );
-                    }
-                    Some(ModelTestState::Failed(error)) => {
-                        let first_line = error.lines().next().unwrap_or(error);
-                        row = row.child(
-                            div()
-                                .id(ElementId::Name(
-                                    format!("agent-test-error-{}-{model}", provider.id).into(),
-                                ))
-                                .max_w(px(240.))
-                                .truncate()
-                                .text_size(px(8.5))
-                                .text_color(rgb(theme::colors().red))
-                                .tooltip(ui::tooltip(error.clone()))
-                                .child(truncate(first_line, 90)),
-                        );
-                    }
-                    None => {}
-                }
-
-                let (test_icon, test_color, test_tooltip) = match &test_state {
-                    Some(ModelTestState::Running) => (
-                        "clock",
+                let (test_icon, test_color, test_tooltip) = if test_running {
+                    (
+                        "refresh",
                         theme::colors().accent,
                         tr!("正在测试连通性", "Testing connectivity"),
-                    ),
-                    Some(ModelTestState::Success { .. }) => (
-                        "check",
-                        theme::colors().green,
-                        tr!("再次测试连通性", "Test connectivity again"),
-                    ),
-                    Some(ModelTestState::Failed(_)) => (
-                        "x",
-                        theme::colors().red,
-                        tr!("再次测试连通性", "Test connectivity again"),
-                    ),
-                    None => (
+                    )
+                } else {
+                    (
                         "plug",
                         theme::colors().muted,
                         if enabled {
@@ -6427,7 +6458,7 @@ impl AgentPanel {
                         } else {
                             tr!("启用供应商后可测试", "Enable the provider to test")
                         },
-                    ),
+                    )
                 };
                 let can_test = enabled && !test_running;
                 row = row.child(
@@ -6796,6 +6827,105 @@ impl AgentPanel {
                 ),
         );
         panel
+    }
+
+    /// Floating, auto-expiring result of the last connectivity probe. It is
+    /// rendered by the Models page outside the scroll container so a probe on
+    /// a low row still reports its outcome without leaving stale text behind.
+    pub fn render_model_test_feedback(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(feedback) = &self.model_feedback else {
+            return div().into_any_element();
+        };
+        let (icon, color, message) = match &feedback.kind {
+            ModelFeedbackKind::Pending => (
+                "refresh",
+                theme::colors().accent,
+                tr!(
+                    format!(
+                        "正在测试 {} · {} 的连通性…",
+                        feedback.provider, feedback.model
+                    ),
+                    format!("Testing {} · {}…", feedback.provider, feedback.model)
+                ),
+            ),
+            ModelFeedbackKind::Success => (
+                "check",
+                theme::colors().green,
+                tr!(
+                    format!("{} · {} 连通正常", feedback.provider, feedback.model),
+                    format!("{} · {} is reachable", feedback.provider, feedback.model)
+                ),
+            ),
+            ModelFeedbackKind::Failed(error) => (
+                "info",
+                theme::colors().red,
+                tr!(
+                    format!(
+                        "{} · {} 连接失败：{}",
+                        feedback.provider,
+                        feedback.model,
+                        truncate(error, 220)
+                    ),
+                    format!(
+                        "{} · {} failed: {}",
+                        feedback.provider,
+                        feedback.model,
+                        truncate(error, 220)
+                    )
+                ),
+            ),
+        };
+        div()
+            .id("agent-model-test-feedback")
+            .absolute()
+            .right(px(18.))
+            .bottom(px(18.))
+            .w(px(420.))
+            .max_w(rems(42.))
+            .occlude()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(color))
+            .shadow_lg()
+            .child(ui::icon(icon, 12., color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(9.5))
+                    .line_height(px(14.))
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(message),
+            )
+            .when(
+                !matches!(feedback.kind, ModelFeedbackKind::Pending),
+                |toast| {
+                    toast.child(
+                        div()
+                            .id("agent-model-test-feedback-close")
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_feedback = None;
+                                this.model_feedback_task = None;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 8., theme::colors().faint)),
+                    )
+                },
+            )
+            .into_any_element()
     }
 
     fn provider_format_button(
