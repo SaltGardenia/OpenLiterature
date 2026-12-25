@@ -47,6 +47,7 @@ use crate::{
     data::{
         self, library_db, meta,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
+        trash,
     },
     i18n::{self, item_type_label, tr},
     net, pdf, pdf_full_translate, pdf_translate, theme,
@@ -600,6 +601,7 @@ enum PageKind {
     HuggingFace,
     PapersWithCode,
     Settings,
+    Trash,
     Item(i64),
     Note {
         item_id: i64,
@@ -1842,6 +1844,10 @@ struct OpenLiterature {
     pdf_translation: HashMap<i64, PdfTranslationJob>,
     /// A generated translation PDF to open once the workspace can access a window.
     pending_pdf_open: Option<(i64, PathBuf)>,
+    trash_entries: Vec<trash::TrashEntry>,
+    trash_error: Option<String>,
+    trash_pending_delete: Option<String>,
+    trash_confirm_empty: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2547,8 +2553,15 @@ impl OpenLiterature {
             update_installed_notice: update::load_installed_notice(),
             pdf_translation: HashMap::new(),
             pending_pdf_open: None,
+            trash_entries: Vec::new(),
+            trash_error: None,
+            trash_pending_delete: None,
+            trash_confirm_empty: false,
         };
         app.update_bibtex_auto_export();
+        app.purge_expired_trash(cx);
+        app.load_trash(cx);
+        app.spawn_trash_cleanup_loop(cx);
         app.spawn_sync_loop(cx);
         app.maybe_auto_sync(cx);
         apply_shortcut_bindings(cx, &app.base_key_bindings, &app.shortcuts.bindings);
@@ -4015,6 +4028,7 @@ impl OpenLiterature {
             PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
             PageKind::PapersWithCode => "paper with code".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
+            PageKind::Trash => tr!("回收站", "Trash").to_string(),
             PageKind::Item(item_id) => self
                 .library
                 .items
@@ -4084,6 +4098,7 @@ impl OpenLiterature {
             PageKind::HuggingFace => "smile",
             PageKind::PapersWithCode => "code",
             PageKind::Settings => "settings",
+            PageKind::Trash => "trash",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
             PageKind::Template(_) => "file-text",
@@ -5947,6 +5962,7 @@ impl OpenLiterature {
         self.refresh_citation_graph_pages(cx);
         self.refresh_bib_export_pages(cx);
         self.update_bibtex_auto_export();
+        self.load_trash(cx);
         self.set_status(
             if i18n::is_zh() {
                 format!(
@@ -5997,6 +6013,174 @@ impl OpenLiterature {
         self.refresh_citation_graph_pages(cx);
         self.refresh_bib_export_pages(cx);
         self.update_bibtex_auto_export();
+        self.load_trash(cx);
+    }
+
+    fn load_trash(&mut self, cx: &mut Context<Self>) {
+        match trash::load_entries(&self.library_root) {
+            Ok(entries) => {
+                self.trash_entries = entries;
+                self.trash_error = None;
+                if let Some(pending) = self.trash_pending_delete.as_deref()
+                    && !self.trash_entries.iter().any(|entry| entry.id == pending)
+                {
+                    self.trash_pending_delete = None;
+                }
+            }
+            Err(error) => {
+                self.trash_entries.clear();
+                self.trash_error = Some(format!("{error:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_trash_tab(&mut self, cx: &mut Context<Self>) {
+        self.purge_expired_trash(cx);
+        self.load_trash(cx);
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Trash) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Trash,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        self.trash_pending_delete = None;
+        self.trash_confirm_empty = false;
+        cx.notify();
+    }
+
+    fn restore_trash_entry(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .trash_entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        match trash::restore(&self.library_root, id) {
+            Ok(_) => {
+                self.trash_pending_delete = None;
+                self.trash_confirm_empty = false;
+                self.reload_silent(cx);
+                if let Some(key) = entry.item_key.as_deref()
+                    && let Some(item) = self.library.items.iter().find(|item| item.key == key)
+                {
+                    self.selected = Some(item.id);
+                    self.select_tree_item(item.id, cx);
+                }
+                self.set_status(
+                    tr!(
+                        format!("已从回收站恢复「{}」", entry.name),
+                        format!("Restored “{}” from Trash", entry.name)
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.load_trash(cx);
+                self.trash_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn permanently_delete_trash_entry(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .trash_entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        match trash::permanently_delete(&self.library_root, id) {
+            Ok(_) => {
+                self.trash_pending_delete = None;
+                self.load_trash(cx);
+                self.set_status(
+                    tr!(
+                        format!("已永久删除「{}」", entry.name),
+                        format!("Permanently deleted “{}”", entry.name)
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.trash_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        match trash::empty(&self.library_root) {
+            Ok(removed) => {
+                self.trash_confirm_empty = false;
+                self.trash_pending_delete = None;
+                self.load_trash(cx);
+                self.set_status(
+                    tr!(
+                        format!("已永久删除回收站中的 {removed} 项"),
+                        format!("Permanently deleted {removed} trash items")
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.trash_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn purge_expired_trash(&mut self, cx: &mut Context<Self>) {
+        match trash::purge_expired(&self.library_root) {
+            Ok(removed) if !removed.is_empty() => {
+                self.load_trash(cx);
+                self.set_status(
+                    tr!(
+                        format!("已自动永久删除 {} 个超过 7 天的回收站项目", removed.len()),
+                        format!(
+                            "Automatically purged {} trash items older than 7 days",
+                            removed.len()
+                        )
+                    ),
+                    cx,
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.trash_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn spawn_trash_cleanup_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60 * 60))
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.purge_expired_trash(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -7039,11 +7223,14 @@ impl OpenLiterature {
             Vec::new()
         };
         let result = if let (Some(item_id), Some(key)) = (pending.item_id, &pending.item_key) {
-            library_db::remove_item(&self.library_root, item_id, key)
-        } else if pending.is_dir {
-            fs::remove_dir_all(&pending.path).map_err(|error| anyhow::anyhow!("删除失败：{error}"))
+            library_db::trash_item(&self.library_root, item_id, key).map(|_| ())
         } else {
-            fs::remove_file(&pending.path).map_err(|error| anyhow::anyhow!("删除失败：{error}"))
+            let kind = if pending.is_dir {
+                trash::TrashKind::Folder
+            } else {
+                trash::TrashKind::File
+            };
+            trash::move_to_trash(&self.library_root, &pending.path, kind, None, None).map(|_| ())
         };
         if let Err(error) = result {
             self.set_status(format!("{error:#}"), cx);
@@ -7076,7 +7263,7 @@ impl OpenLiterature {
         }
         self.close_tabs_for_path(&pending.path, cx);
         self.reload(cx);
-        self.set_status(tr!("已删除", "Deleted"), cx);
+        self.set_status(tr!("已移入回收站", "Moved to Trash"), cx);
     }
 
     fn close_tabs_for_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
@@ -7851,6 +8038,12 @@ impl OpenLiterature {
         }
         self.library_root = path.clone();
         self.library = loaded.library;
+        self.trash_entries.clear();
+        self.trash_error = None;
+        self.trash_pending_delete = None;
+        self.trash_confirm_empty = false;
+        self.purge_expired_trash(cx);
+        self.load_trash(cx);
         ensure_default_templates(&self.library_root);
         self.reload_workspace_preferences(cx);
         self.notice = loaded.notice;
@@ -9544,7 +9737,12 @@ impl OpenLiterature {
             ));
         }
         entries.push((TreeAction::Rename, "pencil", tr!("重命名", "Rename"), false));
-        entries.push((TreeAction::Delete, "trash", tr!("删除", "Delete"), true));
+        entries.push((
+            TreeAction::Delete,
+            "trash",
+            tr!("移入回收站", "Move to Trash"),
+            true,
+        ));
         entries.push((
             TreeAction::Reveal,
             "external-link",
@@ -10549,6 +10747,77 @@ impl OpenLiterature {
             ),
         );
 
+        let trash_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| tab.kind == PageKind::Trash)
+        });
+        let trash_count = self.trash_entries.len();
+        let mut trash_button = div()
+            .id("sidebar-trash")
+            .h(px(32.))
+            .mx(px(6.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!(
+                "回收站 · 删除内容保留 7 天",
+                "Trash · deleted content is kept for 7 days"
+            )))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.open_trash_tab(cx)))
+            .child(ui::icon(
+                "trash",
+                13.,
+                if trash_active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().muted
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(10.5))
+                    .text_color(rgb(if trash_active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(tr!("回收站", "Trash")),
+            )
+            .when(trash_count > 0, |element| {
+                element.child(
+                    div()
+                        .h(px(17.))
+                        .min_w(px(17.))
+                        .px(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(theme::colors().panel_alt))
+                        .text_size(px(8.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().muted))
+                        .child(trash_count.to_string()),
+                )
+            });
+        if trash_active {
+            trash_button = trash_button.bg(rgb(theme::colors().selection));
+        }
+        let footer = div()
+            .flex_shrink_0()
+            .pt(px(6.))
+            .pb(px(6.))
+            .border_t_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .child(trash_button);
+
         div()
             .w(px(self.sidebar_width))
             .h_full()
@@ -10560,6 +10829,7 @@ impl OpenLiterature {
             .border_color(rgb(theme::colors().border))
             .child(header)
             .child(tree)
+            .child(footer)
     }
 
     fn render_inline_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -11304,6 +11574,7 @@ impl OpenLiterature {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
+            Some((PageKind::Trash, _, _, _, _)) => self.render_trash_page(cx).into_any_element(),
             Some((PageKind::Settings, _, _, _, _)) => {
                 self.render_settings_page(cx).into_any_element()
             }
@@ -14452,7 +14723,7 @@ impl OpenLiterature {
                                 .justify_center()
                                 .rounded_sm()
                                 .cursor_pointer()
-                                .tooltip(ui::tooltip(tr!("删除文件", "Delete file")))
+                                .tooltip(ui::tooltip(tr!("移入回收站", "Move to Trash")))
                                 .hover(|style| style.bg(rgb(theme::colors().warning_bg)))
                                 .on_click(cx.listener({
                                     let path = path.clone();
@@ -15510,13 +15781,20 @@ impl OpenLiterature {
             return div();
         };
         let is_dir = pending.is_dir;
+        let is_item = pending.item_id.is_some();
         let display = pending.path.display().to_string();
         let name = pending
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
-            .to_string();
+            .item_id
+            .and_then(|id| self.library.items.iter().find(|item| item.id == id))
+            .map(|item| item.title.clone())
+            .or_else(|| {
+                pending
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
         div()
             .absolute()
             .top_0()
@@ -15577,10 +15855,12 @@ impl OpenLiterature {
                                     .text_size(px(12.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
-                                    .child(if is_dir {
-                                        tr!("删除文件夹", "Delete folder")
+                                    .child(if is_item {
+                                        tr!("移入回收站：条目", "Move entry to Trash")
+                                    } else if is_dir {
+                                        tr!("移入回收站：文件夹", "Move folder to Trash")
                                     } else {
-                                        tr!("删除文件", "Delete file")
+                                        tr!("移入回收站：文件", "Move file to Trash")
                                     }),
                             ),
                     )
@@ -15595,7 +15875,11 @@ impl OpenLiterature {
                                     .text_size(px(11.5))
                                     .line_height(px(17.))
                                     .text_color(rgb(theme::colors().text))
-                                    .child(format!("{}「{}」？", tr!("确定删除", "Delete"), name)),
+                                    .child(format!(
+                                        "{}「{}」？",
+                                        tr!("将以下内容移入回收站", "Move to Trash"),
+                                        name
+                                    )),
                             )
                             .child(
                                 div()
@@ -15609,7 +15893,10 @@ impl OpenLiterature {
                                 div()
                                     .text_size(px(9.5))
                                     .text_color(rgb(theme::colors().yellow))
-                                    .child(tr!("此操作不可撤销。", "This cannot be undone.")),
+                                    .child(tr!(
+                                        "内容会保留 7 天，期间可在回收站恢复；到期后永久删除。",
+                                        "It stays in Trash for 7 days and can be restored; after that it is permanently deleted."
+                                    )),
                             )
                             .child(
                                 div()
@@ -15663,7 +15950,7 @@ impl OpenLiterature {
                                                     .text_size(px(10.5))
                                                     .font_weight(theme::semibold())
                                                     .text_color(rgb(theme::colors().red))
-                                                    .child(tr!("删除", "Delete")),
+                                                    .child(tr!("移入回收站", "Move to Trash")),
                                             ),
                                     ),
                             ),
@@ -16513,6 +16800,442 @@ impl OpenLiterature {
                     .child(content),
             )
             .into_any_element()
+    }
+
+    fn render_trash_page(&mut self, cx: &mut Context<Self>) -> Div {
+        let entries = self.trash_entries.clone();
+        let now = unix_now();
+        let error = self.trash_error.clone();
+        let confirm_empty = self.trash_confirm_empty;
+        let count_label = if entries.is_empty() {
+            tr!("空", "EMPTY").to_string()
+        } else if entries.len() == 1 {
+            format!("1 {}", tr!("项", "ITEM"))
+        } else {
+            format!("{} {}", entries.len(), tr!("项", "ITEMS"))
+        };
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(theme::colors().bg))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_4()
+                    .px(px(24.))
+                    .pt(px(22.))
+                    .pb(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(24.))
+                                    .line_height(px(28.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("回收站", "Trash")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "删除的条目、文件夹和文件会在这里保留 7 天，到期后自动永久删除。",
+                                        "Deleted entries, folders and files stay here for 7 days, then are permanently deleted."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::chip(
+                                &count_label,
+                                if entries.is_empty() {
+                                    theme::colors().faint
+                                } else {
+                                    theme::colors().orange
+                                },
+                            ))
+                            .when(confirm_empty, |element| {
+                                element
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme::colors().red))
+                                            .child(tr!("确定清空？", "Clear all?")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trash-empty-cancel")
+                                            .h(px(28.))
+                                            .px(px(9.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().border))
+                                            .bg(rgb(theme::colors().panel_alt))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trash_confirm_empty = false;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(theme::colors().text))
+                                                    .child(tr!("取消", "Cancel")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trash-empty-confirm")
+                                            .h(px(28.))
+                                            .px(px(9.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme::colors().warning_bg))
+                                            .border_1()
+                                            .border_color(rgb(theme::colors().warning_border))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.empty_trash(cx);
+                                            }))
+                                            .child(ui::icon("trash", 11., theme::colors().red))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(theme::colors().red))
+                                                    .child(tr!("全部删除", "Delete all")),
+                                            ),
+                                    )
+                            })
+                            .when(!confirm_empty && !entries.is_empty(), |element| {
+                                element.child(
+                                    div()
+                                        .id("trash-empty")
+                                        .h(px(28.))
+                                        .px(px(9.))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(theme::colors().border))
+                                        .bg(rgb(theme::colors().panel_alt))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trash_confirm_empty = true;
+                                            cx.notify();
+                                        }))
+                                        .child(ui::icon("trash", 11., theme::colors().muted))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme::colors().text))
+                                                .child(tr!("清空回收站", "Empty Trash")),
+                                        ),
+                                )
+                            }),
+                    ),
+            );
+        if let Some(error) = error {
+            page = page.child(
+                div()
+                    .mx(px(24.))
+                    .mb(px(10.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().red))
+                    .child(ui::icon("info", 13., theme::colors().red))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(9.5))
+                            .line_height(px(15.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(error),
+                    ),
+            );
+        }
+        if entries.is_empty() {
+            return page.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(ui::icon("trash", 42., theme::colors().faint))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .text_size(px(14.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("回收站是空的", "Trash is empty")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "删除条目、文件夹或文件后，可以在这里恢复。",
+                                "Deleted entries, folders or files can be restored here."
+                            )),
+                    ),
+            );
+        }
+
+        let mut rows = div().flex().flex_col().gap_2().pb(px(24.));
+        for entry in &entries {
+            let id = entry.id.clone();
+            let pending = self.trash_pending_delete.as_deref() == Some(id.as_str());
+            let (icon, color, kind_label) = match entry.kind {
+                trash::TrashKind::Item => {
+                    ("book-open", theme::colors().accent, tr!("条目", "Entry"))
+                }
+                trash::TrashKind::Folder => {
+                    ("folder", theme::colors().orange, tr!("文件夹", "Folder"))
+                }
+                trash::TrashKind::File => ("file", theme::colors().muted, tr!("文件", "File")),
+            };
+            let mut actions = div().flex().items_center().gap_1();
+            if pending {
+                actions = actions
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(tr!("永久删除？", "Delete forever?")),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("trash-delete-cancel-{id}").into()))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trash_pending_delete = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("取消", "Cancel")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("trash-delete-confirm-{id}").into()))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().warning_bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().warning_border))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| {
+                                    this.permanently_delete_trash_entry(&id, cx);
+                                }
+                            }))
+                            .child(ui::icon("trash", 10., theme::colors().red))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().red))
+                                    .child(tr!("永久删除", "Delete forever")),
+                            ),
+                    );
+            } else {
+                actions = actions
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("trash-restore-{id}").into()))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| {
+                                    this.restore_trash_entry(&id, cx);
+                                }
+                            }))
+                            .child(ui::icon("arrow-up", 10., theme::colors().green))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("恢复", "Restore")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("trash-delete-{id}").into()))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().warning_bg)))
+                            .tooltip(ui::tooltip(tr!("永久删除", "Delete permanently")))
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| {
+                                    this.trash_pending_delete = Some(id.clone());
+                                    cx.notify();
+                                }
+                            }))
+                            .child(ui::icon("trash", 10., theme::colors().faint)),
+                    );
+            }
+            let remaining = entry.remaining_secs(now);
+            let remaining_label = if remaining == 0 {
+                tr!("即将永久删除", "Deleting soon").to_string()
+            } else {
+                let days = remaining.div_ceil(24 * 60 * 60);
+                tr!(
+                    format!("{days} 天后自动删除"),
+                    format!("Auto-deletes in {days} d")
+                )
+            };
+            rows = rows.child(
+                div()
+                    .id(ElementId::Name(format!("trash-row-{id}").into()))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::colors().panel))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(
+                        div()
+                            .size(px(34.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .child(ui::icon(icon, 16., color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(entry.name.clone()),
+                                    )
+                                    .child(ui::chip(kind_label, color)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(entry.original_path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(format_bytes(entry.size))
+                                    .child("·")
+                                    .child(relative_time(entry.deleted_at))
+                                    .child("·")
+                                    .child(
+                                        div()
+                                            .text_color(rgb(if remaining <= 24 * 60 * 60 {
+                                                theme::colors().red
+                                            } else {
+                                                theme::colors().muted
+                                            }))
+                                            .child(remaining_label),
+                                    ),
+                            ),
+                    )
+                    .child(actions),
+            );
+        }
+
+        page.child(
+            div()
+                .id("trash-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .px(px(24.))
+                .child(rows),
+        )
     }
 
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
