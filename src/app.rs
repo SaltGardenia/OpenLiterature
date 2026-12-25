@@ -12059,7 +12059,7 @@ impl OpenLiterature {
                                 .justify_center()
                                 .child(
                                     div()
-                                        .w(px(18.))
+                                        .w(relative(0.75))
                                         .h_full()
                                         .rounded_full()
                                         .bg(rgb(theme::colors().accent)),
