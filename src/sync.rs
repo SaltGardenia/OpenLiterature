@@ -13,6 +13,122 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+use crate::config::SyncConfig;
+
+mod object;
+mod s3;
+mod webdav;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncBackend {
+    Git,
+    WebDav,
+    S3,
+}
+
+impl SyncBackend {
+    pub fn from_config(settings: &SyncConfig) -> Self {
+        match settings.backend.trim().to_ascii_lowercase().as_str() {
+            "webdav" => Self::WebDav,
+            "s3" => Self::S3,
+            _ => Self::Git,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::WebDav => "webdav",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+/// Stable, non-secret key for the machine-local credential store. Changing an
+/// endpoint/account makes the previous secret unreachable instead of silently
+/// sending it to a different server.
+pub fn secret_identity(settings: &SyncConfig) -> String {
+    match SyncBackend::from_config(settings) {
+        SyncBackend::Git => settings.repository.trim().to_string(),
+        SyncBackend::WebDav => format!(
+            "webdav:{}|{}",
+            settings.webdav_url.trim().trim_end_matches('/'),
+            settings.webdav_username.trim()
+        ),
+        SyncBackend::S3 => format!(
+            "s3:{}|{}|{}|{}",
+            settings.s3_endpoint.trim().trim_end_matches('/'),
+            settings.s3_bucket.trim(),
+            settings.s3_prefix.trim().trim_matches('/'),
+            settings.s3_access_key.trim()
+        ),
+    }
+}
+
+pub fn validate_sync_config(settings: &SyncConfig) -> Result<()> {
+    match SyncBackend::from_config(settings) {
+        SyncBackend::Git => {
+            validate_repository(&settings.repository)?;
+        }
+        SyncBackend::WebDav => {
+            let raw = settings.webdav_url.trim();
+            if raw.is_empty() {
+                bail!("请输入 WebDAV 目录地址");
+            }
+            let url = url::Url::parse(raw).map_err(|_| anyhow!("WebDAV 地址格式不正确"))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                bail!("WebDAV 地址必须使用 http:// 或 https://");
+            }
+            if url.host_str().is_none() {
+                bail!("WebDAV 地址缺少主机名");
+            }
+            if settings.webdav_username.trim().is_empty() {
+                bail!("请输入 WebDAV 用户名");
+            }
+        }
+        SyncBackend::S3 => {
+            let raw = settings.s3_endpoint.trim();
+            if raw.is_empty() {
+                bail!("请输入 S3 Endpoint");
+            }
+            let url = url::Url::parse(raw).map_err(|_| anyhow!("S3 Endpoint 格式不正确"))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                bail!("S3 Endpoint 必须使用 http:// 或 https://");
+            }
+            if url.host_str().is_none() {
+                bail!("S3 Endpoint 缺少主机名");
+            }
+            if settings.s3_bucket.trim().is_empty() {
+                bail!("请输入 S3 Bucket");
+            }
+            if settings.s3_region.trim().is_empty() {
+                bail!("请输入 S3 区域（R2 填 auto）");
+            }
+            if settings.s3_access_key.trim().is_empty() {
+                bail!("请输入 S3 Access Key ID");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_workspace_configured(
+    root: &Path,
+    settings: &SyncConfig,
+    secret: &str,
+) -> Result<SyncOutcome> {
+    validate_sync_config(settings)?;
+    match SyncBackend::from_config(settings) {
+        SyncBackend::Git => sync_workspace(root, &settings.repository, secret),
+        SyncBackend::WebDav | SyncBackend::S3 => {
+            if secret.trim().is_empty() {
+                bail!("同步凭据为空，请重新填写密码或密钥");
+            }
+            object::sync_object_workspace(root, settings, secret)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncOutcome {
     pub pulled: bool,
@@ -457,6 +573,69 @@ mod tests {
         assert_eq!(
             fs::read_to_string(second.join("config/shared.txt")).unwrap(),
             "second"
+        );
+    }
+
+    #[test]
+    fn validates_each_backend_before_syncing() {
+        let mut settings = SyncConfig {
+            backend: "webdav".into(),
+            webdav_url: "https://dav.example.com/library/".into(),
+            webdav_username: "alice".into(),
+            ..Default::default()
+        };
+        assert!(validate_sync_config(&settings).is_ok());
+        settings.webdav_url = "ftp://dav.example.com/library".into();
+        assert!(validate_sync_config(&settings).is_err());
+
+        let settings = SyncConfig {
+            backend: "s3".into(),
+            s3_endpoint: "https://s3.example.com".into(),
+            s3_bucket: "papers".into(),
+            s3_region: "auto".into(),
+            s3_access_key: "AKIA".into(),
+            ..Default::default()
+        };
+        assert!(validate_sync_config(&settings).is_ok());
+        let mut missing_bucket = settings;
+        missing_bucket.s3_bucket.clear();
+        assert!(validate_sync_config(&missing_bucket).is_err());
+    }
+
+    #[test]
+    fn secret_identity_is_backend_specific() {
+        let git = SyncConfig {
+            backend: "git".into(),
+            repository: "https://github.com/example/library.git".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            secret_identity(&git),
+            "https://github.com/example/library.git"
+        );
+
+        let webdav = SyncConfig {
+            backend: "webdav".into(),
+            webdav_url: "https://dav.example.com/library/".into(),
+            webdav_username: "alice".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            secret_identity(&webdav),
+            "webdav:https://dav.example.com/library|alice"
+        );
+
+        let s3 = SyncConfig {
+            backend: "s3".into(),
+            s3_endpoint: "https://s3.example.com/".into(),
+            s3_bucket: "papers".into(),
+            s3_prefix: "/team/library/".into(),
+            s3_access_key: "AKIA".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            secret_identity(&s3),
+            "s3:https://s3.example.com|papers|team/library|AKIA"
         );
     }
 

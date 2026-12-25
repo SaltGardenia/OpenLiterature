@@ -55,18 +55,42 @@ impl Default for UiConfig {
 #[serde(default)]
 pub struct SyncConfig {
     pub enabled: bool,
+    /// `git`, `webdav` or `s3`. Empty legacy configs mean Git.
+    pub backend: String,
     /// HTTPS clone URL. Never contains a token.
     pub repository: String,
     /// Automatic sync interval while the app is open.
     pub interval_minutes: u32,
+    /// WebDAV collection URL, for example `https://dav.example.com/library/`.
+    pub webdav_url: String,
+    pub webdav_username: String,
+    /// S3-compatible endpoint, for example `https://s3.us-east-1.amazonaws.com`.
+    pub s3_endpoint: String,
+    pub s3_region: String,
+    pub s3_bucket: String,
+    /// Optional key prefix inside the bucket, shared by several libraries.
+    pub s3_prefix: String,
+    pub s3_access_key: String,
+    /// Path-style requests (`endpoint/bucket/key`) for R2 / MinIO / most
+    /// gateways. Disable for virtual-hosted bucket domains.
+    pub s3_path_style: bool,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: "git".into(),
             repository: String::new(),
             interval_minutes: 15,
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            s3_endpoint: String::new(),
+            s3_region: "us-east-1".into(),
+            s3_bucket: String::new(),
+            s3_prefix: String::new(),
+            s3_access_key: String::new(),
+            s3_path_style: true,
         }
     }
 }
@@ -759,54 +783,57 @@ pub fn save_sync(sync: &SyncConfig) -> Result<()> {
     save(&config)
 }
 
-fn set_sync_token_at(path: &Path, repository: &str, token: &str) -> Result<()> {
-    let repository = repository.trim();
-    if repository.is_empty() {
-        return Err(anyhow::anyhow!("选择同步仓库后才能保存 token"));
+fn set_sync_token_at(path: &Path, identity: &str, secret: &str) -> Result<()> {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        return Err(anyhow::anyhow!("选择同步目标后才能保存凭据"));
     }
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(anyhow::anyhow!("token 不能为空"));
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err(anyhow::anyhow!("同步凭据不能为空"));
     }
     let mut store = load_secret_store(path)?;
     store
         .sync_tokens
-        .insert(repository.to_string(), token.to_string());
+        .insert(identity.to_string(), secret.to_string());
     if store.version == 0 {
         store.version = 1;
     }
     save_secret_store(path, &store)
 }
 
-fn get_sync_token_at(path: &Path, repository: &str) -> Result<Option<String>> {
-    let repository = repository.trim();
-    if repository.is_empty() {
+fn get_sync_token_at(path: &Path, identity: &str) -> Result<Option<String>> {
+    let identity = identity.trim();
+    if identity.is_empty() {
         return Ok(None);
     }
     let store = load_secret_store(path)?;
-    Ok(store.sync_tokens.get(repository).cloned())
+    Ok(store.sync_tokens.get(identity).cloned())
 }
 
-fn clear_sync_token_at(path: &Path, repository: &str) -> Result<()> {
+fn clear_sync_token_at(path: &Path, identity: &str) -> Result<()> {
     let mut store = load_secret_store(path)?;
-    store.sync_tokens.remove(repository.trim());
+    store.sync_tokens.remove(identity.trim());
     save_secret_store(path, &store)
 }
 
-pub fn save_sync_token(repository: &str, token: &str) -> Result<()> {
-    set_sync_token_at(&secrets_path(), repository, token)
+/// Machine-local secret for a sync target. Git uses its repository URL as the
+/// key; WebDAV and S3 use a backend-specific identity. Secrets never enter the
+/// workspace config or the synced library.
+pub fn save_sync_secret(identity: &str, secret: &str) -> Result<()> {
+    set_sync_token_at(&secrets_path(), identity, secret)
 }
 
-pub fn sync_token(repository: &str) -> Result<Option<String>> {
-    get_sync_token_at(&secrets_path(), repository)
+pub fn sync_secret(identity: &str) -> Result<Option<String>> {
+    get_sync_token_at(&secrets_path(), identity)
 }
 
-pub fn has_sync_token(repository: &str) -> bool {
-    sync_token(repository).ok().flatten().is_some()
+pub fn has_sync_secret(identity: &str) -> bool {
+    sync_secret(identity).ok().flatten().is_some()
 }
 
-pub fn clear_sync_token(repository: &str) -> Result<()> {
-    clear_sync_token_at(&secrets_path(), repository)
+pub fn clear_sync_secret(identity: &str) -> Result<()> {
+    clear_sync_token_at(&secrets_path(), identity)
 }
 
 pub fn save_library_root(root: &Path) -> Result<()> {
@@ -1090,6 +1117,7 @@ mod tests {
                 enabled: true,
                 repository: repository.to_string(),
                 interval_minutes: 5,
+                ..Default::default()
             },
             ..Default::default()
         };
