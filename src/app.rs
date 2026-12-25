@@ -12484,6 +12484,7 @@ impl OpenLiterature {
             strip = strip.child(
                 div()
                     .id(ElementId::named_usize("workspace-tab", tab.id as usize))
+                    .relative()
                     .h_full()
                     .w(px(width))
                     .min_w(px(0.))
@@ -12509,12 +12510,6 @@ impl OpenLiterature {
                     .cursor_pointer()
                     .border_r_1()
                     .border_color(rgb(theme::colors().border))
-                    .border_t_1()
-                    .when(active, |element| {
-                        element
-                            .border_t_2()
-                            .border_color(rgb(theme::colors().accent))
-                    })
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
@@ -12612,7 +12607,26 @@ impl OpenLiterature {
                                     .child(ui::icon("x", 9., theme::colors().faint)),
                             )
                         },
-                    ),
+                    )
+                    .when(active, |element| {
+                        element.child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.))
+                                .left(px(0.))
+                                .right(px(0.))
+                                .h(px(2.))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(theme::colors().accent)),
+                                ),
+                        )
+                    }),
             );
         }
         if !self.show_sidebar {
