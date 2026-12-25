@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -17,7 +17,7 @@ use std::{
 use gpui::{
     Anchor, AnyElement, Bounds, Context, Div, ElementId, EventEmitter, Focusable, IntoElement,
     KeyDownEvent, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    Subscription, Window, anchored, div, point, prelude::*, px, rems, rgb, rgba,
+    Subscription, Task, Window, anchored, div, point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_component::{
     highlighter::HighlightTheme,
@@ -167,6 +167,8 @@ struct ProviderForm {
     base_url: gpui::Entity<TextInput>,
     api_key: gpui::Entity<TextInput>,
     models: Vec<String>,
+    /// Draft model switches, saved alongside the model list.
+    disabled_models: Vec<String>,
     model_input: gpui::Entity<TextInput>,
     error: Option<String>,
 }
@@ -176,6 +178,15 @@ struct ContextLimitForm {
     model: String,
     input: gpui::Entity<TextInput>,
     error: Option<String>,
+}
+
+/// Result of the settings page's per-model connectivity probe. Kept in the
+/// panel so the row can show the last outcome until the page is reopened.
+#[derive(Clone, Debug)]
+enum ModelTestState {
+    Running,
+    Success { latency_ms: u128 },
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +369,10 @@ pub struct AgentPanel {
     expanded_tools: HashSet<u64>,
     provider_form: Option<ProviderForm>,
     context_limit_form: Option<ContextLimitForm>,
+    /// Last connectivity probe for each provider/model pair.
+    model_tests: HashMap<(String, String), ModelTestState>,
+    /// Kept alive while probes run; a dropped Task would cancel the request.
+    model_test_tasks: HashMap<(String, String), Task<()>>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
     settings_page: Option<SettingsPage>,
@@ -500,6 +515,8 @@ impl AgentPanel {
             expanded_tools: HashSet::new(),
             provider_form: None,
             context_limit_form: None,
+            model_tests: HashMap::new(),
+            model_test_tasks: HashMap::new(),
             settings_error: None,
             settings_notice: None,
             settings_page: None,
@@ -680,6 +697,7 @@ impl AgentPanel {
             && let Some(provider) = self.config.provider(provider_id)
             && provider.enabled
             && provider.models.iter().any(|model| model == model_id)
+            && provider.model_enabled(model_id)
         {
             return Some((provider, model_id.clone()));
         }
@@ -2255,12 +2273,13 @@ impl AgentPanel {
         self.context_limit_form = None;
         self.settings_error = None;
         let provider = index.and_then(|index| self.config.providers.get(index));
-        let (name, base_url, models) = provider
+        let (name, base_url, models, disabled_models) = provider
             .map(|provider| {
                 (
                     provider.name.clone(),
                     provider.base_url.clone(),
                     provider.models.clone(),
+                    provider.disabled_models.clone(),
                 )
             })
             .unwrap_or_default();
@@ -2295,6 +2314,7 @@ impl AgentPanel {
             base_url: base_input,
             api_key: key_input,
             models,
+            disabled_models,
             model_input: models_input,
             error: None,
         });
@@ -2310,6 +2330,10 @@ impl AgentPanel {
         let base_url = form.base_url.read(cx).content().trim().to_string();
         let api_key = form.api_key.read(cx).content().trim().to_string();
         let models = config::normalize_model_ids(form.models.iter().cloned());
+        let disabled_models = config::normalize_model_ids(form.disabled_models.iter().cloned())
+            .into_iter()
+            .filter(|model| models.contains(model))
+            .collect::<Vec<_>>();
         if name.is_empty() {
             self.set_form_error(tr!("请填写供应商名称", "Provider name is required"), cx);
             return;
@@ -2339,10 +2363,8 @@ impl AgentPanel {
                     provider.api_key = api_key;
                 }
                 provider.models = models;
-                provider
-                    .context_limits
-                    .retain(|model, _| provider.models.contains(model));
-                provider.enabled = true;
+                provider.disabled_models = disabled_models;
+                provider.prune_model_state();
             }
         } else {
             let id = self.config.new_provider_id(&name);
@@ -2352,6 +2374,7 @@ impl AgentPanel {
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key,
                 models,
+                disabled_models,
                 context_limits: Default::default(),
                 enabled: true,
             });
@@ -2360,6 +2383,7 @@ impl AgentPanel {
         match config::save_agent(&self.config) {
             Ok(()) => {
                 self.provider_form = None;
+                self.prune_model_tests();
                 self.settings_error = None;
                 self.settings_notice = Some(tr!("供应商已保存", "Provider saved").to_string());
                 self.status = tr!("就绪", "Ready").to_string();
@@ -2399,7 +2423,26 @@ impl AgentPanel {
     fn remove_provider_model(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.provider_form {
             if index < form.models.len() {
-                form.models.remove(index);
+                let model = form.models.remove(index);
+                form.disabled_models.retain(|current| current != &model);
+                form.error = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_provider_form_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            if let Some(model) = form.models.get(index).cloned() {
+                if let Some(position) = form
+                    .disabled_models
+                    .iter()
+                    .position(|current| current == &model)
+                {
+                    form.disabled_models.remove(position);
+                } else {
+                    form.disabled_models.push(model);
+                }
                 form.error = None;
             }
         }
@@ -2436,6 +2479,10 @@ impl AgentPanel {
         {
             self.context_limit_form = None;
         }
+        self.model_tests
+            .retain(|(provider_id, _), _| provider_id != &id);
+        self.model_test_tasks
+            .retain(|(provider_id, _), _| provider_id != &id);
         if let Err(error) = config::save_agent(&self.config) {
             self.settings_error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
         } else {
@@ -2610,6 +2657,150 @@ impl AgentPanel {
             }
         }
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Provider state changes
+
+    fn refresh_route_status(&mut self) {
+        self.status = if self.config.active_route().is_some() {
+            tr!("就绪", "Ready").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+    }
+
+    /// Drop probe results that no longer belong to a provider or model.
+    fn prune_model_tests(&mut self) {
+        let valid: Vec<(String, String)> = self
+            .config
+            .providers
+            .iter()
+            .flat_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .map(move |model| (provider.id.clone(), model.clone()))
+            })
+            .collect();
+        self.model_tests.retain(|key, _| valid.contains(key));
+        self.model_test_tasks.retain(|key, _| valid.contains(key));
+    }
+
+    fn set_provider_enabled(&mut self, provider_id: &str, enabled: bool, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .config
+            .providers
+            .iter()
+            .position(|provider| provider.id == provider_id)
+        else {
+            return;
+        };
+        if self.config.providers[index].enabled == enabled {
+            return;
+        }
+        let name = self.config.providers[index].name.clone();
+        self.config.providers[index].enabled = enabled;
+        self.config.ensure_active();
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.settings_error = None;
+                self.settings_notice = Some(if enabled {
+                    format!("{} {name}", tr!("已启用供应商", "Provider enabled"))
+                } else {
+                    format!("{} {name}", tr!("已停用供应商", "Provider disabled"))
+                });
+                self.refresh_route_status();
+            }
+            Err(error) => {
+                self.config.providers[index].enabled = !enabled;
+                self.config.ensure_active();
+                self.settings_error =
+                    Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_model_enabled(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .config
+            .providers
+            .iter()
+            .position(|provider| provider.id == provider_id)
+        else {
+            return;
+        };
+        if self.config.providers[index].model_enabled(model) == enabled {
+            return;
+        }
+        self.config.providers[index].set_model_enabled(model, enabled);
+        self.config.ensure_active();
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.settings_error = None;
+                self.settings_notice = Some(if enabled {
+                    format!("{} {model}", tr!("已启用模型", "Model enabled"))
+                } else {
+                    format!("{} {model}", tr!("已停用模型", "Model disabled"))
+                });
+                self.refresh_route_status();
+            }
+            Err(error) => {
+                self.config.providers[index].set_model_enabled(model, !enabled);
+                self.config.ensure_active();
+                self.settings_error =
+                    Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn test_model_connection(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
+        let key = (provider_id.to_string(), model.to_string());
+        if matches!(self.model_tests.get(&key), Some(ModelTestState::Running)) {
+            return;
+        }
+        let Some(provider) = self.config.provider(provider_id) else {
+            return;
+        };
+        if !provider.enabled || !provider.models.iter().any(|candidate| candidate == model) {
+            return;
+        }
+        let (provider_name, endpoint, api_key) = (
+            provider.name.clone(),
+            provider.endpoint(),
+            provider.api_key.clone(),
+        );
+        let model_id = model.to_string();
+        self.model_tests
+            .insert(key.clone(), ModelTestState::Running);
+        self.settings_error = None;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    llm::test_connection(&provider_name, &endpoint, &api_key, &model_id)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(latency_ms) => ModelTestState::Success { latency_ms },
+                    Err(error) => ModelTestState::Failed(format!("{error:#}")),
+                };
+                this.model_tests.insert(key, state);
+                cx.notify();
+            });
+        });
+        self.model_test_tasks
+            .insert((provider_id.to_string(), model.to_string()), task);
     }
 
     // -----------------------------------------------------------------------
@@ -4002,7 +4193,13 @@ impl AgentPanel {
                             .child(ui::icon("x", 9., theme::colors().faint)),
                     ),
             );
-        if self.config.providers.is_empty() {
+        let enabled_providers = self
+            .config
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled && provider.enabled_models().next().is_some())
+            .collect::<Vec<_>>();
+        if enabled_providers.is_empty() {
             menu = menu.child(
                 div()
                     .p(px(12.))
@@ -4014,10 +4211,17 @@ impl AgentPanel {
                             .text_size(px(10.))
                             .line_height(px(15.))
                             .text_color(rgb(theme::colors().muted))
-                            .child(tr!(
-                                "还没有供应商。请到“设置 → 模型”添加，或从 ZCode 导入。",
-                                "No providers yet. Add one in Settings → Models, or import from ZCode."
-                            )),
+                            .child(if self.config.providers.is_empty() {
+                                tr!(
+                                    "还没有供应商。请到“设置 → 模型”添加，或从 ZCode 导入。",
+                                    "No providers yet. Add one in Settings → Models, or import from ZCode."
+                                )
+                            } else {
+                                tr!(
+                                    "没有启用的供应商或模型。请到“设置 → 模型”里打开开关。",
+                                    "No provider or model is enabled. Turn one on in Settings → Models."
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -4043,9 +4247,12 @@ impl AgentPanel {
                     ),
             );
         }
-        let active_provider = self.config.active_provider.clone();
-        let active_model = self.config.active_model.clone();
-        for provider in &self.config.providers {
+        let active_route = self.config.active_route();
+        let active_provider = active_route
+            .as_ref()
+            .map(|(provider, _)| provider.id.clone());
+        let active_model = active_route.as_ref().map(|(_, model)| model.clone());
+        for provider in enabled_providers {
             let provider_id = provider.id.clone();
             let provider_active = active_provider.as_deref() == Some(provider.id.as_str());
             let mut section = div().flex().flex_col().gap_1().p(px(7.)).child(
@@ -4081,7 +4288,7 @@ impl AgentPanel {
                             .child(provider.base_url.clone()),
                     ),
             );
-            for model in &provider.models {
+            for model in provider.enabled_models() {
                 let selected = provider_active && active_model.as_deref() == Some(model.as_str());
                 let provider_id = provider_id.clone();
                 let model_name = model.clone();
@@ -4811,8 +5018,8 @@ impl AgentPanel {
                     .line_height(px(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
-                        "使用 OpenAI 兼容接口。添加供应商后，可在下方选择当前模型。",
-                        "OpenAI-compatible endpoints. Add a provider, then choose the active model below."
+                        "使用 OpenAI 兼容接口。供应商和模型可以分别启用；停用的项不会用于对话。模型行的插头图标会发起一次真实连通测试。",
+                        "OpenAI-compatible endpoints. Providers and models can be switched on or off independently; disabled entries are never used for chat. The plug icon on a model row sends one real connectivity probe."
                     )),
             );
 
@@ -5582,19 +5789,59 @@ impl AgentPanel {
         provider: &config::ProviderConfig,
         cx: &mut Context<Self>,
     ) -> Div {
-        let provider_active = self.config.active_provider.as_deref() == Some(&provider.id);
-        let active_model = self.config.active_model.clone();
-        let model_count = format!("{} {}", provider.models.len(), tr!("个模型", "models"));
+        let active_route = self.config.active_route();
+        let provider_active = active_route
+            .as_ref()
+            .is_some_and(|(active, _)| active.id == provider.id);
+        let active_model = active_route.as_ref().map(|(_, model)| model.clone());
+        let enabled_models = provider.enabled_models().count();
+        let model_count = if provider.enabled {
+            format!(
+                "{} {} · {} {}",
+                provider.models.len(),
+                tr!("个模型", "models"),
+                enabled_models,
+                tr!("个已启用", "enabled")
+            )
+        } else {
+            format!("{} {}", provider.models.len(), tr!("个模型", "models"))
+        };
         let key_configured = !provider.api_key.trim().is_empty();
+        let enabled = provider.enabled;
+        let (status_text, status_color) = if !enabled {
+            (tr!("已停用", "Disabled").to_string(), theme::colors().faint)
+        } else if enabled_models == 0 {
+            (
+                tr!("没有启用的模型", "No enabled models").to_string(),
+                theme::colors().yellow,
+            )
+        } else {
+            (tr!("可用", "Ready").to_string(), theme::colors().green)
+        };
+
+        let switch_id = format!("agent-provider-enabled-{index}");
+        let switch_provider_id = provider.id.clone();
+        let switch_tooltip = if enabled {
+            tr!("停用供应商", "Disable provider")
+        } else {
+            tr!("启用供应商", "Enable provider")
+        };
+
         let mut card = div()
             .flex()
             .flex_col()
             .gap_3()
-            .p(px(12.))
-            .rounded(px(8.))
-            .bg(rgb(theme::colors().panel_alt))
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(rgb(if enabled {
+                theme::colors().panel_alt
+            } else {
+                theme::colors().panel
+            }))
             .border_1()
-            .border_color(rgb(if provider_active {
+            .border_color(rgb(if !enabled {
+                theme::colors().border_soft
+            } else if provider_active {
                 theme::colors().accent
             } else {
                 theme::colors().border
@@ -5604,6 +5851,31 @@ impl AgentPanel {
                     .flex()
                     .items_start()
                     .gap_3()
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(if enabled {
+                                theme::colors().elevated
+                            } else {
+                                theme::colors().bg
+                            }))
+                            .child(ui::icon(
+                                "sparkles",
+                                13.,
+                                if enabled {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().faint
+                                },
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -5618,9 +5890,13 @@ impl AgentPanel {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.))
                                             .font_weight(theme::semibold())
-                                            .text_color(rgb(theme::colors().text_strong))
+                                            .text_color(rgb(if enabled {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().muted
+                                            }))
                                             .child(provider.name.clone()),
                                     )
                                     .when(provider_active, |row| {
@@ -5629,107 +5905,188 @@ impl AgentPanel {
                                             theme::colors().accent,
                                         ))
                                     })
-                                    .child(
-                                        div()
-                                            .text_size(px(8.5))
-                                            .text_color(rgb(theme::colors().faint))
-                                            .child(model_count),
-                                    ),
+                                    .when(!enabled, |row| {
+                                        row.child(ui::chip(
+                                            tr!("已停用", "DISABLED"),
+                                            theme::colors().faint,
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(ui::icon("network", 10., theme::colors().muted))
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(status_color)))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
                                             .text_size(px(8.5))
-                                            .font_family(theme::MONO)
-                                            .text_color(rgb(theme::colors().faint))
-                                            .child(provider.base_url.clone()),
+                                            .text_color(rgb(if enabled {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().faint
+                                            }))
+                                            .child(status_text),
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(div().size(px(6.)).rounded_full().bg(rgb(
-                                                if key_configured {
-                                                    theme::colors().green
-                                                } else {
-                                                    theme::colors().faint
-                                                },
-                                            )))
-                                            .child(
-                                                div()
-                                                    .text_size(px(8.5))
-                                                    .text_color(rgb(theme::colors().faint))
-                                                    .child(if key_configured {
-                                                        tr!("密钥已保存", "Key saved")
-                                                    } else {
-                                                        tr!("未设置密钥", "No key")
-                                                    }),
-                                            ),
+                                            .text_size(px(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(model_count),
                                     ),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(self.switch_toggle(
+                                switch_id,
+                                enabled,
+                                false,
+                                switch_tooltip,
+                                cx,
+                                move |this, cx| {
+                                    this.set_provider_enabled(&switch_provider_id, !enabled, cx);
+                                },
+                            ))
                             .child(
                                 div()
                                     .id(ElementId::Name(
                                         format!("agent-provider-edit-{index}").into(),
                                     ))
-                                    .h(px(26.))
-                                    .px(px(10.))
+                                    .size(px(26.))
                                     .flex()
                                     .items_center()
+                                    .justify_center()
                                     .rounded(px(5.))
                                     .border_1()
                                     .border_color(rgb(theme::colors().border))
                                     .bg(rgb(theme::colors().panel))
                                     .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("编辑供应商", "Edit provider")))
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_provider_form(Some(index), cx);
                                     }))
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(theme::colors().text))
-                                            .child(tr!("编辑", "Edit")),
-                                    ),
+                                    .child(ui::icon("pencil", 10., theme::colors().muted)),
                             )
                             .child(
                                 div()
                                     .id(ElementId::Name(
                                         format!("agent-provider-delete-{index}").into(),
                                     ))
-                                    .h(px(26.))
-                                    .px(px(8.))
+                                    .size(px(26.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(4.))
+                                    .justify_center()
+                                    .rounded(px(5.))
                                     .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("删除供应商", "Delete provider")))
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_provider(index, cx);
                                     }))
+                                    .child(ui::icon("trash", 10., theme::colors().red)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::section_label(tr!("接口", "ENDPOINT")))
+                            .child(ui::chip(
+                                tr!("OPENAI 兼容", "OPENAI COMPATIBLE"),
+                                theme::colors().faint,
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(
+                                        if key_configured {
+                                            theme::colors().green
+                                        } else {
+                                            theme::colors().faint
+                                        },
+                                    )))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(theme::colors().red))
-                                            .child(tr!("删除", "Delete")),
+                                            .text_size(px(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(if key_configured {
+                                                tr!("密钥已保存", "Key saved")
+                                            } else {
+                                                tr!("未设置密钥", "No key")
+                                            }),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .child(ui::icon("network", 10., theme::colors().faint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(if enabled {
+                                        theme::colors().muted
+                                    } else {
+                                        theme::colors().faint
+                                    }))
+                                    .child(provider.base_url.clone()),
+                            ),
+                    ),
+            )
+            .child(ui::divider())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("模型", "MODELS")))
+                    .child(ui::chip(
+                        &provider.models.len().to_string(),
+                        theme::colors().faint,
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "开关控制可用性，插头图标测试连通",
+                                "Switch enables a model; plug tests connectivity"
+                            )),
                     ),
             );
 
@@ -5747,55 +6104,230 @@ impl AgentPanel {
                     .child(tr!("未配置模型", "No models configured")),
             );
         } else {
-            let mut models = div().flex().flex_wrap().gap_1();
-            for model in &provider.models {
-                let selected = provider_active && active_model.as_deref() == Some(model.as_str());
-                let provider_id = provider.id.clone();
-                let model_name = model.clone();
-                models = models.child(
+            let mut models = div()
+                .flex()
+                .flex_col()
+                .rounded(px(8.))
+                .bg(rgb(theme::colors().bg))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .overflow_hidden();
+            for (position, model) in provider.models.iter().enumerate() {
+                let model_enabled = provider.model_enabled(model);
+                let selected = model_enabled
+                    && provider_active
+                    && active_model.as_deref() == Some(model.as_str());
+                let test_key = (provider.id.clone(), model.clone());
+                let test_state = self.model_tests.get(&test_key).cloned();
+                let test_running = matches!(test_state, Some(ModelTestState::Running));
+
+                let select_provider_id = provider.id.clone();
+                let select_model_name = model.clone();
+                let test_provider_id = provider.id.clone();
+                let test_model_name = model.clone();
+                let toggle_provider_id = provider.id.clone();
+                let toggle_model_name = model.clone();
+                let toggle_tooltip = if model_enabled {
+                    tr!("停用模型", "Disable model")
+                } else {
+                    tr!("启用模型", "Enable model")
+                };
+
+                let selectable = enabled && model_enabled && !selected;
+                let mut row = div()
+                    .id(ElementId::Name(
+                        format!("agent-settings-model-{}-{model}", provider.id).into(),
+                    ))
+                    .h(px(38.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(position > 0, |row| {
+                        row.border_t_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                    })
+                    .when(selected, |row| row.bg(rgb(theme::colors().selection)));
+
+                // Only the name area selects the model. The switch and test
+                // button are separate controls, so a click there must not
+                // also change the active route.
+                let mut select_area = div()
+                    .id(ElementId::Name(
+                        format!("agent-select-model-{}-{model}", provider.id).into(),
+                    ))
+                    .h_full()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(selectable, |area| {
+                        area.cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_model(&select_provider_id, &select_model_name, cx);
+                            }))
+                    })
+                    .child(if selected {
+                        ui::icon("check", 10., theme::colors().accent).into_any_element()
+                    } else {
+                        div().w(px(10.)).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(if !model_enabled {
+                                theme::colors().faint
+                            } else if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(model.clone()),
+                    );
+
+                if let Some(limit) = provider.context_limit_for(model) {
+                    select_area = select_area.child(
+                        div()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().elevated))
+                            .text_size(px(8.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!("{} tokens", format_tokens(limit))),
+                    );
+                }
+                row = row.child(select_area);
+
+                match &test_state {
+                    Some(ModelTestState::Running) => {
+                        row = row.child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(theme::colors().accent))
+                                .child(tr!("测试中…", "Testing…")),
+                        );
+                    }
+                    Some(ModelTestState::Success { latency_ms }) => {
+                        row = row.child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(theme::colors().green))
+                                .child(format!("{} · {} ms", tr!("连通", "Connected"), latency_ms)),
+                        );
+                    }
+                    Some(ModelTestState::Failed(error)) => {
+                        let first_line = error.lines().next().unwrap_or(error);
+                        row = row.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("agent-test-error-{}-{model}", provider.id).into(),
+                                ))
+                                .max_w(px(240.))
+                                .truncate()
+                                .text_size(px(8.5))
+                                .text_color(rgb(theme::colors().red))
+                                .tooltip(ui::tooltip(error.clone()))
+                                .child(truncate(first_line, 90)),
+                        );
+                    }
+                    None => {}
+                }
+
+                let (test_icon, test_color, test_tooltip) = match &test_state {
+                    Some(ModelTestState::Running) => (
+                        "clock",
+                        theme::colors().accent,
+                        tr!("正在测试连通性", "Testing connectivity"),
+                    ),
+                    Some(ModelTestState::Success { .. }) => (
+                        "check",
+                        theme::colors().green,
+                        tr!("再次测试连通性", "Test connectivity again"),
+                    ),
+                    Some(ModelTestState::Failed(_)) => (
+                        "x",
+                        theme::colors().red,
+                        tr!("再次测试连通性", "Test connectivity again"),
+                    ),
+                    None => (
+                        "plug",
+                        theme::colors().muted,
+                        if enabled {
+                            tr!("测试连通性", "Test connectivity")
+                        } else {
+                            tr!("启用供应商后可测试", "Enable the provider to test")
+                        },
+                    ),
+                };
+                let can_test = enabled && !test_running;
+                row = row.child(
                     div()
                         .id(ElementId::Name(
-                            format!("agent-settings-model-{}-{model}", provider.id).into(),
+                            format!("agent-test-model-{}-{model}", provider.id).into(),
                         ))
-                        .h(px(24.))
-                        .px(px(8.))
+                        .size(px(24.))
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .justify_center()
+                        .flex_shrink_0()
                         .rounded(px(5.))
-                        .bg(rgb(if selected {
-                            theme::colors().selection
-                        } else {
-                            theme::colors().elevated
-                        }))
-                        .border_1()
-                        .border_color(rgb(if selected {
-                            theme::colors().accent
-                        } else {
-                            theme::colors().border
-                        }))
-                        .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_model(&provider_id, &model_name, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(9.))
-                                .font_family(theme::MONO)
-                                .text_color(rgb(if selected {
-                                    theme::colors().accent
-                                } else {
-                                    theme::colors().text
+                        .tooltip(ui::tooltip(test_tooltip))
+                        .when(can_test, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.test_model_connection(
+                                        &test_provider_id,
+                                        &test_model_name,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
                                 }))
-                                .child(model.clone()),
-                        )
-                        .when(selected, |row| {
-                            row.child(ui::icon("check", 9., theme::colors().accent))
-                        }),
+                        })
+                        .when(!enabled, |button| button.opacity(0.45))
+                        .child(ui::icon(test_icon, 11., test_color)),
                 );
+
+                row = row.child(self.switch_toggle(
+                    format!("agent-model-enabled-{}-{model}", provider.id),
+                    model_enabled,
+                    true,
+                    toggle_tooltip,
+                    cx,
+                    move |this, cx| {
+                        this.set_model_enabled(
+                            &toggle_provider_id,
+                            &toggle_model_name,
+                            !model_enabled,
+                            cx,
+                        );
+                    },
+                ));
+                models = models.child(row);
             }
             card = card.child(models);
+        }
+        if !enabled {
+            card = card.child(
+                div()
+                    .text_size(px(8.5))
+                    .line_height(px(13.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "停用的供应商不会出现在对话与翻译的模型选择中。",
+                        "Disabled providers are hidden from the chat and translation model pickers."
+                    )),
+            );
         }
         if provider_active {
             if let Some(model) = active_model.as_deref() {
@@ -5805,6 +6337,55 @@ impl AgentPanel {
             }
         }
         card
+    }
+
+    /// ZCode-style pill switch: a rounded track with a sliding knob. `small`
+    /// uses the 28×16 model-row size; the default is the 32×18 provider size.
+    fn switch_toggle(
+        &self,
+        id: String,
+        checked: bool,
+        small: bool,
+        tooltip_text: &'static str,
+        cx: &mut Context<Self>,
+        handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let (width, height, knob, travel) = if small {
+            (28., 16., 14., 12.)
+        } else {
+            (32., 18., 16., 14.)
+        };
+        let accent = theme::colors().accent;
+        let track = if checked {
+            rgba((accent << 8) | 0xff)
+        } else {
+            rgba((accent << 8) | 0x4d)
+        };
+        div()
+            .id(ElementId::Name(id.into()))
+            .w(px(width))
+            .h(px(height))
+            .p(px(1.))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(track)
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
+            .hover(|style| style.opacity(0.9))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                handler(this, cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .size(px(knob))
+                    .rounded_full()
+                    .bg(rgb(0xffffff))
+                    .shadow_sm()
+                    .when(checked, |knob| knob.ml(px(travel))),
+            )
     }
 
     fn provider_form_card(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
@@ -6252,9 +6833,10 @@ impl AgentPanel {
             );
         } else {
             for (index, model) in form.models.iter().enumerate() {
+                let model_enabled = !form.disabled_models.iter().any(|current| current == model);
                 section = section.child(
                     div()
-                        .h(px(32.))
+                        .h(px(34.))
                         .px(px(10.))
                         .flex()
                         .items_center()
@@ -6263,7 +6845,15 @@ impl AgentPanel {
                         .bg(rgb(theme::colors().bg))
                         .border_1()
                         .border_color(rgb(theme::colors().border_soft))
-                        .child(ui::icon("sparkles", 10., theme::colors().muted))
+                        .child(ui::icon(
+                            "sparkles",
+                            10.,
+                            if model_enabled {
+                                theme::colors().muted
+                            } else {
+                                theme::colors().faint
+                            },
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -6271,9 +6861,27 @@ impl AgentPanel {
                                 .truncate()
                                 .text_size(px(10.))
                                 .font_family(theme::MONO)
-                                .text_color(rgb(theme::colors().text))
+                                .text_color(rgb(if model_enabled {
+                                    theme::colors().text
+                                } else {
+                                    theme::colors().faint
+                                }))
                                 .child(model.clone()),
                         )
+                        .child(self.switch_toggle(
+                            format!("agent-form-model-enabled-{index}"),
+                            model_enabled,
+                            true,
+                            if model_enabled {
+                                tr!("停用该模型", "Disable this model")
+                            } else {
+                                tr!("启用该模型", "Enable this model")
+                            },
+                            cx,
+                            move |this, cx| {
+                                this.toggle_provider_form_model(index, cx);
+                            },
+                        ))
                         .child(
                             div()
                                 .id(ElementId::Name(

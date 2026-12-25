@@ -157,6 +157,12 @@ pub fn explicit_agent_route(agent: &AgentConfig, settings: &TranslateConfig) -> 
             format!("Model {model} is no longer offered by that provider")
         ));
     }
+    if !provider.model_enabled(model) {
+        bail!(tr!(
+            format!("模型 {model} 已停用，请在模型设置中启用"),
+            format!("Model {model} is disabled; enable it in Settings → Models")
+        ));
+    }
     Ok(AgentRoute {
         provider_name: provider.name.clone(),
         model: model.to_string(),
@@ -397,6 +403,7 @@ mod tests {
             base_url: format!("https://{id}.example/v1"),
             api_key: format!("{id}-secret"),
             models: models.iter().map(|model| (*model).into()).collect(),
+            disabled_models: Vec::new(),
             context_limits: BTreeMap::new(),
             enabled: true,
         }

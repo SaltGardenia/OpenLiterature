@@ -418,7 +418,7 @@ impl AutomationPage {
             .iter()
             .filter(|provider| provider.enabled)
         {
-            for model in &provider.models {
+            for model in provider.enabled_models() {
                 options.push((
                     ModelSelection {
                         provider_id: provider.id.clone(),

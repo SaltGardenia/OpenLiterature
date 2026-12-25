@@ -4,7 +4,7 @@
 
 use std::{
     io::{BufRead, BufReader},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -284,6 +284,66 @@ struct PartialCall {
     arguments: String,
 }
 
+/// Send one minimal non-streaming request to verify a provider/model pair from
+/// the settings page. It never carries tools or conversation state and returns
+/// the round-trip latency on success.
+pub fn test_connection(
+    provider_name: &str,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<u128> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .proxy(crate::net::agent_proxy())
+        .user_agent("OpenLiterature/0.1 (literature agent)")
+        .build();
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "temperature": 0,
+        "stream": false,
+    });
+    let mut request = ureq::Agent::new_with_config(config)
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    if !api_key.trim().is_empty() {
+        request = request.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+    let started = Instant::now();
+    let mut response = request
+        .send_json(&body)
+        .with_context(|| format!("requesting {provider_name} · {model}"))?;
+    let status = response.status();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .context("reading test response")?;
+    ensure_test_response(status.as_u16(), &text)?;
+    Ok(started.elapsed().as_millis())
+}
+
+fn ensure_test_response(status: u16, text: &str) -> Result<()> {
+    if !(200..300).contains(&status) {
+        bail!("HTTP {status}：{}", error_message(text));
+    }
+    let value: Value = serde_json::from_str(text).context("解析 chat completion 响应失败")?;
+    if let Some(error) = value.get("error") {
+        bail!("{}", error_message(&error.to_string()));
+    }
+    if value
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_none_or(|choices| choices.is_empty())
+    {
+        bail!("响应中没有 choices");
+    }
+    Ok(())
+}
+
 fn parse_full_response(text: &str) -> Result<ChatResult> {
     let value: Value = serde_json::from_str(text).context("parsing chat completion")?;
     if let Some(error) = value.get("error") {
@@ -421,5 +481,23 @@ mod tests {
             error_message(r#"{"error":{"message":"bad key"}}"#),
             "bad key"
         );
+    }
+
+    #[test]
+    fn accepts_a_minimal_chat_completion_probe() {
+        let text = r#"{"choices":[{"message":{"role":"assistant","content":"p"},"finish_reason":"length"}]}"#;
+        assert!(ensure_test_response(200, text).is_ok());
+    }
+
+    #[test]
+    fn surfaces_http_and_json_errors_from_a_probe() {
+        let http = ensure_test_response(401, r#"{"error":{"message":"bad key"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(http.contains("401"));
+        assert!(http.contains("bad key"));
+        assert!(ensure_test_response(200, r#"{"error":{"message":"model missing"}}"#).is_err());
+        assert!(ensure_test_response(200, "{}").is_err());
+        assert!(ensure_test_response(200, "<html>").is_err());
     }
 }
