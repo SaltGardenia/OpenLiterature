@@ -1,4 +1,4 @@
-import { Fragment } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import siteCopy from './content/site-copy.json'
 import iconSvg from '../../assets/branding/icon.svg'
 import iconPng from '../../img/icon-256.png'
@@ -12,13 +12,49 @@ import Demo from './demo/DemoApp'
 import { useI18n } from './i18n.jsx'
 
 const REPO = 'https://github.com/SaltGardenia/OpenLiterature'
-const LATEST = `${REPO}/releases/latest`
+const RELEASE_DOWNLOAD = `${REPO}/releases/latest/download`
+const MAC_ARM64 = 'OpenLiterature-macos-arm64.dmg'
+const MAC_X64 = 'OpenLiterature-macos-x64.dmg'
 
 const downloadBadges = [
-  { src: badgeWindows, alt: 'Download for Windows' },
-  { src: badgeMacos, alt: 'Download for macOS' },
-  { src: badgeLinux, alt: 'Download for Linux' },
+  {
+    id: 'windows',
+    src: badgeWindows,
+    alt: 'Download for Windows',
+    file: 'OpenLiterature-windows-x64-setup.exe',
+  },
+  {
+    id: 'macos',
+    src: badgeMacos,
+    alt: 'Download for macOS',
+    file: MAC_ARM64,
+  },
+  {
+    id: 'linux',
+    src: badgeLinux,
+    alt: 'Download for Linux',
+    file: 'OpenLiterature-linux-x64.deb',
+  },
 ]
+
+function pickMacDownloadFile() {
+  try {
+    const canvas = document.createElement('canvas')
+    const gl = canvas.getContext('webgl')
+    const info = gl?.getExtension('WEBGL_debug_renderer_info')
+    const renderer = info
+      ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL))
+      : ''
+    if (/intel/i.test(renderer) && !/apple/i.test(renderer)) return MAC_X64
+  } catch {
+    // Privacy modes can hide WebGL details; Apple Silicon is the safer default.
+  }
+  return MAC_ARM64
+}
+
+function downloadHref(badge, macFile) {
+  return `${RELEASE_DOWNLOAD}/${badge.id === 'macos' ? macFile : badge.file}`
+}
 
 const metaBadges = [
   {
@@ -153,7 +189,7 @@ function SiteHeader() {
   )
 }
 
-function Hero() {
+function Hero({ onDownload, macFile }) {
   const { lang, t } = useI18n()
   const tagline = taglines[lang]
 
@@ -170,7 +206,7 @@ function Hero() {
 
       <div className="badge-row hero-downloads">
         {downloadBadges.map((badge) => (
-          <a key={badge.alt} href={LATEST} target="_blank" rel="noreferrer">
+          <a key={badge.id} href={downloadHref(badge, macFile)} onClick={onDownload}>
             <img src={badge.src} alt={badge.alt} height="28" />
           </a>
         ))}
@@ -272,7 +308,7 @@ function Scenes() {
   )
 }
 
-function Download() {
+function Download({ onDownload, macFile }) {
   const { t } = useI18n()
 
   return (
@@ -282,7 +318,7 @@ function Download() {
 
         <div className="badge-row download-badges">
           {downloadBadges.map((badge) => (
-            <a key={badge.alt} href={LATEST} target="_blank" rel="noreferrer">
+            <a key={badge.id} href={downloadHref(badge, macFile)} onClick={onDownload}>
               <img src={badge.src} alt={badge.alt} height="28" />
             </a>
           ))}
@@ -328,8 +364,103 @@ function Footer() {
   )
 }
 
+function StarPrompt({ open, onClose }) {
+  const { t } = useI18n()
+  const primaryRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return undefined
+    const previous = document.activeElement
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    primaryRef.current?.focus()
+
+    function onKeyDown(event) {
+      if (event.key === 'Escape') onClose()
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', onKeyDown)
+      if (previous instanceof HTMLElement) previous.focus()
+    }
+  }, [open, onClose])
+
+  if (!open) return null
+
+  return (
+    <div
+      className="star-prompt-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        className="star-prompt"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="star-prompt-title"
+      >
+        <button
+          type="button"
+          className="star-prompt-close"
+          aria-label={t('关闭', 'Close')}
+          onClick={onClose}
+        >
+          ×
+        </button>
+        <span className="star-prompt-mark" aria-hidden="true">
+          ★
+        </span>
+        <h2 id="star-prompt-title">
+          {t('给 OpenLiterature 点个 Star？', 'Star OpenLiterature on GitHub?')}
+        </h2>
+        <p>
+          {t(
+            '下载已开始。OpenLiterature 完全开源，如果它对你的研究有帮助，欢迎到 GitHub 为我们点一个 Star，让更多研究者发现它。',
+            'Your download has started. OpenLiterature is fully open source — if it helps your research, a star on GitHub helps more people find it.',
+          )}
+        </p>
+        <div className="star-prompt-actions">
+          <a
+            ref={primaryRef}
+            className="star-prompt-primary"
+            href={REPO}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <span aria-hidden="true">★</span>
+            {t('去 GitHub 点 Star', 'Star on GitHub')}
+          </a>
+          <button type="button" className="star-prompt-secondary" onClick={onClose}>
+            {t('下次再说', 'Not now')}
+          </button>
+        </div>
+        <span className="star-prompt-repo">SaltGardenia / OpenLiterature</span>
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
   const { t } = useI18n()
+  const [macFile] = useState(pickMacDownloadFile)
+  const [starPromptOpen, setStarPromptOpen] = useState(false)
+  const starTimer = useRef(null)
+  const closeStarPrompt = useCallback(() => setStarPromptOpen(false), [])
+
+  useEffect(
+    () => () => {
+      if (starTimer.current) clearTimeout(starTimer.current)
+    },
+    [],
+  )
+
+  const startDownload = useCallback(() => {
+    if (starTimer.current) clearTimeout(starTimer.current)
+    starTimer.current = setTimeout(() => setStarPromptOpen(true), 900)
+  }, [])
 
   return (
     <div className="site">
@@ -338,12 +469,13 @@ export default function App() {
       </a>
       <SiteHeader />
       <main>
-        <Hero />
+        <Hero onDownload={startDownload} macFile={macFile} />
         <Demo />
         <Scenes />
-        <Download />
+        <Download onDownload={startDownload} macFile={macFile} />
       </main>
       <Footer />
+      <StarPrompt open={starPromptOpen} onClose={closeStarPrompt} />
     </div>
   )
 }
