@@ -800,10 +800,10 @@ enum TopMenuAction {
 impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
-            Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
+            Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
-            Self::Templates => tr!("模板", "Templates"),
+            Self::Templates => tr!("笔记模板", "Note templates"),
             Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
@@ -9698,7 +9698,7 @@ impl OpenLiterature {
                 // Linux append minimize/maximize/close after this child, so the
                 // field naturally sits just left of the caption buttons there.
                 div()
-                    .w(px(410.))
+                    .w(px(320.))
                     .h(px(30.))
                     .mr(px(8.))
                     .on_children_prepainted({
@@ -10861,18 +10861,10 @@ impl OpenLiterature {
             .child(self.icon_button_with_tooltip(
                 "sidebar-sync",
                 "refresh",
-                tr!("同步书库", "Sync library"),
+                tr!("手动同步书库", "Sync library now"),
                 self.sync_busy,
                 cx,
-                |this, _, window, cx| {
-                    this.start_sync(true, cx);
-                    // A missing repository or token should lead somewhere
-                    // actionable instead of an invisible status message.
-                    if !this.sync_busy && this.sync_error.is_some() {
-                        this.settings_section = SettingsSection::Sync;
-                        this.open_settings(window, cx);
-                    }
-                },
+                |this, _, _, cx| this.start_sync(true, cx),
             ));
         header = header.child(actions);
 
