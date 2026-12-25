@@ -208,6 +208,13 @@ pub struct FullTranslateConfig {
     pub custom_prompt: String,
     /// One `source=target` pair per line.
     pub glossary: String,
+    /// CocoTranslate account-independent settings. The account session itself
+    /// lives in the machine-local secret store.
+    pub coco_target_lang: String,
+    pub coco_model: String,
+    /// `both`, `dual` or `mono`.
+    pub coco_output: String,
+    pub coco_auto_open: bool,
 }
 
 impl Default for FullTranslateConfig {
@@ -223,6 +230,10 @@ impl Default for FullTranslateConfig {
             auto_open: false,
             custom_prompt: String::new(),
             glossary: String::new(),
+            coco_target_lang: "zh-CN".into(),
+            coco_model: String::new(),
+            coco_output: "both".into(),
+            coco_auto_open: false,
         }
     }
 }
@@ -842,6 +853,31 @@ pub fn clear_sync_secret(identity: &str) -> Result<()> {
     clear_sync_token_at(&secrets_path(), identity)
 }
 
+const COCO_SESSION_KEY: &str = "coco/session";
+
+/// CocoTranslate access/refresh tokens. Like provider keys, they stay in the
+/// machine-local secret file and never enter the workspace.
+pub fn save_coco_session(session: &str) -> Result<()> {
+    let path = secrets_path();
+    let mut store = load_secret_store(&path)?;
+    store
+        .keys
+        .insert(COCO_SESSION_KEY.to_string(), session.to_string());
+    save_secret_store(&path, &store)
+}
+
+pub fn coco_session() -> Result<Option<String>> {
+    let store = load_secret_store(&secrets_path())?;
+    Ok(store.keys.get(COCO_SESSION_KEY).cloned())
+}
+
+pub fn clear_coco_session() -> Result<()> {
+    let path = secrets_path();
+    let mut store = load_secret_store(&path)?;
+    store.keys.remove(COCO_SESSION_KEY);
+    save_secret_store(&path, &store)
+}
+
 pub fn save_library_root(root: &Path) -> Result<()> {
     prepare_workspace(root)
 }
@@ -1030,6 +1066,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn older_workspace_configs_get_default_coco_settings() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        let full = value["full_translate"].as_object_mut().unwrap();
+        for key in [
+            "coco_target_lang",
+            "coco_model",
+            "coco_output",
+            "coco_auto_open",
+        ] {
+            full.remove(key);
+        }
+        let config: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(config.full_translate.coco_target_lang, "zh-CN");
+        assert!(config.full_translate.coco_model.is_empty());
+        assert_eq!(config.full_translate.coco_output, "both");
+        assert!(!config.full_translate.coco_auto_open);
     }
 
     fn provider_with_key(id: &str, api_key: &str) -> crate::agent::config::ProviderConfig {
