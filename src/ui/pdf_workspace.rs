@@ -12,13 +12,14 @@ use std::{
 
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, Entity, EventEmitter, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription, Task,
     Window, canvas, div, img, point, prelude::*, px, relative, rgb, rgba,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 
 use crate::{
-    data::model::Item,
+    config,
+    data::{model::Item, translate},
     i18n::tr,
     pdf::{self, Annotation, AnnotationKind, AnnotationRect, AnnotationStyle, TextWord},
     pdf_ocr, theme, ui,
@@ -52,6 +53,8 @@ pub enum PdfEvent {
         title: String,
         path: PathBuf,
     },
+    /// The reader needs a translation service before it can translate.
+    OpenTranslateSettings,
 }
 
 impl EventEmitter<PdfEvent> for PdfWorkspace {}
@@ -223,6 +226,22 @@ struct SelectedText {
     text: String,
 }
 
+#[derive(Clone, Debug)]
+enum TranslationStatus {
+    Loading,
+    Ready(String),
+    Failed { message: String, needs_setup: bool },
+}
+
+struct SelectionTranslation {
+    page: usize,
+    source: String,
+    target: String,
+    engine: String,
+    show_original: bool,
+    status: TranslationStatus,
+}
+
 pub struct PdfWorkspace {
     item_title: String,
     folder: PathBuf,
@@ -244,6 +263,8 @@ pub struct PdfWorkspace {
     /// Last selection offered to the agent composer, so drag updates only
     /// notify the app when the text actually changes.
     published_selection: Option<String>,
+    translation: Option<SelectionTranslation>,
+    translation_task: Option<Task<()>>,
     selected_annotation: Option<u64>,
     selection_annotation_mode: AnnotationKind,
     annotations_open: bool,
@@ -329,6 +350,8 @@ impl PdfWorkspace {
             selected_text: None,
             selection_finished: false,
             published_selection: None,
+            translation: None,
+            translation_task: None,
             selected_annotation: None,
             selection_annotation_mode: AnnotationKind::Highlight,
             annotations_open: false,
@@ -494,6 +517,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.clear_translation();
         self.publish_selection(cx);
         if self.mode == ReadMode::Page {
             self.enqueue_page(self.page);
@@ -513,6 +537,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.clear_translation();
         self.publish_selection(cx);
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         if mode == ReadMode::Scroll {
@@ -533,6 +558,7 @@ impl PdfWorkspace {
         self.selection = None;
         self.selected_text = None;
         self.selection_finished = false;
+        self.clear_translation();
         self.publish_selection(cx);
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         self.enqueue_page(page);
@@ -583,6 +609,7 @@ impl PdfWorkspace {
             return;
         }
         self.deselect_annotation(cx);
+        self.clear_translation();
         let Some(view) = self.pages.get(page) else {
             return;
         };
@@ -665,6 +692,7 @@ impl PdfWorkspace {
             Tool::Note | Tool::Eraser => {}
         }
         self.publish_selection(cx);
+        self.maybe_auto_translate(cx);
         cx.notify();
     }
 
@@ -1006,6 +1034,110 @@ impl PdfWorkspace {
             });
         })
         .detach();
+    }
+
+    fn clear_translation(&mut self) {
+        self.translation = None;
+        self.translation_task = None;
+    }
+
+    fn copy_translation(&mut self, cx: &mut Context<Self>) {
+        let Some(translation) = self.translation.as_ref() else {
+            return;
+        };
+        let TranslationStatus::Ready(text) = &translation.status else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.notice = Some(tr!("已复制译文", "Copied translation").to_string());
+        cx.notify();
+    }
+
+    fn translate_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_text.as_ref() else {
+            return;
+        };
+        let source = selected
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if source.is_empty() {
+            return;
+        }
+        let Some(page) = self.selection.map(|selection| selection.page) else {
+            return;
+        };
+        let settings = config::load().translate;
+        if let Err(error) = translate::validate(&settings) {
+            self.notice = Some(format!("{error:#}"));
+            self.clear_translation();
+            cx.emit(PdfEvent::OpenTranslateSettings);
+            cx.notify();
+            return;
+        }
+        self.notice = None;
+        let target = settings.target_lang.clone();
+        let engine = translate::engine_label(&settings);
+        self.translation = Some(SelectionTranslation {
+            page,
+            source: source.clone(),
+            target: target.clone(),
+            engine,
+            show_original: settings.show_original,
+            status: TranslationStatus::Loading,
+        });
+        cx.notify();
+        self.translation_task = Some(cx.spawn(async move |this, cx| {
+            let text = source.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { translate::translate(&settings, &text) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let matches = this
+                    .translation
+                    .as_ref()
+                    .is_some_and(|translation| translation.source == source);
+                if !matches {
+                    return;
+                }
+                if let Some(translation) = this.translation.as_mut() {
+                    translation.status = match result {
+                        Ok(text) => TranslationStatus::Ready(text),
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            let needs_setup = message.contains("尚未选择")
+                                || message.contains("不存在")
+                                || message.contains("停用")
+                                || message.contains("已不在")
+                                || message.contains("No translation service")
+                                || message.contains("no longer")
+                                || message.contains("API Key")
+                                || message.contains("401");
+                            TranslationStatus::Failed {
+                                message,
+                                needs_setup,
+                            }
+                        }
+                    };
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn maybe_auto_translate(&mut self, cx: &mut Context<Self>) {
+        if self.translation.is_some() {
+            return;
+        }
+        let settings = config::load().translate;
+        if settings.auto_translate {
+            self.translate_selection(cx);
+        }
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
@@ -1930,6 +2062,59 @@ impl PdfWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let layer = div().absolute().top_0().left_0();
+        if let Some(translation) = self
+            .translation
+            .as_ref()
+            .filter(|translation| translation.page == index)
+            && let Some(selection) = self.selection.filter(|selection| selection.page == index)
+            && let Some(view) = self.pages.get(index)
+        {
+            let (start, end) = selection_range(selection);
+            let rects = selection_rects(&view.chars, start, end);
+            if let Some(first) = rects.first() {
+                let mut left = first.x;
+                let mut top = first.y;
+                let mut right = first.x + first.w;
+                let mut bottom = first.y + first.h;
+                for rect in rects.iter().skip(1) {
+                    left = left.min(rect.x);
+                    top = top.min(rect.y);
+                    right = right.max(rect.x + rect.w);
+                    bottom = bottom.max(rect.y + rect.h);
+                }
+                let popup_width = 430.0;
+                let popup_height = if translation.show_original {
+                    318.0
+                } else {
+                    276.0
+                };
+                let center_x = (left + right) / 2.0 * width;
+                let popup_left =
+                    (center_x - popup_width / 2.0).clamp(4.0, (width - popup_width - 4.0).max(4.0));
+                let page_top = self
+                    .page_bounds
+                    .borrow()
+                    .get(&index)
+                    .map(|bounds| bounds.y)
+                    .unwrap_or(0.0);
+                let popup_top = self.popup_top(
+                    page_top,
+                    height,
+                    top * height,
+                    bottom * height,
+                    popup_height,
+                );
+                return layer
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(popup_left))
+                            .top(px(popup_top))
+                            .child(self.translation_popup(translation, cx)),
+                    )
+                    .into_any_element();
+            }
+        }
         if let Some(annotation) = self
             .selected_annotation
             .and_then(|id| self.annotations.iter().find(|item| item.id == id))
@@ -2182,6 +2367,34 @@ impl PdfWorkspace {
                     .child(div().flex_1())
                     .child(
                         div()
+                            .id("pdf-selection-translate")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgba((theme::colors().accent << 8) | 0x22))
+                            .hover(|style| style.opacity(0.9))
+                            .tooltip(ui::tooltip(tr!(
+                                "翻译选中文字",
+                                "Translate the selected text"
+                            )))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.translate_selection(cx);
+                            }))
+                            .child(ui::icon("globe", 10., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(tr!("翻译", "Translate")),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("pdf-selection-ask-ai")
                             .h(px(24.))
                             .px(px(8.))
@@ -2230,6 +2443,236 @@ impl PdfWorkspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn translation_popup(
+        &self,
+        translation: &SelectionTranslation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = translate::target_label(&translation.target);
+        let mut panel = div()
+            .w(px(430.))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseUpEvent, _, cx| cx.stop_propagation()),
+            )
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("globe", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("划词翻译", "Selection translation")),
+                    )
+                    .child(ui::chip(&translation.engine, theme::colors().accent))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pdf-translation-close")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_translation();
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            );
+        if translation.show_original {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::colors().panel))
+                    .px(px(7.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(7.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("原文", "SOURCE")),
+                    )
+                    .child(
+                        div()
+                            .max_h(px(50.))
+                            .overflow_hidden()
+                            .text_size(px(8.5))
+                            .line_height(px(13.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(translation.source.clone()),
+                    ),
+            );
+        }
+        panel = panel.child(match &translation.status {
+            TranslationStatus::Loading => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(4.))
+                .bg(rgb(theme::colors().panel))
+                .px(px(8.))
+                .py(px(8.))
+                .child(ui::icon("clock", 10., theme::colors().accent))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(tr!("正在翻译…", "Translating…")),
+                )
+                .into_any_element(),
+            TranslationStatus::Ready(text) => div()
+                .id("pdf-translation-result")
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .rounded(px(4.))
+                .bg(rgb(theme::colors().panel))
+                .px(px(8.))
+                .py(px(6.))
+                .text_size(px(10.))
+                .line_height(px(15.))
+                .text_color(rgb(theme::colors().text))
+                .child(text.clone())
+                .into_any_element(),
+            TranslationStatus::Failed {
+                message,
+                needs_setup,
+            } => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p(px(8.))
+                .rounded(px(4.))
+                .bg(rgb(theme::colors().warning_bg))
+                .border_1()
+                .border_color(rgb(theme::colors().warning_border))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(ui::icon("info", 10., theme::colors().orange))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .line_height(px(13.))
+                                .text_color(rgb(theme::colors().text))
+                                .child(message.clone()),
+                        ),
+                )
+                .when(*needs_setup, |style| {
+                    style.child(
+                        div().flex().justify_end().child(
+                            div()
+                                .id("pdf-translation-open-settings")
+                                .h(px(22.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(rgb(theme::colors().selection))
+                                .border_1()
+                                .border_color(rgb(theme::colors().accent))
+                                .cursor_pointer()
+                                .hover(|style| style.opacity(0.9))
+                                .on_click(cx.listener(|_, _, _, _cx| {
+                                    _cx.emit(PdfEvent::OpenTranslateSettings)
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(rgb(theme::colors().accent))
+                                        .child(tr!("打开翻译设置", "Open translation settings")),
+                                ),
+                        ),
+                    )
+                })
+                .into_any_element(),
+        });
+        let ready = matches!(translation.status, TranslationStatus::Ready(_));
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(8.))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(target),
+                )
+                .child(div().flex_1())
+                .when(ready, |style| {
+                    style.child(
+                        div()
+                            .id("pdf-translation-copy")
+                            .h(px(22.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_translation(cx)))
+                            .child(ui::icon("copy", 9., theme::colors().muted))
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("复制", "Copy")),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("pdf-translation-retry")
+                        .h(px(22.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.translate_selection(cx)))
+                        .child(ui::icon("refresh", 9., theme::colors().muted))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(tr!("重试", "Retry")),
+                        ),
+                ),
+        );
+        panel.into_any_element()
     }
 
     fn annotation_popup(&self, cx: &mut Context<Self>) -> AnyElement {

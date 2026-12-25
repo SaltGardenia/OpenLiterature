@@ -766,7 +766,9 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .when_some(self.on_submit.clone(), |element, callback| {
                 element.capture_key_down(move |event, window, cx| {
-                    if event.keystroke.key == "enter" {
+                    // macOS reports this key as "return"; accept both names so
+                    // Enter submits consistently with synthetic and native input.
+                    if matches!(event.keystroke.key.as_str(), "enter" | "return") {
                         callback(window, cx);
                         cx.stop_propagation();
                     }

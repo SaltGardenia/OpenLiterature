@@ -55,18 +55,42 @@ impl Default for UiConfig {
 #[serde(default)]
 pub struct SyncConfig {
     pub enabled: bool,
+    /// `git`, `webdav` or `s3`. Empty legacy configs mean Git.
+    pub backend: String,
     /// HTTPS clone URL. Never contains a token.
     pub repository: String,
     /// Automatic sync interval while the app is open.
     pub interval_minutes: u32,
+    /// WebDAV collection URL, for example `https://dav.example.com/library/`.
+    pub webdav_url: String,
+    pub webdav_username: String,
+    /// S3-compatible endpoint, for example `https://s3.us-east-1.amazonaws.com`.
+    pub s3_endpoint: String,
+    pub s3_region: String,
+    pub s3_bucket: String,
+    /// Optional key prefix inside the bucket, shared by several libraries.
+    pub s3_prefix: String,
+    pub s3_access_key: String,
+    /// Path-style requests (`endpoint/bucket/key`) for R2 / MinIO / most
+    /// gateways. Disable for virtual-hosted bucket domains.
+    pub s3_path_style: bool,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: "git".into(),
             repository: String::new(),
             interval_minutes: 15,
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            s3_endpoint: String::new(),
+            s3_region: "us-east-1".into(),
+            s3_bucket: String::new(),
+            s3_prefix: String::new(),
+            s3_access_key: String::new(),
+            s3_path_style: true,
         }
     }
 }
@@ -84,6 +108,122 @@ pub struct ShortcutConfig {
 impl ShortcutConfig {
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+    }
+}
+
+/// Better BibTeX-style export preferences. These live in the workspace config
+/// so every library keeps its own citation-key formula and auto-export target.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BibtexConfig {
+    pub formula: String,
+    pub lowercase_keys: bool,
+    pub biblatex: bool,
+    pub escape_latex: bool,
+    pub include_abstract: bool,
+    pub include_notes: bool,
+    pub include_files: bool,
+    pub include_tags: bool,
+    /// File name inside `<library>/exports`.
+    pub filename: String,
+    /// Rewrite the export whenever the library changes.
+    pub auto_update: bool,
+    /// Scope of the auto-export, e.g. `all` or `collection:12`.
+    pub auto_scope: String,
+}
+
+impl Default for BibtexConfig {
+    fn default() -> Self {
+        Self {
+            formula: "auth.lower + shorttitle(3, 3) + year".into(),
+            lowercase_keys: true,
+            biblatex: false,
+            escape_latex: true,
+            include_abstract: false,
+            include_notes: false,
+            include_files: false,
+            include_tags: true,
+            filename: "library.bib".into(),
+            auto_update: false,
+            auto_scope: "all".into(),
+        }
+    }
+}
+
+/// PDF selection translation preferences. The service is deliberately empty by
+/// default: the page lists every configured agent model but never borrows the
+/// agent's active route until the user explicitly picks one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    /// Empty, `agent` or `google`.
+    pub service: String,
+    /// Explicit agent provider/model. Both stay empty until the user chooses.
+    pub provider_id: String,
+    pub model: String,
+    /// BCP-47-ish target code such as `zh-CN`.
+    pub target_lang: String,
+    /// Translate as soon as a selection is released.
+    pub auto_translate: bool,
+    /// Show the selected source text above the translation.
+    pub show_original: bool,
+    /// Extra instruction for the agent prompt.
+    pub custom_prompt: String,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            service: String::new(),
+            provider_id: String::new(),
+            model: String::new(),
+            target_lang: "zh-CN".into(),
+            auto_translate: false,
+            show_original: true,
+            custom_prompt: String::new(),
+        }
+    }
+}
+
+/// Whole-document PDF translation preferences. The service is independent from
+/// selection translation and is also empty until the user explicitly chooses a
+/// provider/model or the free Google endpoint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FullTranslateConfig {
+    /// Empty, `agent` or `google`.
+    pub service: String,
+    pub provider_id: String,
+    pub model: String,
+    pub target_lang: String,
+    /// `side` (original and translation side by side) or `alternate`
+    /// (original page followed by translated page).
+    pub layout: String,
+    /// `both`, `bilingual` or `mono`.
+    pub output: String,
+    /// Keep reference pages in the original language.
+    pub skip_references: bool,
+    /// Open the bilingual result after a successful run.
+    pub auto_open: bool,
+    pub custom_prompt: String,
+    /// One `source=target` pair per line.
+    pub glossary: String,
+}
+
+impl Default for FullTranslateConfig {
+    fn default() -> Self {
+        Self {
+            service: String::new(),
+            provider_id: String::new(),
+            model: String::new(),
+            target_lang: "zh-CN".into(),
+            layout: "side".into(),
+            output: "both".into(),
+            skip_references: true,
+            auto_open: false,
+            custom_prompt: String::new(),
+            glossary: String::new(),
+        }
     }
 }
 
@@ -108,6 +248,9 @@ pub struct Config {
     pub default_note_template: String,
     #[serde(default, skip_serializing_if = "ShortcutConfig::is_empty")]
     pub shortcuts: ShortcutConfig,
+    pub bibtex: BibtexConfig,
+    pub translate: TranslateConfig,
+    pub full_translate: FullTranslateConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -199,6 +342,12 @@ pub fn workspace_config_path(root: &Path) -> PathBuf {
 
 pub fn workspace_conversations_path(root: &Path) -> PathBuf {
     workspace_config_dir(root).join(CONVERSATIONS_FILE)
+}
+
+/// Scheduled automations and their run history live with the workspace so a
+/// synced library carries its plans to another machine.
+pub fn workspace_automations_path(root: &Path) -> PathBuf {
+    workspace_config_dir(root).join("automations.json")
 }
 
 /// `config_path` resolves against the active workspace. Before a workspace has
@@ -640,54 +789,57 @@ pub fn save_sync(sync: &SyncConfig) -> Result<()> {
     save(&config)
 }
 
-fn set_sync_token_at(path: &Path, repository: &str, token: &str) -> Result<()> {
-    let repository = repository.trim();
-    if repository.is_empty() {
-        return Err(anyhow::anyhow!("选择同步仓库后才能保存 token"));
+fn set_sync_token_at(path: &Path, identity: &str, secret: &str) -> Result<()> {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        return Err(anyhow::anyhow!("选择同步目标后才能保存凭据"));
     }
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(anyhow::anyhow!("token 不能为空"));
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err(anyhow::anyhow!("同步凭据不能为空"));
     }
     let mut store = load_secret_store(path)?;
     store
         .sync_tokens
-        .insert(repository.to_string(), token.to_string());
+        .insert(identity.to_string(), secret.to_string());
     if store.version == 0 {
         store.version = 1;
     }
     save_secret_store(path, &store)
 }
 
-fn get_sync_token_at(path: &Path, repository: &str) -> Result<Option<String>> {
-    let repository = repository.trim();
-    if repository.is_empty() {
+fn get_sync_token_at(path: &Path, identity: &str) -> Result<Option<String>> {
+    let identity = identity.trim();
+    if identity.is_empty() {
         return Ok(None);
     }
     let store = load_secret_store(path)?;
-    Ok(store.sync_tokens.get(repository).cloned())
+    Ok(store.sync_tokens.get(identity).cloned())
 }
 
-fn clear_sync_token_at(path: &Path, repository: &str) -> Result<()> {
+fn clear_sync_token_at(path: &Path, identity: &str) -> Result<()> {
     let mut store = load_secret_store(path)?;
-    store.sync_tokens.remove(repository.trim());
+    store.sync_tokens.remove(identity.trim());
     save_secret_store(path, &store)
 }
 
-pub fn save_sync_token(repository: &str, token: &str) -> Result<()> {
-    set_sync_token_at(&secrets_path(), repository, token)
+/// Machine-local secret for a sync target. Git uses its repository URL as the
+/// key; WebDAV and S3 use a backend-specific identity. Secrets never enter the
+/// workspace config or the synced library.
+pub fn save_sync_secret(identity: &str, secret: &str) -> Result<()> {
+    set_sync_token_at(&secrets_path(), identity, secret)
 }
 
-pub fn sync_token(repository: &str) -> Result<Option<String>> {
-    get_sync_token_at(&secrets_path(), repository)
+pub fn sync_secret(identity: &str) -> Result<Option<String>> {
+    get_sync_token_at(&secrets_path(), identity)
 }
 
-pub fn has_sync_token(repository: &str) -> bool {
-    sync_token(repository).ok().flatten().is_some()
+pub fn has_sync_secret(identity: &str) -> bool {
+    sync_secret(identity).ok().flatten().is_some()
 }
 
-pub fn clear_sync_token(repository: &str) -> Result<()> {
-    clear_sync_token_at(&secrets_path(), repository)
+pub fn clear_sync_secret(identity: &str) -> Result<()> {
+    clear_sync_token_at(&secrets_path(), identity)
 }
 
 pub fn save_library_root(root: &Path) -> Result<()> {
@@ -741,6 +893,24 @@ pub fn save_default_note_template(root: &Path, template: Option<&str>) -> Result
 pub fn save_shortcuts(shortcuts: &ShortcutConfig) -> Result<()> {
     let mut config = load();
     config.shortcuts = shortcuts.clone();
+    save(&config)
+}
+
+pub fn save_bibtex(bibtex: &BibtexConfig) -> Result<()> {
+    let mut config = load();
+    config.bibtex = bibtex.clone();
+    save(&config)
+}
+
+pub fn save_translate(translate: &TranslateConfig) -> Result<()> {
+    let mut config = load();
+    config.translate = translate.clone();
+    save(&config)
+}
+
+pub fn save_full_translate(translate: &FullTranslateConfig) -> Result<()> {
+    let mut config = load();
+    config.full_translate = translate.clone();
     save(&config)
 }
 
@@ -953,6 +1123,7 @@ mod tests {
                 enabled: true,
                 repository: repository.to_string(),
                 interval_minutes: 5,
+                ..Default::default()
             },
             ..Default::default()
         };

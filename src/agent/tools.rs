@@ -28,6 +28,7 @@ use crate::{
 
 use super::{TodoItem, TodoStatus};
 
+mod cron;
 mod files;
 mod general;
 mod import_tools;
@@ -35,7 +36,6 @@ mod library;
 mod mcp;
 mod office;
 mod pdf;
-mod schedule;
 mod skills;
 mod web;
 mod workspace_page;
@@ -104,6 +104,24 @@ impl ToolOutcome {
             summary: format!("权限拒绝 · {}", tool_label(name)),
             ..Self::default()
         }
+    }
+}
+
+/// Runtime identity passed to tools that need to know which conversation or
+/// scheduled automation triggered them. The model never supplies these values.
+#[derive(Clone, Debug, Default)]
+pub struct ToolSession {
+    pub conversation_id: Option<String>,
+    pub automation_id: Option<String>,
+    pub model_selection: Option<super::automation::ModelSelection>,
+    pub permission: super::permissions::PermissionMode,
+}
+
+impl ToolSession {
+    pub fn in_automation_turn(&self) -> bool {
+        self.automation_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
     }
 }
 
@@ -359,7 +377,7 @@ fn static_specs() -> Vec<Value> {
     specs.extend(files::specs());
     specs.extend(general::specs());
     specs.extend(skills::specs());
-    specs.extend(schedule::specs());
+    specs.extend(cron::specs());
     specs.extend(office::specs());
     specs.extend(mcp::specs());
     specs
@@ -500,12 +518,11 @@ const TOOL_GROUPS: &[ToolGroupDefinition] = &[
     ToolGroupDefinition {
         key: "schedule",
         tools: &[
-            "schedule_create",
-            "schedule_list",
-            "schedule_view",
-            "schedule_edit",
-            "schedule_update",
-            "schedule_delete",
+            "CronCreate",
+            "CronList",
+            "CronUpdate",
+            "CronDelete",
+            "CronPauseSelf",
         ],
     },
     ToolGroupDefinition {
@@ -584,7 +601,11 @@ pub fn specs_for(loaded_groups: &[String]) -> Vec<Value> {
     for key in loaded_groups {
         if let Some(group) = TOOL_GROUPS.iter().find(|group| group.key == key) {
             for spec in &all {
-                if spec_name(spec).is_some_and(|name| group.tools.contains(&name)) {
+                if spec_name(spec).is_some_and(|name| {
+                    // CronPauseSelf only exists inside an automation turn; it
+                    // is appended explicitly by specs_for_automation_run.
+                    name != "CronPauseSelf" && group.tools.contains(&name)
+                }) {
                     specs.push(spec.clone());
                 }
             }
@@ -593,6 +614,28 @@ pub fn specs_for(loaded_groups: &[String]) -> Vec<Value> {
                 if candidate == server {
                     specs.push(spec.clone());
                 }
+            }
+        }
+    }
+    specs
+}
+
+/// Tool list used while a scheduled automation is executing. ZCode hides all
+/// automation mutation tools from such turns and leaves only read-only listing
+/// plus `CronPauseSelf`, which targets the automation that triggered the run.
+pub fn specs_for_automation_run(loaded_groups: &[String]) -> Vec<Value> {
+    let mut specs = specs_for(loaded_groups);
+    specs.retain(|spec| {
+        !spec_name(spec)
+            .is_some_and(|name| matches!(name, "CronCreate" | "CronUpdate" | "CronDelete"))
+    });
+    for name in ["CronList", "CronPauseSelf"] {
+        if !specs.iter().any(|spec| spec_name(spec) == Some(name)) {
+            if let Some(spec) = static_specs()
+                .into_iter()
+                .find(|spec| spec_name(spec) == Some(name))
+            {
+                specs.push(spec);
             }
         }
     }
@@ -693,7 +736,7 @@ pub fn group_tool_names(group: &str) -> Vec<String> {
         return definition
             .tools
             .iter()
-            .filter(|name| available.contains(**name))
+            .filter(|name| **name != "CronPauseSelf" && available.contains(**name))
             .map(|name| (*name).to_string())
             .collect();
     }
@@ -832,10 +875,30 @@ pub fn execute(
     cancel: &AtomicBool,
     permission: super::permissions::PermissionMode,
 ) -> ToolOutcome {
+    execute_with_session(
+        root,
+        selected,
+        name,
+        args,
+        cancel,
+        permission,
+        &ToolSession::default(),
+    )
+}
+
+pub fn execute_with_session(
+    root: &Path,
+    selected: Option<i64>,
+    name: &str,
+    args: &Value,
+    cancel: &AtomicBool,
+    permission: super::permissions::PermissionMode,
+    session: &ToolSession,
+) -> ToolOutcome {
     if !permission.allows(name) {
         return ToolOutcome::permission_denied(name, permission);
     }
-    match run(root, selected, name, args, cancel) {
+    match run(root, selected, name, args, cancel, session) {
         Ok(outcome) => outcome,
         Err(error) if format!("{error:#}") == super::llm::CANCELLED => ToolOutcome {
             content: json!({"ok": false, "cancelled": true}).to_string(),
@@ -853,6 +916,7 @@ fn run(
     name: &str,
     args: &Value,
     cancel: &AtomicBool,
+    session: &ToolSession,
 ) -> Result<ToolOutcome> {
     match name {
         "load_tools" => bail!("load_tools 只能在 Agent 会话内使用"),
@@ -876,7 +940,7 @@ fn run(
                 files::execute(root, selected, name, args),
                 general::execute(root, name, args, cancel),
                 skills::execute(root, selected, name, args),
-                schedule::execute(root, selected, name, args),
+                cron::execute(root, selected, name, args, session),
                 office::execute(root, selected, name, args),
                 mcp::execute(root, selected, name, args),
             ];
@@ -914,7 +978,7 @@ fn web_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
-        .proxy(crate::net::proxy_from_env())
+        .proxy(crate::net::agent_proxy())
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)
@@ -2470,12 +2534,11 @@ pub fn tool_label(name: &str) -> String {
         "skill" => "加载 skill",
         "skill_list" => "查看 skills",
         "skill_read" => "读取 skill",
-        "schedule_create" => "创建定时任务",
-        "schedule_list" => "查看定时任务",
-        "schedule_view" => "查看定时任务",
-        "schedule_edit" => "编辑定时任务",
-        "schedule_update" => "更新定时任务",
-        "schedule_delete" => "删除定时任务",
+        "CronCreate" => "创建定时任务",
+        "CronList" => "查看定时任务",
+        "CronUpdate" => "更新定时任务",
+        "CronDelete" => "删除定时任务",
+        "CronPauseSelf" => "暂停定时任务",
         "export_xlsx" => "导出 Excel",
         "export_pptx" => "导出 PPT",
         "load_tools" => "加载工具组",
@@ -2553,7 +2616,7 @@ pub fn system_prompt(
 9. 写笔记用 note_write，默认 append 到 notes.md；总结建议包含：一句话结论、研究问题、方法、关键结果、局限、与库内其他工作的关系（相关处用 [[笔记标题]] 双链）。用用户使用的语言，默认中文。
 10. 体检用 library_stats 和 library_duplicates；合并重复用 library_merge（必须 confirm=true），不要直接删除。
 11. 导出用 library_export；需要 Excel/PPT 时用 export_xlsx/export_pptx。
-12. 持续监控用 schedule_create，写清每次要执行的完整 prompt；任务只在应用打开时运行。
+12. 定时任务用 CronCreate 创建：相对时间（“3 分钟后”“8分钟后”“2 小时后”）必须用 delayMinutes，不要自己换算 cron；每个“每 N 分钟/小时/天/周/月/年”都要同时传 intervalUnit 与 interval（1-200），cron 只作合法兼容展示；绝对墙钟时间才用五段 cron。一次性提醒 recurring=false；固定次数用 recurring=false + maxRuns；无限循环省略 maxRuns。写清每次要执行的完整 prompt，并让定时执行轮直接完成工作，不要让它再创建任务。任务只在应用打开时运行；执行轮只能调用 CronPauseSelf 暂停自己。
 13. 最后用 library_list 或工具结果核对数量与重复项，报告完成了什么、哪些条目缺 PDF/字段、下一步建议。
 
 约束与边界：

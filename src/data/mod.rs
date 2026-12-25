@@ -1,8 +1,12 @@
+pub mod bibtex;
+pub mod citations;
 pub mod formats;
 pub mod import;
 pub mod library_db;
 pub mod meta;
 pub mod model;
+pub mod translate;
+pub mod trash;
 pub mod zotero;
 
 use std::path::Path;

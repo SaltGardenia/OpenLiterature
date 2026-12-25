@@ -81,8 +81,7 @@ const TOOL_ACCESS: &[(&str, ToolAccess)] = &[
     ("skill", ToolAccess::Read),
     ("skill_list", ToolAccess::Read),
     ("skill_read", ToolAccess::Read),
-    ("schedule_list", ToolAccess::Read),
-    ("schedule_view", ToolAccess::Read),
+    ("CronList", ToolAccess::Read),
     ("mcp_list", ToolAccess::Read),
     ("list_mcp_resources", ToolAccess::Read),
     ("list_mcp_resource_templates", ToolAccess::Read),
@@ -133,10 +132,12 @@ const TOOL_ACCESS: &[(&str, ToolAccess)] = &[
     ("export_xlsx", ToolAccess::Workspace),
     ("export_pptx", ToolAccess::Workspace),
     ("bibtex_transform", ToolAccess::Workspace),
-    ("schedule_create", ToolAccess::Workspace),
-    ("schedule_edit", ToolAccess::Workspace),
-    ("schedule_update", ToolAccess::Workspace),
-    ("schedule_delete", ToolAccess::Workspace),
+    ("CronCreate", ToolAccess::Workspace),
+    ("CronUpdate", ToolAccess::Workspace),
+    ("CronDelete", ToolAccess::Workspace),
+    // Pausing the automation that triggered this run must remain available even
+    // when the task's own mode is read-only; it is the documented stop path.
+    ("CronPauseSelf", ToolAccess::Read),
     ("workspace_page_act", ToolAccess::Workspace),
     // Unconfined process effects.
     ("bash", ToolAccess::System),
