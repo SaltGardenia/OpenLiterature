@@ -56,6 +56,8 @@ pub fn is_source_pdf(path: &Path) -> bool {
     lower.ends_with(".pdf")
         && !lower.starts_with(OUTPUT_PREFIX_LOWER)
         && !lower.ends_with("_dual.pdf")
+        && !lower.ends_with("-dual.pdf")
+        && !lower.ends_with("-mono.pdf")
         && !name.starts_with(crate::pdf_full_translate::OUTPUT_PREFIX)
         && !lower.ends_with("(双语对照).pdf")
         && !lower.ends_with("(纯译文).pdf")
@@ -744,6 +746,8 @@ mod tests {
         assert!(!is_source_pdf(Path::new("PDFTranslator.org_paper.pdf")));
         assert!(!is_source_pdf(Path::new("notes.md")));
         assert!(!is_source_pdf(Path::new("paper_en_zh-CN_dual.pdf")));
+        assert!(!is_source_pdf(Path::new("paper-dual.pdf")));
+        assert!(!is_source_pdf(Path::new("paper-mono.pdf")));
     }
 
     #[test]

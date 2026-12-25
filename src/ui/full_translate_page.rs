@@ -6,17 +6,25 @@
 //! to the source paper.
 
 use gpui::{
-    AnyElement, Context, Div, Entity, EventEmitter, Render, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, Entity, EventEmitter, IntoElement, Render, Window, div, prelude::*,
+    px, rgb,
 };
 
 use crate::{
     agent::config::{AgentConfig, ProviderConfig},
+    coco_translate,
     config::{self, FullTranslateConfig},
     data::translate::{self, TARGET_LANGUAGES, TargetLanguage},
     i18n::tr,
     theme,
     ui::{self, text_input::TextInput},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullTranslateSection {
+    Youya,
+    Coco,
+}
 
 #[derive(Clone, Debug)]
 pub enum FullTranslatePageEvent {
@@ -29,12 +37,27 @@ enum FullToggle {
     AutoOpen,
 }
 
+struct CocoRefresh {
+    signed_in: bool,
+    plans: Option<coco_translate::Plans>,
+    account: Option<coco_translate::Account>,
+    error: Option<String>,
+}
+
 pub struct FullTranslatePage {
     config: FullTranslateConfig,
     agent: AgentConfig,
     prompt_input: Entity<TextInput>,
     glossary_input: Entity<TextInput>,
     notice: Option<(bool, String)>,
+    section: FullTranslateSection,
+    coco_signed_in: bool,
+    coco_account: Option<coco_translate::Account>,
+    coco_plans: Option<coco_translate::Plans>,
+    coco_busy: bool,
+    coco_login_pending: bool,
+    coco_message: Option<(bool, String)>,
+    coco_task: Option<gpui::Task<()>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -45,7 +68,7 @@ impl FullTranslatePage {
         let prompt_input = cx.new(|cx| {
             TextInput::new(
                 tr!(
-                    "可选：补充全篇翻译要求，留空使用内置学术规范",
+                    "可选：补充全文翻译要求，留空使用内置学术规范",
                     "Optional whole-paper instruction; leave empty for the built-in academic rules"
                 ),
                 cx,
@@ -80,14 +103,24 @@ impl FullTranslatePage {
                 cx.notify();
             }
         });
-        Self {
+        let mut page = Self {
             config,
             agent,
             prompt_input,
             glossary_input,
             notice: None,
+            section: FullTranslateSection::Youya,
+            coco_signed_in: false,
+            coco_account: None,
+            coco_plans: None,
+            coco_busy: false,
+            coco_login_pending: false,
+            coco_message: None,
+            coco_task: None,
             _subscriptions: vec![prompt_subscription, glossary_subscription],
-        }
+        };
+        page.refresh_coco(cx);
+        page
     }
 
     pub fn refresh_agent(&mut self, cx: &mut Context<Self>) {
@@ -95,8 +128,310 @@ impl FullTranslatePage {
         cx.notify();
     }
 
+    pub fn show_youya(&mut self, cx: &mut Context<Self>) {
+        self.set_section(FullTranslateSection::Youya, cx);
+    }
+
+    pub fn show_coco(&mut self, cx: &mut Context<Self>) {
+        self.set_section(FullTranslateSection::Coco, cx);
+    }
+
     fn persist(&self) {
         let _ = config::save_full_translate(&self.config);
+    }
+
+    fn set_section(&mut self, section: FullTranslateSection, cx: &mut Context<Self>) {
+        if self.section == section {
+            return;
+        }
+        self.section = section;
+        cx.notify();
+    }
+
+    fn refresh_coco(&mut self, cx: &mut Context<Self>) {
+        if self.coco_busy {
+            return;
+        }
+        self.coco_busy = true;
+        self.coco_message = None;
+        cx.notify();
+        self.coco_task = Some(cx.spawn(async move |this, cx| {
+            let refresh = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut error = None;
+                    let mut signed_in = false;
+                    let mut account = None;
+                    let mut client = match coco_translate::Client::from_stored() {
+                        Ok(client) => client,
+                        Err(failure) => {
+                            error = Some(format!("{failure:#}"));
+                            None
+                        }
+                    };
+                    if client.is_some() {
+                        signed_in = true;
+                    }
+                    let plans = match coco_translate::Client::public().fetch_plans() {
+                        Ok(plans) => Some(plans),
+                        Err(failure) => {
+                            if error.is_none() {
+                                error = Some(format!("{failure:#}"));
+                            }
+                            None
+                        }
+                    };
+                    if let Some(client) = client.as_mut() {
+                        match client.fetch_account() {
+                            Ok(value) => account = Some(value),
+                            Err(failure) => {
+                                if error.is_none() {
+                                    error = Some(format!("{failure:#}"));
+                                }
+                            }
+                        }
+                    }
+                    CocoRefresh {
+                        signed_in,
+                        plans,
+                        account,
+                        error,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.coco_busy = false;
+                this.coco_signed_in = refresh.signed_in;
+                this.coco_account = refresh.account;
+                if refresh.plans.is_some() {
+                    this.coco_plans = refresh.plans;
+                }
+                if let Some(error) = refresh.error {
+                    this.coco_message = Some((false, error));
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn start_coco_login(&mut self, cx: &mut Context<Self>) {
+        if self.coco_login_pending || self.coco_busy {
+            return;
+        }
+        self.coco_login_pending = true;
+        self.coco_message = Some((
+            true,
+            tr!(
+                "已在浏览器打开椰子翻译授权页，完成登录后会自动返回。",
+                "CocoTranslate authorization was opened in your browser and will return automatically."
+            )
+            .to_string(),
+        ));
+        cx.notify();
+        let locale = coco_translate::locale_for_ui(crate::i18n::is_zh());
+        self.coco_task = Some(cx.spawn(async move |this, cx| {
+            let start = cx
+                .background_executor()
+                .spawn(async move { coco_translate::begin_login(locale) })
+                .await;
+            let start = match start {
+                Ok(start) => start,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.coco_login_pending = false;
+                        this.coco_message = Some((false, format!("{error:#}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let url = start.url.clone();
+            if this
+                .update(cx, |this, cx| {
+                    this.coco_login_pending = true;
+                    cx.open_url(&url);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            let outcome = start.receiver.recv().await;
+            let code = match outcome {
+                Ok(coco_translate::LoginOutcome::Code(code)) => code,
+                Ok(coco_translate::LoginOutcome::Denied(reason)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.coco_login_pending = false;
+                        this.coco_message = Some((
+                            false,
+                            tr!(
+                                format!("椰子翻译登录已取消：{reason}"),
+                                format!("CocoTranslate login was cancelled: {reason}")
+                            ),
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.coco_login_pending = false;
+                        this.coco_message = Some((
+                            false,
+                            tr!(
+                                "椰子翻译登录等待超时，请重新点击登录。",
+                                "CocoTranslate login timed out; click Sign in again."
+                            )
+                            .to_string(),
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let verifier = start.verifier.clone();
+            let refresh = cx
+                .background_executor()
+                .spawn(async move {
+                    let tokens = coco_translate::exchange_code(&code, &verifier)?;
+                    let mut client = coco_translate::Client::new(tokens);
+                    client.save()?;
+                    let plans = coco_translate::Client::public().fetch_plans().ok();
+                    let account = client.fetch_account().ok();
+                    Ok::<_, anyhow::Error>(CocoRefresh {
+                        signed_in: true,
+                        plans,
+                        account,
+                        error: None,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.coco_login_pending = false;
+                match refresh {
+                    Ok(refresh) => {
+                        this.coco_signed_in = true;
+                        this.coco_account = refresh.account;
+                        if refresh.plans.is_some() {
+                            this.coco_plans = refresh.plans;
+                        }
+                        this.coco_message = Some((
+                            true,
+                            tr!("椰子翻译登录成功", "Signed in to CocoTranslate").to_string(),
+                        ));
+                    }
+                    Err(error) => {
+                        this.coco_message = Some((false, format!("{error:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn logout_coco(&mut self, cx: &mut Context<Self>) {
+        if self.coco_busy {
+            return;
+        }
+        self.coco_message = Some((
+            true,
+            tr!("正在退出椰子翻译…", "Signing out of CocoTranslate…").to_string(),
+        ));
+        cx.notify();
+        self.coco_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async {
+                    if let Ok(Some(mut client)) = coco_translate::Client::from_stored() {
+                        client.logout();
+                    } else {
+                        let _ = config::clear_coco_session();
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.coco_signed_in = false;
+                this.coco_account = None;
+                this.coco_message = Some((
+                    true,
+                    tr!("已退出椰子翻译", "Signed out of CocoTranslate").to_string(),
+                ));
+                cx.notify();
+            });
+        }));
+    }
+
+    fn choose_coco_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        if self.config.coco_model == model {
+            return;
+        }
+        self.config.coco_model = model.to_string();
+        self.persist();
+        self.coco_message = Some((
+            true,
+            tr!(
+                format!("椰子翻译模型已切换为 {model}"),
+                format!("CocoTranslate now uses {model}")
+            ),
+        ));
+        cx.notify();
+    }
+
+    fn set_coco_target(&mut self, code: &str, cx: &mut Context<Self>) {
+        if self.config.coco_target_lang == code {
+            return;
+        }
+        self.config.coco_target_lang = code.to_string();
+        self.persist();
+        cx.notify();
+    }
+
+    fn set_coco_output(&mut self, output: &str, cx: &mut Context<Self>) {
+        if self.config.coco_output == output {
+            return;
+        }
+        self.config.coco_output = output.to_string();
+        self.persist();
+        cx.notify();
+    }
+
+    fn toggle_coco_auto_open(&mut self, cx: &mut Context<Self>) {
+        self.config.coco_auto_open = !self.config.coco_auto_open;
+        self.persist();
+        cx.notify();
+    }
+
+    fn effective_coco_model(&self) -> String {
+        if !self.config.coco_model.trim().is_empty() {
+            self.config.coco_model.clone()
+        } else {
+            self.coco_plans
+                .as_ref()
+                .map(coco_translate::Plans::default_model)
+                .unwrap_or_else(|| "gpt-6-luna".to_string())
+        }
+    }
+
+    fn coco_model_locked(&self, model: &coco_translate::Model) -> bool {
+        if !self.coco_signed_in {
+            return true;
+        }
+        if model.free_grant {
+            return false;
+        }
+        let Some(account) = &self.coco_account else {
+            return true;
+        };
+        let plan = account.plan_key();
+        let Some(plans) = &self.coco_plans else {
+            return true;
+        };
+        let tiers = plans
+            .skus
+            .iter()
+            .find(|sku| sku.plan_key == plan)
+            .map(|sku| sku.accessible_tiers.as_slice())
+            .unwrap_or(&[]);
+        !tiers.iter().any(|tier| tier == &model.quota_tier)
     }
 
     fn choose_agent(&mut self, provider_id: String, model: String, cx: &mut Context<Self>) {
@@ -111,7 +446,7 @@ impl FullTranslatePage {
         self.notice = Some((
             true,
             tr!(
-                format!("已选择 {name} · {model} 作为全篇翻译模型"),
+                format!("已选择 {name} · {model} 作为全文翻译模型"),
                 format!("Using {name} · {model} for whole-document translation")
             )
             .to_string(),
@@ -141,7 +476,7 @@ impl FullTranslatePage {
         self.notice = Some((
             true,
             tr!(
-                "已清除翻译服务，全篇翻译不会自动回退到 Agent 当前模型",
+                "已清除翻译服务，全文翻译不会自动回退到 Agent 当前模型",
                 "Service cleared. Whole-document translation will not fall back to the agent's active model."
             )
             .to_string(),
@@ -201,7 +536,7 @@ impl FullTranslatePage {
             "" => Some((
                 false,
                 tr!(
-                    "尚未选择翻译服务。点击条目页「获取翻译 → 有鸭译」前，请先在下方点选一个 Agent 模型或 Google 翻译。",
+                    "尚未选择翻译服务。点击条目页「获取全文翻译 → 有鸭译」前，请先在下方点选一个 Agent 模型或 Google 翻译。",
                     "No translation service selected. Before using Get translation → YouyaTranslate on an item, pick an agent model or Google Translate below."
                 )
                 .to_string(),
@@ -361,28 +696,217 @@ impl Render for FullTranslatePage {
         div()
             .id("full-translate-page")
             .flex()
-            .flex_col()
-            .items_center()
+            .flex_row()
             .flex_1()
             .min_h(px(0.))
             .h_full()
-            .overflow_y_scroll()
             .bg(rgb(theme::colors().bg))
+            .child(self.sidebar(cx))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(1080.))
-                    .flex_shrink_0()
-                    .p(px(24.))
+                    .id("full-translate-content-scroll")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(1080.))
+                            .flex_shrink_0()
+                            .p(px(24.))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(match self.section {
+                                FullTranslateSection::Youya => self.youya_content(cx),
+                                FullTranslateSection::Coco => self.coco_content(cx),
+                            }),
+                    ),
+            )
+    }
+}
+
+impl FullTranslatePage {
+    fn youya_content(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.header(cx))
+            .child(self.status_strip())
+            .child(self.service_card(cx))
+            .child(self.output_card(cx))
+            .child(self.style_card())
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut column = div()
+            .w(px(190.))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .bg(rgb(theme::colors().panel))
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap_2();
+        column = column
+            .child(
+                div()
+                    .px(px(6.))
+                    .pb(px(6.))
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .child(self.header(cx))
-                    .child(self.status_strip())
-                    .child(self.service_card(cx))
-                    .child(self.output_card(cx))
-                    .child(self.style_card()),
+                    .gap_1()
+                    .child(ui::section_label(tr!("全文翻译", "FULL TRANSLATION")))
+                    .child(
+                        div()
+                            .text_size(px(8.))
+                            .line_height(px(12.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "选择翻译模式并配置对应服务",
+                                "Choose a translation mode and configure its service"
+                            )),
+                    ),
             )
+            .child(self.sidebar_item(
+                FullTranslateSection::Youya,
+                "book-open",
+                tr!("有鸭译", "YouyaTranslate"),
+                tr!(
+                    "本地排版 · 双语 / 纯译",
+                    "Local layout · bilingual / translated"
+                ),
+                None,
+                cx,
+            ))
+            .child(self.sidebar_item(
+                FullTranslateSection::Coco,
+                "sparkles",
+                tr!("椰子翻译", "CocoTranslate"),
+                tr!("云端 AI 精译", "Cloud AI translation"),
+                Some(if self.coco_signed_in {
+                    (
+                        tr!("已登录", "SIGNED IN").to_string(),
+                        theme::colors().green,
+                    )
+                } else {
+                    (
+                        tr!("未登录", "SIGNED OUT").to_string(),
+                        theme::colors().orange,
+                    )
+                }),
+                cx,
+            ));
+        column
+    }
+
+    fn sidebar_item(
+        &self,
+        section: FullTranslateSection,
+        icon: &'static str,
+        title: &'static str,
+        detail: &'static str,
+        status: Option<(String, u32)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.section == section;
+        let mut item = div()
+            .id(match section {
+                FullTranslateSection::Youya => "full-translate-sidebar-youya",
+                FullTranslateSection::Coco => "full-translate-sidebar-coco",
+            })
+            .p(px(9.))
+            .flex()
+            .items_start()
+            .gap_2()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .bg(rgb(if active {
+                theme::colors().selection
+            } else {
+                theme::colors().panel
+            }))
+            .border_1()
+            .border_color(rgb(if active {
+                theme::colors().accent
+            } else {
+                theme::colors().border_soft
+            }))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_section(section, cx)))
+            .child(
+                div()
+                    .mt(px(1.))
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .child(ui::icon(
+                        icon,
+                        11.,
+                        if active {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.))
+                            .line_height(px(11.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(detail),
+                    ),
+            );
+        if let Some((label, color)) = status {
+            item = item.child(
+                div()
+                    .text_size(px(7.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(color))
+                    .child(label),
+            );
+        }
+        item
+    }
+
+    fn coco_content(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.coco_header(cx))
+            .child(self.coco_status_strip())
+            .child(self.coco_account_card(cx))
+            .child(self.coco_settings_card(cx))
+            .child(self.coco_output_card(cx))
     }
 }
 
@@ -425,7 +949,7 @@ impl FullTranslatePage {
                             .text_size(px(24.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("全篇翻译", "Whole-document translation")),
+                            .child(tr!("全文翻译", "Full translation")),
                     )
                     .child(
                         div()
@@ -433,7 +957,7 @@ impl FullTranslatePage {
                             .line_height(px(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
-                                "有鸭译保留原文页面，在右侧或下一页生成译文；条目页的「获取翻译」可启动任务。默认不选择任何服务，必须由你明确点选。",
+                                "有鸭译保留原文页面，在右侧或下一页生成译文；条目页的「获取全文翻译」可启动任务。默认不选择任何服务，必须由你明确点选。",
                                 "YouyaTranslate keeps the original page and lays out the translation beside it or on the next page. Start from Get translation on an item. No service is selected by default."
                             )),
                     ),
@@ -468,6 +992,707 @@ impl FullTranslatePage {
                                     .child(tr!("刷新模型", "Refresh models")),
                             ),
                     ),
+            )
+    }
+
+    fn coco_header(&self, cx: &mut Context<Self>) -> Div {
+        let (label, color) = if self.coco_signed_in {
+            (
+                tr!("已登录椰子翻译", "COCOTRANSLATE SIGNED IN").to_string(),
+                theme::colors().green,
+            )
+        } else {
+            (
+                tr!("未登录椰子翻译", "COCOTRANSLATE SIGNED OUT").to_string(),
+                theme::colors().orange,
+            )
+        };
+        div()
+            .flex()
+            .items_end()
+            .gap_4()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w(px(420.))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().accent))
+                            .child("COCOTRANSLATE"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("椰子翻译", "CocoTranslate")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(16.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "云端 AI 精译，上传 PDF 后生成双语对照与纯译文；按椰子翻译账户的模型和额度计费。",
+                                "Cloud AI translation that turns a PDF into bilingual and translated-only versions; billing follows the CocoTranslate model and plan."
+                            )),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::chip(&label, color))
+                    .child(
+                        div()
+                            .id("coco-open-web")
+                            .h(px(27.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url("https://cocotranslate.com");
+                            }))
+                            .child(ui::icon("external-link", 10., theme::colors().muted))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!("打开官网", "Open website")),
+                            ),
+                    ),
+            )
+    }
+
+    fn coco_status_strip(&self) -> Div {
+        let mut strip = div().w_full().flex().flex_col().gap_2();
+        if self.coco_busy || self.coco_login_pending {
+            strip = strip.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p(px(9.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::icon("refresh", 11., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(if self.coco_login_pending {
+                                tr!(
+                                    "正在等待浏览器完成登录…",
+                                    "Waiting for the browser to finish signing in…"
+                                )
+                            } else {
+                                tr!(
+                                    "正在读取椰子翻译账户…",
+                                    "Loading the CocoTranslate account…"
+                                )
+                            }),
+                    ),
+            );
+        }
+        if let Some((ok, message)) = &self.coco_message {
+            strip = strip.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p(px(9.))
+                    .rounded(px(7.))
+                    .bg(rgb(if *ok {
+                        theme::colors().panel_alt
+                    } else {
+                        theme::colors().warning_bg
+                    }))
+                    .border_1()
+                    .border_color(rgb(if *ok {
+                        theme::colors().border_soft
+                    } else {
+                        theme::colors().warning_border
+                    }))
+                    .child(ui::icon(
+                        if *ok { "check" } else { "info" },
+                        11.,
+                        if *ok {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().orange
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(9.))
+                            .line_height(px(13.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(message.clone()),
+                    ),
+            );
+        }
+        strip
+    }
+
+    fn coco_account_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = self.card().child(self.card_title(
+            "sparkles",
+            tr!("账户与额度", "Account and quota"),
+            tr!(
+                "登录椰子翻译后即可使用云端 AI 精译；登录信息只保存在本机 agent_secrets.json。",
+                "Sign in to CocoTranslate to use cloud AI translation; the session is stored only in the local agent_secrets.json."
+            ),
+            None,
+        ));
+        if !self.coco_signed_in {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p(px(12.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::icon("globe", 18., theme::colors().muted))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("尚未登录", "Not signed in")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "点击登录后会在浏览器打开 cocotranslate.com 授权页，完成后自动返回应用。",
+                                        "Sign in opens cocotranslate.com in your browser and returns to the app automatically."
+                                    )),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("coco-login")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().selection))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .opacity(if self.coco_login_pending { 0.55 } else { 1.0 })
+                            .on_click(cx.listener(|this, _, _, cx| this.start_coco_login(cx)))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(if self.coco_login_pending {
+                                        tr!("等待登录…", "Waiting…")
+                                    } else {
+                                        tr!("登录椰子翻译", "Sign in to CocoTranslate")
+                                    }),
+                            ),
+                    ),
+            );
+        } else {
+            let account = self.coco_account.as_ref();
+            let name = account
+                .map(coco_translate::Account::display_name)
+                .unwrap_or("CocoTranslate");
+            let plan = account
+                .map(coco_translate::Account::plan_key)
+                .unwrap_or("free");
+            let active = account.is_some_and(coco_translate::Account::is_active);
+            let email = account
+                .and_then(|account| account.profile.email.as_deref())
+                .unwrap_or("");
+            let row = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p(px(12.))
+                .rounded(px(7.))
+                .bg(rgb(theme::colors().panel_alt))
+                .border_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .child(
+                    div()
+                        .size(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(15.))
+                        .bg(rgb(theme::colors().selection))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(theme::colors().accent))
+                                .child(
+                                    name.chars()
+                                        .next()
+                                        .unwrap_or('C')
+                                        .to_uppercase()
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(theme::semibold())
+                                        .text_color(rgb(theme::colors().text_strong))
+                                        .child(name.to_string()),
+                                )
+                                .child(ui::chip(
+                                    &plan.to_uppercase(),
+                                    if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().faint
+                                    },
+                                ))
+                                .when(!email.is_empty(), |style| {
+                                    style.child(
+                                        div()
+                                            .text_size(px(8.))
+                                            .font_family(theme::MONO)
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(email.to_string()),
+                                    )
+                                }),
+                        )
+                        .child(self.coco_usage_line()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("coco-refresh-account")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_coco(cx)))
+                        .child(ui::icon("refresh", 9., theme::colors().muted))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(tr!("刷新", "Refresh")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("coco-logout")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.logout_coco(cx)))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(tr!("退出登录", "Sign out")),
+                        ),
+                );
+            card = card.child(row);
+        }
+        card
+    }
+
+    fn coco_usage_line(&self) -> Div {
+        let Some(account) = &self.coco_account else {
+            return div()
+                .text_size(px(8.))
+                .text_color(rgb(theme::colors().faint))
+                .child(tr!("额度信息暂不可用", "Usage is unavailable"));
+        };
+        if account.usage.buckets.is_empty() {
+            return div()
+                .text_size(px(8.))
+                .text_color(rgb(theme::colors().faint))
+                .child(tr!("暂无本月用量记录", "No usage recorded this month"));
+        }
+        let mut line = div().flex().items_center().gap_2().flex_wrap();
+        for bucket in &account.usage.buckets {
+            let label = match bucket.quota {
+                Some(quota) => format!("{} · {} / {}", bucket.tier, bucket.used, quota),
+                None => format!("{} · {} / ∞", bucket.tier, bucket.used),
+            };
+            line = line.child(
+                div()
+                    .text_size(px(7.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(label),
+            );
+        }
+        line
+    }
+
+    fn coco_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut languages = div().flex().items_center().gap_1().flex_wrap();
+        for (code, label) in [
+            ("zh-CN", "简体中文"),
+            ("zh-TW", "繁體中文（台灣）"),
+            ("zh-HK", "繁體中文（香港）"),
+            ("en", "English"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+            ("de", "Deutsch"),
+            ("fr", "Français"),
+            ("es", "Español"),
+            ("ru", "Русский"),
+            ("pt", "Português"),
+            ("pt-BR", "Português (Brasil)"),
+            ("it", "Italiano"),
+        ] {
+            let active = self.config.coco_target_lang == code;
+            languages = languages.child(
+                div()
+                    .id(format!("coco-target-{code}"))
+                    .h(px(25.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(rgb(if active {
+                        theme::colors().selection
+                    } else {
+                        theme::colors().panel_alt
+                    }))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border_soft
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_coco_target(code, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+
+        let selected = self.effective_coco_model();
+        let mut models = div().flex().items_center().gap_1().flex_wrap();
+        if let Some(plans) = &self.coco_plans {
+            for model in &plans.showcase_models {
+                let locked = self.coco_model_locked(model);
+                let active = model.model_id == selected && !locked;
+                let id = model.model_id.clone();
+                let needs = if !self.coco_signed_in {
+                    tr!("登录后可选", "sign in first").to_string()
+                } else if locked {
+                    if model.quota_tier == "TOP" {
+                        "需 Max".to_string()
+                    } else {
+                        "需 Pro".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                let mut chip = div()
+                    .id(format!("coco-model-{}", model.model_id))
+                    .h(px(27.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(4.))
+                    .bg(rgb(if active {
+                        theme::colors().selection
+                    } else {
+                        theme::colors().panel_alt
+                    }))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border_soft
+                    }))
+                    .cursor_pointer()
+                    .opacity(if locked { 0.55 } else { 1.0 })
+                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if locked {
+                            this.coco_message = Some((
+                                false,
+                                tr!(
+                                    "该模型需要登录或升级椰子翻译套餐后才能使用",
+                                    "Sign in or upgrade your CocoTranslate plan to use this model"
+                                )
+                                .to_string(),
+                            ));
+                            cx.notify();
+                        } else {
+                            this.choose_coco_model(&id, cx);
+                        }
+                    }))
+                    .when(active, |style| {
+                        style.child(ui::icon("check", 9., theme::colors().accent))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(model.display_name.clone()),
+                    );
+                if model.free_grant {
+                    chip = chip.child(ui::chip("FREE", theme::colors().green));
+                }
+                if !needs.is_empty() {
+                    chip = chip.child(
+                        div()
+                            .text_size(px(7.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(needs),
+                    );
+                }
+                if model.availability.as_deref() == Some("maintenance") {
+                    chip = chip.child(
+                        div()
+                            .text_size(px(7.5))
+                            .text_color(rgb(theme::colors().orange))
+                            .child(tr!("维护中", "maintenance")),
+                    );
+                }
+                models = models.child(chip);
+            }
+        } else {
+            models = models.child(
+                div()
+                    .text_size(px(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(if self.coco_busy {
+                        tr!("正在加载模型…", "Loading models…")
+                    } else {
+                        tr!("无法读取模型列表", "Could not load models")
+                    }),
+            );
+        }
+
+        self.card()
+            .child(self.card_title(
+                "sparkles",
+                tr!("翻译设置", "Translation settings"),
+                tr!(
+                    "目标语言和模型用于椰子翻译；术语表使用账户网页端已启用的条目。",
+                    "These settings drive CocoTranslate; glossaries come from the ones enabled in your account."
+                ),
+                None,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(ui::section_label(tr!("目标语言", "TARGET")))
+                    .child(languages),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(ui::section_label(tr!("模型", "MODEL")))
+                    .child(models),
+            )
+            .child(
+                div()
+                    .text_size(px(8.))
+                    .line_height(px(12.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "模型可用性由椰子翻译账户与套餐决定；切换只影响之后启动的任务。",
+                        "Model availability follows your CocoTranslate account and plan; changes affect future jobs only."
+                    )),
+            )
+    }
+
+    fn coco_output_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut outputs = div().flex().items_center().gap_1().flex_wrap();
+        for (value, label) in [
+            ("both", tr!("双语对照 + 纯译", "Bilingual + translated")),
+            ("dual", tr!("仅双语对照", "Bilingual only")),
+            ("mono", tr!("仅纯译", "Translated only")),
+        ] {
+            let active = self.config.coco_output == value;
+            outputs = outputs.child(
+                div()
+                    .id(format!("coco-output-{value}"))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(rgb(if active {
+                        theme::colors().selection
+                    } else {
+                        theme::colors().panel_alt
+                    }))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border_soft
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_coco_output(value, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(if active {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+        let auto_open = self.config.coco_auto_open;
+        self.card()
+            .child(self.card_title(
+                "columns",
+                tr!("输出与限制", "Output and limits"),
+                tr!(
+                    "文件保存为原文件名 + -dual.pdf / -mono.pdf；原 PDF 不会被覆盖。",
+                    "Files are saved as the original name + -dual.pdf / -mono.pdf; the source PDF is never overwritten."
+                ),
+                None,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(ui::section_label(tr!("输出文件", "FILES")))
+                    .child(outputs),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(ui::section_label(tr!("选项", "OPTIONS")))
+                    .child(
+                        div()
+                            .id("coco-auto-open")
+                            .h(px(25.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(4.))
+                            .bg(rgb(if auto_open {
+                                theme::colors().selection
+                            } else {
+                                theme::colors().panel_alt
+                            }))
+                            .border_1()
+                            .border_color(rgb(if auto_open {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().border_soft
+                            }))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_coco_auto_open(cx)))
+                            .when(auto_open, |style| {
+                                style.child(ui::icon("check", 9., theme::colors().accent))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .text_color(rgb(if auto_open {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child(tr!("完成后打开译文", "Open result when done")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(8.))
+                    .line_height(px(12.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "椰子翻译单次最多 150 页 / 100 MB。术语表、套餐和用量详情请在椰子翻译官网管理。",
+                        "CocoTranslate accepts up to 150 pages / 100 MB per task. Manage glossaries, plans and usage on the CocoTranslate website."
+                    )),
             )
     }
 

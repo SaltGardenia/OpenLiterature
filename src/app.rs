@@ -46,7 +46,7 @@ use crate::{
         AgentEvent, AgentPanel, AutomationRunRequest, ReferenceTarget, SelectionReference,
         automation,
     },
-    assets, config,
+    assets, coco_translate, config,
     data::{
         self, library_db, meta,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
@@ -605,6 +605,10 @@ enum PageKind {
     Coolpaper,
     HuggingFace,
     PapersWithCode,
+    Scholar,
+    Scopus,
+    CvfOpenAccess,
+    Arxiv,
     Settings,
     Trash,
     Item(i64),
@@ -632,24 +636,36 @@ enum WebPageKind {
     Coolpaper,
     HuggingFace,
     PapersWithCode,
+    Scholar,
+    Scopus,
+    CvfOpenAccess,
+    Arxiv,
 }
 
 impl WebPageKind {
     fn name(self) -> &'static str {
         match self {
             Self::Ccfddl => "ccfddl",
-            Self::Coolpaper => "coolpaper",
-            Self::HuggingFace => "Hugging Face",
+            Self::Coolpaper => "Papers.cool",
+            Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "paper with code",
+            Self::Scholar => "Google Scholar",
+            Self::Scopus => "ScienceDirect",
+            Self::CvfOpenAccess => "CVF Open Access",
+            Self::Arxiv => "arXiv",
         }
     }
 
     fn display_name(self) -> &'static str {
         match self {
             Self::Ccfddl => "CCFDDL",
-            Self::Coolpaper => "CoolPaper",
-            Self::HuggingFace => "Hugging Face",
+            Self::Coolpaper => "Papers.cool",
+            Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "Papers with Code",
+            Self::Scholar => "Google Scholar",
+            Self::Scopus => "ScienceDirect",
+            Self::CvfOpenAccess => "CVF Open Access",
+            Self::Arxiv => "arXiv",
         }
     }
 
@@ -659,6 +675,10 @@ impl WebPageKind {
             Self::Coolpaper => "coolpaper",
             Self::HuggingFace => "huggingface",
             Self::PapersWithCode => "paperswithcode",
+            Self::Scholar => "scholar",
+            Self::Scopus => "scopus",
+            Self::CvfOpenAccess => "cvf",
+            Self::Arxiv => "arxiv",
         }
     }
 
@@ -673,6 +693,10 @@ impl WebPageKind {
             "coolpaper" => Some(Self::Coolpaper),
             "huggingface" | "huggingfacedailypaper" => Some(Self::HuggingFace),
             "paperswithcode" | "paperwithcode" => Some(Self::PapersWithCode),
+            "scholar" | "googlescholar" => Some(Self::Scholar),
+            "scopus" => Some(Self::Scopus),
+            "cvf" | "cvfopenaccess" | "openaccesscvf" => Some(Self::CvfOpenAccess),
+            "arxiv" | "arxivorg" => Some(Self::Arxiv),
             _ => None,
         }
     }
@@ -683,6 +707,10 @@ impl WebPageKind {
             PageKind::Coolpaper => Some(Self::Coolpaper),
             PageKind::HuggingFace => Some(Self::HuggingFace),
             PageKind::PapersWithCode => Some(Self::PapersWithCode),
+            PageKind::Scholar => Some(Self::Scholar),
+            PageKind::Scopus => Some(Self::Scopus),
+            PageKind::CvfOpenAccess => Some(Self::CvfOpenAccess),
+            PageKind::Arxiv => Some(Self::Arxiv),
             _ => None,
         }
     }
@@ -693,6 +721,10 @@ impl WebPageKind {
             Self::Coolpaper => "newspaper",
             Self::HuggingFace => "smile",
             Self::PapersWithCode => "code",
+            Self::Scholar => "search",
+            Self::Scopus => "globe",
+            Self::CvfOpenAccess => "book-open",
+            Self::Arxiv => "file-text",
         }
     }
 
@@ -702,6 +734,10 @@ impl WebPageKind {
             Self::Coolpaper => ui::coolpaper::URL,
             Self::HuggingFace => ui::huggingface::URL,
             Self::PapersWithCode => ui::papers_with_code::URL,
+            Self::Scholar => ui::online_import::SCHOLAR_URL,
+            Self::Scopus => ui::online_import::SCOPUS_URL,
+            Self::CvfOpenAccess => ui::online_import::CVF_URL,
+            Self::Arxiv => ui::online_import::ARXIV_URL,
         }
     }
 }
@@ -769,6 +805,10 @@ impl TopMenu {
                 TopMenuAction::Models,
             ],
             Self::Online => &[
+                TopMenuAction::Scholar,
+                TopMenuAction::Scopus,
+                TopMenuAction::CvfOpenAccess,
+                TopMenuAction::Arxiv,
                 TopMenuAction::Coolpaper,
                 TopMenuAction::HuggingFace,
                 TopMenuAction::PapersWithCode,
@@ -795,27 +835,35 @@ enum TopMenuAction {
     Coolpaper,
     HuggingFace,
     PapersWithCode,
+    Scholar,
+    Scopus,
+    CvfOpenAccess,
+    Arxiv,
 }
 
 impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
-            Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
+            Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
-            Self::Templates => tr!("模板", "Templates"),
+            Self::Templates => tr!("笔记模板", "Note templates"),
             Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
-            Self::FullTranslate => tr!("全篇翻译", "Whole-document translation"),
+            Self::FullTranslate => tr!("全文翻译", "Full translation"),
             Self::Automations => tr!("自动化任务", "Scheduled automations"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
             Self::Models => tr!("模型", "Models"),
-            Self::Coolpaper => tr!("Papers.cool 论文推荐", "Papers.cool recommendations"),
-            Self::HuggingFace => tr!("Hugging Face 每日论文", "Hugging Face daily papers"),
+            Self::Coolpaper => "Papers.cool",
+            Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => tr!("Papers with Code", "Papers with Code"),
+            Self::Scholar => "Google Scholar",
+            Self::Scopus => "ScienceDirect",
+            Self::CvfOpenAccess => "CVF Open Access",
+            Self::Arxiv => "arXiv",
         }
     }
 }
@@ -1505,6 +1553,13 @@ struct GetTranslationMenu {
     item_id: i64,
 }
 
+#[derive(Clone, Copy)]
+enum GetTranslationAction {
+    Full,
+    PdfTranslator,
+    Coco,
+}
+
 struct MetadataFetch {
     item_id: i64,
     input: Entity<TextInput>,
@@ -1748,6 +1803,14 @@ struct OpenLiterature {
     huggingface_error: Option<String>,
     papers_with_code_page: Option<WebPage>,
     papers_with_code_error: Option<String>,
+    scholar_page: Option<WebPage>,
+    scholar_error: Option<String>,
+    scopus_page: Option<WebPage>,
+    scopus_error: Option<String>,
+    cvf_page: Option<WebPage>,
+    cvf_error: Option<String>,
+    arxiv_page: Option<WebPage>,
+    arxiv_error: Option<String>,
     /// Editable address-bar values, one per embedded site.
     web_url_inputs: HashMap<WebPageKind, Entity<TextInput>>,
     search_menu_open: bool,
@@ -1865,6 +1928,7 @@ struct OpenLiterature {
 enum PdfTranslationEngine {
     PdfTranslator,
     YouyaYi,
+    Coco,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2278,6 +2342,10 @@ impl OpenLiterature {
                 WebPageKind::Coolpaper,
                 WebPageKind::HuggingFace,
                 WebPageKind::PapersWithCode,
+                WebPageKind::Scholar,
+                WebPageKind::Scopus,
+                WebPageKind::CvfOpenAccess,
+                WebPageKind::Arxiv,
             ] {
                 let view = view.clone();
                 let url = kind.url().to_string();
@@ -2476,6 +2544,14 @@ impl OpenLiterature {
             huggingface_error: None,
             papers_with_code_page: None,
             papers_with_code_error: None,
+            scholar_page: None,
+            scholar_error: None,
+            scopus_page: None,
+            scopus_error: None,
+            cvf_page: None,
+            cvf_error: None,
+            arxiv_page: None,
+            arxiv_error: None,
             web_url_inputs,
             search_menu_open: false,
             search_docs: Vec::new(),
@@ -2881,6 +2957,24 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn show_full_translate_coco(&mut self, cx: &mut Context<Self>) {
+        if let Some(entity) = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::FullTranslate { entity, .. }) => Some(entity.clone()),
+            _ => None,
+        }) {
+            entity.update(cx, |page, cx| page.show_coco(cx));
+        }
+    }
+
+    fn show_full_translate_youya(&mut self, cx: &mut Context<Self>) {
+        if let Some(entity) = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::FullTranslate { entity, .. }) => Some(entity.clone()),
+            _ => None,
+        }) {
+            entity.update(cx, |page, cx| page.show_youya(cx));
+        }
+    }
+
     fn open_full_translate_tab(&mut self, cx: &mut Context<Self>) {
         let existing = self.tabs.iter().find_map(|tab| match &tab.content {
             Some(TabContent::FullTranslate { entity, .. }) => Some((tab.id, entity.clone())),
@@ -3130,14 +3224,14 @@ impl OpenLiterature {
         let Some(kind) = kind else {
             let message = if request.page.is_some() {
                 tr!(
-                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode",
-                    "Unknown external page; expected ccfddl, coolpaper, huggingface or paperswithcode"
+                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode、scholar、scopus、cvf",
+                    "Unknown external page; expected ccfddl, coolpaper, huggingface, paperswithcode, scholar, scopus or cvf"
                 )
                 .to_string()
             } else {
                 tr!(
-                    "主工作区当前没有打开外部页面，请先打开 ccfddl、coolpaper、Hugging Face 或 paper with code",
-                    "No external page is open in the workspace; open ccfddl, coolpaper, Hugging Face or paper with code first"
+                    "主工作区当前没有打开外部页面，请先打开一个在线文献库",
+                    "No external page is open in the workspace; open an online library first"
                 )
                 .to_string()
             };
@@ -3165,6 +3259,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => self.coolpaper_page.as_ref(),
             WebPageKind::HuggingFace => self.huggingface_page.as_ref(),
             WebPageKind::PapersWithCode => self.papers_with_code_page.as_ref(),
+            WebPageKind::Scholar => self.scholar_page.as_ref(),
+            WebPageKind::Scopus => self.scopus_page.as_ref(),
+            WebPageKind::CvfOpenAccess => self.cvf_page.as_ref(),
+            WebPageKind::Arxiv => self.arxiv_page.as_ref(),
         }
     }
 
@@ -3174,6 +3272,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => self.coolpaper_error.as_ref(),
             WebPageKind::HuggingFace => self.huggingface_error.as_ref(),
             WebPageKind::PapersWithCode => self.papers_with_code_error.as_ref(),
+            WebPageKind::Scholar => self.scholar_error.as_ref(),
+            WebPageKind::Scopus => self.scopus_error.as_ref(),
+            WebPageKind::CvfOpenAccess => self.cvf_error.as_ref(),
+            WebPageKind::Arxiv => self.arxiv_error.as_ref(),
         }
     }
 
@@ -3193,6 +3295,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
             WebPageKind::HuggingFace => Some(ui::huggingface::SCRIPT),
             WebPageKind::PapersWithCode => Some(ui::papers_with_code::SCRIPT),
+            WebPageKind::Scholar
+            | WebPageKind::Scopus
+            | WebPageKind::CvfOpenAccess
+            | WebPageKind::Arxiv => Some(ui::online_import::SCRIPT),
         };
         match WebPage::new(window, cx, kind.url(), script, net::web_proxy()) {
             Ok(page) => {
@@ -3214,6 +3320,22 @@ impl OpenLiterature {
                         self.papers_with_code_page = Some(page);
                         self.papers_with_code_error = None;
                     }
+                    WebPageKind::Scholar => {
+                        self.scholar_page = Some(page);
+                        self.scholar_error = None;
+                    }
+                    WebPageKind::Scopus => {
+                        self.scopus_page = Some(page);
+                        self.scopus_error = None;
+                    }
+                    WebPageKind::CvfOpenAccess => {
+                        self.cvf_page = Some(page);
+                        self.cvf_error = None;
+                    }
+                    WebPageKind::Arxiv => {
+                        self.arxiv_page = Some(page);
+                        self.arxiv_error = None;
+                    }
                 }
                 self.listen_to_page(kind, messages, cx);
             }
@@ -3224,6 +3346,10 @@ impl OpenLiterature {
                 WebPageKind::PapersWithCode => {
                     self.papers_with_code_error = Some(error.to_string())
                 }
+                WebPageKind::Scholar => self.scholar_error = Some(error.to_string()),
+                WebPageKind::Scopus => self.scopus_error = Some(error.to_string()),
+                WebPageKind::CvfOpenAccess => self.cvf_error = Some(error.to_string()),
+                WebPageKind::Arxiv => self.arxiv_error = Some(error.to_string()),
             },
         }
     }
@@ -3273,6 +3399,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => PageKind::Coolpaper,
             WebPageKind::HuggingFace => PageKind::HuggingFace,
             WebPageKind::PapersWithCode => PageKind::PapersWithCode,
+            WebPageKind::Scholar => PageKind::Scholar,
+            WebPageKind::Scopus => PageKind::Scopus,
+            WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
+            WebPageKind::Arxiv => PageKind::Arxiv,
         };
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
@@ -3329,10 +3459,30 @@ impl OpenLiterature {
                         id,
                         branch,
                         url,
+                        title,
+                        pdf_url,
+                        doi,
+                        authors,
+                        publication,
+                        year,
+                        abstract_note,
                         code_url,
                         project_url,
-                        ..
-                    } => this.start_page_import(kind, id, branch, url, code_url, project_url, cx),
+                    } => {
+                        let request = data::import::WebImportRequest {
+                            url,
+                            pdf_url,
+                            doi,
+                            title: title.unwrap_or_default(),
+                            authors,
+                            publication,
+                            year,
+                            abstract_note,
+                            code_url,
+                            project_url,
+                        };
+                        this.start_page_import(kind, id, branch, request, cx)
+                    }
                     ui::web_page::PageMessage::OpenExternal { url } => {
                         if ui::web_page::is_web_url(&url) {
                             cx.open_url(&url);
@@ -3364,9 +3514,7 @@ impl OpenLiterature {
         kind: WebPageKind,
         id: String,
         branch: String,
-        url: String,
-        code_url: String,
-        project_url: String,
+        request: data::import::WebImportRequest,
         cx: &mut Context<Self>,
     ) {
         let root = self.library_root.clone();
@@ -3375,19 +3523,23 @@ impl OpenLiterature {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    data::import::import_coolpaper(
-                        &root,
-                        &branch,
-                        &task_id,
-                        &url,
-                        &code_url,
-                        &project_url,
-                    )
+                    if branch == "web" {
+                        data::import::import_web_page(&root, &request)
+                    } else {
+                        data::import::import_coolpaper(
+                            &root,
+                            &branch,
+                            &task_id,
+                            &request.url,
+                            &request.code_url,
+                            &request.project_url,
+                        )
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let (ok, message) = match result {
-                    Ok(data::import::CoolPaperImport::Imported(summary)) => {
+                    Ok(data::import::PageImport::Imported(summary)) => {
                         this.apply_default_note_template(&summary.folder);
                         this.schedule_reload(cx);
                         let message = if i18n::is_zh() {
@@ -3408,7 +3560,7 @@ impl OpenLiterature {
                         };
                         (true, message)
                     }
-                    Ok(data::import::CoolPaperImport::AlreadyInLibrary { title }) => {
+                    Ok(data::import::PageImport::AlreadyInLibrary { title }) => {
                         let message = if i18n::is_zh() {
                             format!("《{title}》已在书库中")
                         } else {
@@ -4052,7 +4204,7 @@ impl OpenLiterature {
             PageKind::CitationGraph => tr!("引用关系图", "Citation graph").to_string(),
             PageKind::BibExport => tr!("导出 BibTeX", "Export BibTeX").to_string(),
             PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
-            PageKind::FullTranslate => tr!("全篇翻译", "Whole-document translation").to_string(),
+            PageKind::FullTranslate => tr!("全文翻译", "Full translation").to_string(),
             PageKind::Automations => tr!("自动化任务", "Scheduled automations").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
@@ -4060,9 +4212,13 @@ impl OpenLiterature {
             PageKind::Skills => tr!("技能", "Skills").to_string(),
             PageKind::Mcp => "MCP".to_string(),
             PageKind::Ccfddl => "ccfddl".to_string(),
-            PageKind::Coolpaper => "coolpaper".to_string(),
-            PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
+            PageKind::Coolpaper => "Papers.cool".to_string(),
+            PageKind::HuggingFace => "Hugging Face Daily Papers".to_string(),
             PageKind::PapersWithCode => "paper with code".to_string(),
+            PageKind::Scholar => "Google Scholar".to_string(),
+            PageKind::Scopus => "ScienceDirect".to_string(),
+            PageKind::CvfOpenAccess => "CVF Open Access".to_string(),
+            PageKind::Arxiv => "arXiv".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Trash => tr!("回收站", "Trash").to_string(),
             PageKind::Item(item_id) => self
@@ -4134,6 +4290,10 @@ impl OpenLiterature {
             PageKind::Coolpaper => "newspaper",
             PageKind::HuggingFace => "smile",
             PageKind::PapersWithCode => "code",
+            PageKind::Scholar => "search",
+            PageKind::Scopus => "globe",
+            PageKind::CvfOpenAccess => "book-open",
+            PageKind::Arxiv => "file-text",
             PageKind::Settings => "settings",
             PageKind::Trash => "trash",
             PageKind::Item(_) => "book-open",
@@ -4923,17 +5083,33 @@ impl OpenLiterature {
         self.huggingface_error = None;
         self.papers_with_code_page = None;
         self.papers_with_code_error = None;
+        self.scholar_page = None;
+        self.scholar_error = None;
+        self.scopus_page = None;
+        self.scopus_error = None;
+        self.cvf_page = None;
+        self.cvf_error = None;
+        self.arxiv_page = None;
+        self.arxiv_error = None;
         for kind in [
             WebPageKind::Ccfddl,
             WebPageKind::Coolpaper,
             WebPageKind::HuggingFace,
             WebPageKind::PapersWithCode,
+            WebPageKind::Scholar,
+            WebPageKind::Scopus,
+            WebPageKind::CvfOpenAccess,
+            WebPageKind::Arxiv,
         ] {
             let page_kind = match kind {
                 WebPageKind::Ccfddl => PageKind::Ccfddl,
                 WebPageKind::Coolpaper => PageKind::Coolpaper,
                 WebPageKind::HuggingFace => PageKind::HuggingFace,
                 WebPageKind::PapersWithCode => PageKind::PapersWithCode,
+                WebPageKind::Scholar => PageKind::Scholar,
+                WebPageKind::Scopus => PageKind::Scopus,
+                WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
+                WebPageKind::Arxiv => PageKind::Arxiv,
             };
             if self.tabs.iter().any(|tab| tab.kind == page_kind) {
                 self.create_web_page(kind, window, cx);
@@ -6790,6 +6966,7 @@ impl OpenLiterature {
         if let Err(error) = pdf_full_translate::validate(&settings) {
             self.set_status(format!("{error:#}"), cx);
             self.open_full_translate_tab(cx);
+            self.show_full_translate_youya(cx);
             return;
         }
         let Some(item) = self
@@ -6947,6 +7124,316 @@ impl OpenLiterature {
                 }
             }
             let open_path = if settings.auto_open {
+                first_output.clone()
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.finish_pdf_translation(item_id, generation, file_count, cx);
+                if let Some(path) = open_path {
+                    this.pending_pdf_open = Some((item_id, path));
+                }
+                this.reload_silent(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Send every source PDF in the item folder through CocoTranslate's cloud
+    /// pipeline, then save the bilingual and/or translated-only result.
+    fn start_coco_translation(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if self
+            .pdf_translation
+            .get(&item_id)
+            .is_some_and(PdfTranslationJob::active)
+        {
+            return;
+        }
+        let settings = config::load().full_translate;
+        let Some(client) = (match coco_translate::Client::from_stored() {
+            Ok(client) => client,
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+                self.open_full_translate_tab(cx);
+                self.show_full_translate_coco(cx);
+                return;
+            }
+        }) else {
+            self.set_status(
+                tr!(
+                    "请先在「工具 → 全文翻译 → 椰子翻译」登录账号",
+                    "Sign in to CocoTranslate first under Tools → Full translation → CocoTranslate"
+                ),
+                cx,
+            );
+            self.open_full_translate_tab(cx);
+            self.show_full_translate_coco(cx);
+            return;
+        };
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let pdfs = scan_item_files(&item.folder)
+            .into_iter()
+            .filter(|path| pdf_translate::is_source_pdf(path))
+            .collect::<Vec<_>>();
+        if pdfs.is_empty() {
+            self.set_status(
+                tr!(
+                    "这个文件夹中没有可翻译的 PDF",
+                    "No PDFs to translate in this folder"
+                ),
+                cx,
+            );
+            return;
+        }
+        let generation = self
+            .pdf_translation
+            .get(&item_id)
+            .map(|job| job.generation)
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let file_count = pdfs.len();
+        self.pdf_translation.insert(
+            item_id,
+            PdfTranslationJob {
+                engine: PdfTranslationEngine::Coco,
+                generation,
+                file_index: 1,
+                file_count,
+                phase: PdfTranslationPhase::Preparing,
+                error: None,
+            },
+        );
+        cx.notify();
+        let folder = item.folder.clone();
+        cx.spawn(async move |this, cx| {
+            macro_rules! fail {
+                ($message:expr) => {{
+                    let _ = this.update(cx, |this, cx| {
+                        this.fail_pdf_translation(item_id, generation, $message, cx);
+                    });
+                    return;
+                }};
+            }
+            // Blocking API calls move the client into the background thread and
+            // back, so a token refresh made during one call is kept for the next.
+            macro_rules! blocking {
+                ($client:ident, $body:expr) => {{
+                    let (returned, result) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut client = $client;
+                            let result = $body(&mut client);
+                            (client, result)
+                        })
+                        .await;
+                    $client = returned;
+                    result
+                }};
+            }
+
+            let mut client = client;
+            let model = if settings.coco_model.trim().is_empty() {
+                let plans = blocking!(client, |client: &mut coco_translate::Client| client
+                    .fetch_plans());
+                match plans {
+                    Ok(plans) => plans.default_model(),
+                    Err(error) => fail!(format!("{error:#}")),
+                }
+            } else {
+                settings.coco_model.trim().to_string()
+            };
+            let mut first_output: Option<PathBuf> = None;
+
+            for (index, pdf) in pdfs.iter().enumerate() {
+                let file_index = index + 1;
+                macro_rules! set_phase {
+                    ($phase:expr) => {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.set_pdf_translation_phase(
+                                    item_id, generation, file_index, file_count, $phase, cx,
+                                );
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    };
+                }
+                let source_name = pdf
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("paper.pdf")
+                    .to_string();
+                let page_count = cx
+                    .background_executor()
+                    .spawn({
+                        let pdf = pdf.clone();
+                        async move { pdf::page_count(&pdf) }
+                    })
+                    .await;
+                let page_count = match page_count {
+                    Ok(count) => count,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                if let Err(error) = coco_translate::validate_pages(page_count) {
+                    fail!(format!("{error:#}"));
+                }
+                let bytes = cx
+                    .background_executor()
+                    .spawn({
+                        let pdf = pdf.clone();
+                        async move { fs::read(&pdf) }
+                    })
+                    .await;
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                if bytes.len() > coco_translate::MAX_UPLOAD_BYTES {
+                    fail!(
+                        tr!(
+                            format!(
+                                "PDF 超过椰子翻译的 {} MB 大小限制",
+                                coco_translate::MAX_UPLOAD_BYTES / (1024 * 1024)
+                            ),
+                            format!(
+                                "The PDF exceeds CocoTranslate's {} MB limit",
+                                coco_translate::MAX_UPLOAD_BYTES / (1024 * 1024)
+                            )
+                        )
+                        .to_string()
+                    );
+                }
+
+                set_phase!(PdfTranslationPhase::Uploading);
+                let upload_name = source_name.clone();
+                let uploaded = blocking!(client, |client: &mut coco_translate::Client| client
+                    .upload(&upload_name, &bytes));
+                let object_key = match uploaded {
+                    Ok(key) => key,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+
+                let task_source_name = source_name.clone();
+                let task_target = settings.coco_target_lang.clone();
+                let task_model = model.clone();
+                let task_output = settings.coco_output.clone();
+                let task = blocking!(client, |client: &mut coco_translate::Client| {
+                    client.create_task(
+                        &object_key,
+                        &task_source_name,
+                        &task_target,
+                        &task_model,
+                        &task_output,
+                    )
+                });
+                let task = match task {
+                    Ok(task) => task,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                let task_id = task.id.clone();
+                set_phase!(match task.queue_position {
+                    Some(queue) if queue.position > 0 => PdfTranslationPhase::Queued {
+                        position: queue.position as u64,
+                        total: queue.total_waiting as u64,
+                    },
+                    _ => PdfTranslationPhase::Translating { percent: 0 },
+                });
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(60 * 60);
+                let completed = loop {
+                    if std::time::Instant::now() >= deadline {
+                        fail!(
+                            tr!("等待翻译结果超时", "Timed out waiting for the translation")
+                                .to_string()
+                        );
+                    }
+                    let poll_task_id = task_id.clone();
+                    let status = blocking!(client, |client: &mut coco_translate::Client| client
+                        .get_task(&poll_task_id));
+                    match status {
+                        Ok(task) => match task.status.as_str() {
+                            "PENDING" => {
+                                let phase = match task.queue_position {
+                                    Some(queue) => PdfTranslationPhase::Queued {
+                                        position: queue.position as u64,
+                                        total: queue.total_waiting as u64,
+                                    },
+                                    None => PdfTranslationPhase::Queued {
+                                        position: 0,
+                                        total: 0,
+                                    },
+                                };
+                                set_phase!(phase);
+                            }
+                            "TRANSLATING" => {
+                                set_phase!(PdfTranslationPhase::Translating {
+                                    percent: task.progress_percent(),
+                                });
+                            }
+                            "COMPLETED" => break task,
+                            "FAILED" => fail!(coco_task_failure(
+                                task.error_code.as_deref().unwrap_or_default()
+                            )),
+                            "CANCELLED" => {
+                                fail!(
+                                    tr!("椰子翻译任务已取消", "CocoTranslate task was cancelled")
+                                        .to_string()
+                                )
+                            }
+                            _ => {}
+                        },
+                        Err(error) => fail!(format!("{error:#}")),
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2500))
+                        .await;
+                };
+                let _ = completed;
+
+                set_phase!(PdfTranslationPhase::Downloading);
+                let destination = pdf
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| folder.clone());
+                let modes: &[&str] = match settings.coco_output.as_str() {
+                    "dual" => &["dual"],
+                    "mono" => &["mono"],
+                    _ => &["dual", "mono"],
+                };
+                for mode in modes {
+                    let download_task_id = task_id.clone();
+                    let download_destination = destination.clone();
+                    let download_source_name = source_name.clone();
+                    let downloaded =
+                        blocking!(client, |client: &mut coco_translate::Client| client
+                            .download(
+                                &download_task_id,
+                                mode,
+                                &download_destination,
+                                &download_source_name
+                            ));
+                    match downloaded {
+                        Ok(path) => {
+                            if first_output.is_none() {
+                                first_output = Some(path);
+                            }
+                        }
+                        Err(error) => fail!(format!("{error:#}")),
+                    }
+                }
+            }
+
+            let open_path = if settings.coco_auto_open {
                 first_output.clone()
             } else {
                 None
@@ -7298,10 +7785,16 @@ impl OpenLiterature {
             updated = true;
         }
         if updated {
-            let prefix = if engine == PdfTranslationEngine::YouyaYi {
-                tr!("全篇翻译失败", "Whole-document translation failed")
-            } else {
-                tr!("PDF 翻译失败", "PDF translation failed")
+            let prefix = match engine {
+                PdfTranslationEngine::YouyaYi => {
+                    tr!("全文翻译失败", "Full translation failed")
+                }
+                PdfTranslationEngine::Coco => {
+                    tr!("椰子翻译失败", "CocoTranslate failed")
+                }
+                PdfTranslationEngine::PdfTranslator => {
+                    tr!("PDF 翻译失败", "PDF translation failed")
+                }
             };
             self.set_status(format!("{prefix}：{message}"), cx);
         }
@@ -7337,6 +7830,19 @@ impl OpenLiterature {
                     tr!(
                         "有鸭译完成：双语对照与纯译文 PDF 已保存",
                         "YouyaTranslate finished: bilingual and translated PDFs were saved"
+                    )
+                    .to_string()
+                }
+            } else if engine == PdfTranslationEngine::Coco {
+                if file_count > 1 {
+                    tr!(
+                        format!("椰子翻译完成：已生成 {file_count} 个 PDF 的译文"),
+                        format!("CocoTranslate finished: translated PDFs for {file_count} files")
+                    )
+                } else {
+                    tr!(
+                        "椰子翻译完成：双语对照 / 纯译文 PDF 已保存",
+                        "CocoTranslate finished: bilingual and translated-only PDFs were saved"
                     )
                     .to_string()
                 }
@@ -9222,7 +9728,15 @@ impl OpenLiterature {
             ),
             TopMenu::Online => matches!(
                 kind,
-                Some(PageKind::Coolpaper | PageKind::HuggingFace | PageKind::PapersWithCode)
+                Some(
+                    PageKind::Scholar
+                        | PageKind::Scopus
+                        | PageKind::CvfOpenAccess
+                        | PageKind::Arxiv
+                        | PageKind::Coolpaper
+                        | PageKind::HuggingFace
+                        | PageKind::PapersWithCode
+                )
             ),
         }
     }
@@ -9274,6 +9788,18 @@ impl OpenLiterature {
             }
             TopMenuAction::PapersWithCode => {
                 self.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
+            }
+            TopMenuAction::Scholar => {
+                self.open_web_page_tab(WebPageKind::Scholar, window, cx);
+            }
+            TopMenuAction::Scopus => {
+                self.open_web_page_tab(WebPageKind::Scopus, window, cx);
+            }
+            TopMenuAction::CvfOpenAccess => {
+                self.open_web_page_tab(WebPageKind::CvfOpenAccess, window, cx);
+            }
+            TopMenuAction::Arxiv => {
+                self.open_web_page_tab(WebPageKind::Arxiv, window, cx);
             }
         }
     }
@@ -9698,7 +10224,7 @@ impl OpenLiterature {
                 // Linux append minimize/maximize/close after this child, so the
                 // field naturally sits just left of the caption buttons there.
                 div()
-                    .w(px(410.))
+                    .w(px(320.))
                     .h(px(30.))
                     .mr(px(8.))
                     .on_children_prepainted({
@@ -10103,8 +10629,8 @@ impl OpenLiterature {
         let window_height = f32::from(window.bounds().size.height);
         let left = (f32::from(menu.position.x) - width + 8.0)
             .clamp(8.0, (window_width - width - 8.0).max(8.0));
-        let top = if f32::from(menu.position.y) + 112.0 > window_height {
-            (f32::from(menu.position.y) - 108.0).max(8.0)
+        let top = if f32::from(menu.position.y) + 168.0 > window_height {
+            (f32::from(menu.position.y) - 164.0).max(8.0)
         } else {
             f32::from(menu.position.y) + 4.0
         };
@@ -10128,7 +10654,7 @@ impl OpenLiterature {
                 this.get_translation_menu = None;
                 cx.notify();
             }));
-        for (index, (icon, title, detail, full)) in [
+        for (index, (icon, title, detail, action)) in [
             (
                 "book-open",
                 tr!("有鸭译", "YouyaTranslate"),
@@ -10136,7 +10662,7 @@ impl OpenLiterature {
                     "保留原文版式 · 生成双语与纯译 PDF",
                     "Keep the original layout · bilingual and translated PDFs"
                 ),
-                true,
+                GetTranslationAction::Full,
             ),
             (
                 "globe",
@@ -10148,7 +10674,16 @@ impl OpenLiterature {
                     "云端免费翻译 · 英文版与中英对照版",
                     "Free cloud translation · English and bilingual PDFs"
                 ),
-                false,
+                GetTranslationAction::PdfTranslator,
+            ),
+            (
+                "sparkles",
+                tr!("椰子翻译", "CocoTranslate"),
+                tr!(
+                    "云端 AI 精译 · 双语对照与纯译文",
+                    "Cloud AI translation · bilingual and translated-only PDFs"
+                ),
+                GetTranslationAction::Coco,
             ),
         ]
         .into_iter()
@@ -10167,10 +10702,12 @@ impl OpenLiterature {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.get_translation_menu = None;
-                        if full {
-                            this.start_full_translation(item_id, cx);
-                        } else {
-                            this.start_pdf_translation(item_id, cx);
+                        match action {
+                            GetTranslationAction::Full => this.start_full_translation(item_id, cx),
+                            GetTranslationAction::PdfTranslator => {
+                                this.start_pdf_translation(item_id, cx)
+                            }
+                            GetTranslationAction::Coco => this.start_coco_translation(item_id, cx),
                         }
                         cx.notify();
                     }))
@@ -10861,18 +11398,10 @@ impl OpenLiterature {
             .child(self.icon_button_with_tooltip(
                 "sidebar-sync",
                 "refresh",
-                tr!("同步书库", "Sync library"),
+                tr!("手动同步书库", "Sync library now"),
                 self.sync_busy,
                 cx,
-                |this, _, window, cx| {
-                    this.start_sync(true, cx);
-                    // A missing repository or token should lead somewhere
-                    // actionable instead of an invisible status message.
-                    if !this.sync_busy && this.sync_error.is_some() {
-                        this.settings_section = SettingsSection::Sync;
-                        this.open_settings(window, cx);
-                    }
-                },
+                |this, _, _, cx| this.start_sync(true, cx),
             ));
         header = header.child(actions);
 
@@ -11668,6 +12197,14 @@ impl OpenLiterature {
             active.as_ref(),
             Some((PageKind::PapersWithCode, _, _, _, _))
         ) && !overlays;
+        let scholar_visible =
+            matches!(active.as_ref(), Some((PageKind::Scholar, _, _, _, _))) && !overlays;
+        let scopus_visible =
+            matches!(active.as_ref(), Some((PageKind::Scopus, _, _, _, _))) && !overlays;
+        let cvf_visible =
+            matches!(active.as_ref(), Some((PageKind::CvfOpenAccess, _, _, _, _))) && !overlays;
+        let arxiv_visible =
+            matches!(active.as_ref(), Some((PageKind::Arxiv, _, _, _, _))) && !overlays;
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
@@ -11679,6 +12216,18 @@ impl OpenLiterature {
         }
         if let Some(page) = &self.papers_with_code_page {
             page.set_visible(papers_with_code_visible);
+        }
+        if let Some(page) = &self.scholar_page {
+            page.set_visible(scholar_visible);
+        }
+        if let Some(page) = &self.scopus_page {
+            page.set_visible(scopus_visible);
+        }
+        if let Some(page) = &self.cvf_page {
+            page.set_visible(cvf_visible);
+        }
+        if let Some(page) = &self.arxiv_page {
+            page.set_visible(arxiv_visible);
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -11797,6 +12346,18 @@ impl OpenLiterature {
                     papers_with_code_visible,
                     WebPageKind::PapersWithCode,
                 )
+                .into_any_element(),
+            Some((PageKind::Scholar, _, _, _, _)) => self
+                .render_web_page(window, cx, scholar_visible, WebPageKind::Scholar)
+                .into_any_element(),
+            Some((PageKind::Scopus, _, _, _, _)) => self
+                .render_web_page(window, cx, scopus_visible, WebPageKind::Scopus)
+                .into_any_element(),
+            Some((PageKind::CvfOpenAccess, _, _, _, _)) => self
+                .render_web_page(window, cx, cvf_visible, WebPageKind::CvfOpenAccess)
+                .into_any_element(),
+            Some((PageKind::Arxiv, _, _, _, _)) => self
+                .render_web_page(window, cx, arxiv_visible, WebPageKind::Arxiv)
                 .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
@@ -11923,6 +12484,7 @@ impl OpenLiterature {
             strip = strip.child(
                 div()
                     .id(ElementId::named_usize("workspace-tab", tab.id as usize))
+                    .relative()
                     .h_full()
                     .w(px(width))
                     .min_w(px(0.))
@@ -11948,12 +12510,6 @@ impl OpenLiterature {
                     .cursor_pointer()
                     .border_r_1()
                     .border_color(rgb(theme::colors().border))
-                    .border_t_1()
-                    .when(active, |element| {
-                        element
-                            .border_t_2()
-                            .border_color(rgb(theme::colors().accent))
-                    })
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
@@ -12051,7 +12607,26 @@ impl OpenLiterature {
                                     .child(ui::icon("x", 9., theme::colors().faint)),
                             )
                         },
-                    ),
+                    )
+                    .when(active, |element| {
+                        element.child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.))
+                                .left(px(0.))
+                                .right(px(0.))
+                                .h(px(2.))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(theme::colors().accent)),
+                                ),
+                        )
+                    }),
             );
         }
         if !self.show_sidebar {
@@ -13227,6 +13802,26 @@ impl OpenLiterature {
                         WebPageKind::PapersWithCode => tr!(
                             "论文列表正在加载，每篇论文旁会显示「导入」按钮。",
                             "Papers are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::Scholar => tr!(
+                            "搜索结果加载后，每条结果下方会显示「导入」按钮。若出现人机验证，请先在页面内完成。",
+                            "After results load, each result gets an Import button. Complete any human verification in the page first."
+                        )
+                        .to_string(),
+                        WebPageKind::Scopus => tr!(
+                            "搜索结果加载后，每条文献会显示「导入」按钮。机构登录或验证请在页面内完成。",
+                            "Each result gets an Import button after the search loads. Complete institutional login or verification in the page."
+                        )
+                        .to_string(),
+                        WebPageKind::CvfOpenAccess => tr!(
+                            "论文列表正在加载，每篇论文旁会显示「导入」按钮。",
+                            "The paper list is loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::Arxiv => tr!(
+                            "arXiv 页面正在加载；检索或列表页的每篇论文旁会显示「导入」按钮。",
+                            "arXiv is loading; search and listing pages will get an Import button for each paper."
                         )
                         .to_string(),
                     },
@@ -14672,6 +15267,12 @@ impl OpenLiterature {
                             "YouyaTranslate is translating page by page and laying out the result locally"
                         )
                         .to_string()
+                    } else if job.engine == PdfTranslationEngine::Coco {
+                        tr!(
+                            "椰子翻译正在云端处理，排队和进度会实时更新",
+                            "CocoTranslate is processing in the cloud; queue and progress update live"
+                        )
+                        .to_string()
                     } else {
                         tr!(
                             "正在通过 pdftranslator.org 免费翻译，排队位置会实时更新",
@@ -14718,8 +15319,8 @@ impl OpenLiterature {
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .opacity(if translation_active { 0.55 } else { 1.0 })
                         .tooltip(ui::tooltip(tr!(
-                            "选择有鸭译全篇翻译，或使用 pdftranslator 的每月免费额度",
-                            "Choose YouyaTranslate or pdftranslator's monthly free pages"
+                            "选择有鸭译、pdftranslator 或椰子翻译获取全文翻译",
+                            "Get full-document translation with YouyaTranslate, pdftranslator or CocoTranslate"
                         )))
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             let open = this
@@ -14736,12 +15337,11 @@ impl OpenLiterature {
                             };
                             cx.notify();
                         }))
-                        .child(ui::icon("sparkles", 11., theme::colors().purple))
                         .child(
                             div()
                                 .text_size(px(9.))
                                 .text_color(rgb(theme::colors().text))
-                                .child(tr!("获取翻译", "GET TRANSLATION")),
+                                .child(tr!("获取全文翻译", "GET FULL TRANSLATION")),
                         )
                         .child(ui::icon("chevron-down", 8., theme::colors().muted)),
                 )
@@ -19913,6 +20513,39 @@ fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
         })
     });
     files
+}
+
+fn coco_task_failure(code: &str) -> String {
+    let detail = match code {
+        "NO_TRANSLATABLE_TEXT" | "SCANNED_PDF" => tr!(
+            "PDF 中没有可翻译的文字，可能是扫描件",
+            "The PDF has no translatable text; it may be a scan"
+        ),
+        "UNDECODABLE_CHARS" => tr!(
+            "PDF 文字无法被正确解码",
+            "The PDF text could not be decoded"
+        ),
+        "ALREADY_TRANSLATED" => {
+            tr!("这份 PDF 已经是译文", "This PDF is already a translation")
+        }
+        "AUTH_FAILED" => tr!(
+            "椰子翻译账号鉴权失败，请重新登录",
+            "CocoTranslate authentication failed; sign in again"
+        ),
+        "SERVICE_UNAVAILABLE" => tr!(
+            "椰子翻译服务暂时不可用，请稍后重试",
+            "CocoTranslate is temporarily unavailable; try again later"
+        ),
+        _ => tr!(
+            "椰子翻译任务失败，请稍后重试",
+            "CocoTranslate failed; try again later"
+        ),
+    };
+    if code.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{detail}（{code}）")
+    }
 }
 
 fn pdf_translation_label(job: &PdfTranslationJob) -> String {

@@ -25,6 +25,18 @@ pub enum PageMessage {
         url: String,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default, rename = "pdfUrl")]
+        pdf_url: String,
+        #[serde(default)]
+        doi: String,
+        #[serde(default)]
+        authors: Vec<String>,
+        #[serde(default)]
+        publication: String,
+        #[serde(default)]
+        year: String,
+        #[serde(default, rename = "abstract")]
+        abstract_note: String,
         #[serde(default, rename = "codeUrl")]
         code_url: String,
         #[serde(default, rename = "projectUrl")]
@@ -186,7 +198,7 @@ mod platform {
     use gpui::{AnyElement, App, Window};
     use objc2::MainThreadMarker;
     use objc2::rc::{Allocated, Retained};
-    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
+    use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
     use objc2_foundation::{
         NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL, NSURLRequest,
@@ -201,6 +213,8 @@ mod platform {
     pub struct EmbeddedPage {
         view: gpui::NativeView,
         web_view: Retained<AnyObject>,
+        /// WKWebView keeps its UIDelegate weakly, so the page owns it.
+        _ui_delegate: Retained<AnyObject>,
     }
 
     impl EmbeddedPage {
@@ -217,6 +231,12 @@ mod platform {
             // SAFETY: The web view is created on the main thread and is not in
             // another view hierarchy.
             let web_view = unsafe { create_webview(script, messages, proxy.as_ref()) };
+            // SAFETY: The delegate is created on the main thread and retained
+            // by `EmbeddedPage` for the whole lifetime of the web view.
+            let ui_delegate = web_ui_delegate();
+            unsafe {
+                let _: () = msg_send![&*web_view, setUIDelegate: &*ui_delegate];
+            }
             let url = NSString::from_str(url);
             let url = NSURL::URLWithString(&url).ok_or_else(|| anyhow!("invalid web page URL"))?;
             let request = NSURLRequest::requestWithURL(&url);
@@ -227,7 +247,11 @@ mod platform {
             // another view hierarchy. GPUI owns its frame and visibility.
             let view = unsafe { gpui::NativeView::new(pointer, window, cx) }
                 .context("could not attach the web view to the window")?;
-            Ok(Self { view, web_view })
+            Ok(Self {
+                view,
+                web_view,
+                _ui_delegate: ui_delegate,
+            })
         }
 
         pub fn element(&self, _visible: bool) -> AnyElement {
@@ -296,6 +320,61 @@ mod platform {
                 initWithFrame: NSRect::ZERO,
                 configuration: &*configuration
             ]
+        }
+    }
+
+    /// `target="_blank"` and `window.open` otherwise ask WebKit to create a
+    /// second web view, which this tab cannot show. Load the request in the
+    /// current view and refuse the new window instead.
+    extern "C" fn create_web_view(
+        _this: &AnyObject,
+        _: Sel,
+        web_view: *mut AnyObject,
+        _configuration: *mut AnyObject,
+        navigation_action: *mut AnyObject,
+        _window_features: *mut AnyObject,
+    ) -> *mut AnyObject {
+        if web_view.is_null() || navigation_action.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: WebKit passes live objects for the duration of the delegate
+        // call; the request is retained by the navigation action.
+        unsafe {
+            let request: *mut AnyObject = msg_send![navigation_action, request];
+            if !request.is_null() {
+                let _: *mut AnyObject = msg_send![&*web_view, loadRequest: request];
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    fn ui_delegate_class() -> &'static AnyClass {
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let mut builder = ClassBuilder::new(c"OpenLiteratureWebUIDelegate", class!(NSObject))
+                .expect("the web UI delegate class is only registered here");
+            if let Some(protocol) = AnyProtocol::get(c"WKUIDelegate") {
+                builder.add_protocol(protocol);
+            }
+            // SAFETY: The function matches
+            // `-webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:`.
+            unsafe {
+                builder.add_method(
+                    sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
+                    create_web_view
+                        as extern "C" fn(_, _, _, _, _, _) -> *mut AnyObject,
+                );
+            }
+            builder.register()
+        })
+    }
+
+    fn web_ui_delegate() -> Retained<AnyObject> {
+        // SAFETY: The class was built from NSObject and the returned delegate
+        // is retained by the caller for the web view's lifetime.
+        unsafe {
+            let delegate: Allocated<AnyObject> = msg_send![ui_delegate_class(), alloc];
+            msg_send![delegate, init]
         }
     }
 
@@ -678,6 +757,12 @@ mod tests {
                 branch: "arxiv".to_string(),
                 url: "https://arxiv.org/abs/2612.37726".to_string(),
                 title: Some("A paper".to_string()),
+                pdf_url: String::new(),
+                doi: String::new(),
+                authors: Vec::new(),
+                publication: String::new(),
+                year: String::new(),
+                abstract_note: String::new(),
                 code_url: "https://github.com/example/repo".to_string(),
                 project_url: "https://example.org/project".to_string(),
             })
@@ -693,6 +778,12 @@ mod tests {
                 branch: "venue".to_string(),
                 url: String::new(),
                 title: None,
+                pdf_url: String::new(),
+                doi: String::new(),
+                authors: Vec::new(),
+                publication: String::new(),
+                year: String::new(),
+                abstract_note: String::new(),
                 code_url: String::new(),
                 project_url: String::new(),
             })

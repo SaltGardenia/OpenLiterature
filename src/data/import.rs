@@ -86,10 +86,27 @@ pub fn import_with_pdf(
     commit_paper(root, paper, pdf_bytes, pdf_error)
 }
 
-/// Result of importing one papers.cool row.
-pub enum CoolPaperImport {
+/// Result of importing one row from an embedded paper page.
+pub enum PageImport {
     Imported(ImportSummary),
     AlreadyInLibrary { title: String },
+}
+
+/// Metadata scraped from an embedded online-library page. The upstream page is
+/// still fetched when possible, but Scholar and Scopus often hide it behind a
+/// challenge or an institutional login, so these values are the fallback.
+#[derive(Default)]
+pub struct WebImportRequest {
+    pub url: String,
+    pub pdf_url: String,
+    pub doi: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub publication: String,
+    pub year: String,
+    pub abstract_note: String,
+    pub code_url: String,
+    pub project_url: String,
 }
 
 /// SQLite has a short busy timeout, so serialize papers.cool imports rather
@@ -107,7 +124,7 @@ pub fn import_coolpaper(
     upstream_url: &str,
     code_url: &str,
     project_url: &str,
-) -> Result<CoolPaperImport> {
+) -> Result<PageImport> {
     let _guard = COOLPAPER_IMPORT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -116,10 +133,8 @@ pub fn import_coolpaper(
     if id.is_empty() {
         bail!("papers.cool 条目缺少标识");
     }
-    if !id
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-'))
-    {
+    let valid_id = valid_page_import_id(branch, id);
+    if !valid_id {
         bail!("无效的 papers.cool 标识");
     }
 
@@ -136,11 +151,315 @@ pub fn import_coolpaper(
         paper.project_url = project_url.trim().to_string();
     }
     if let Some(title) = existing_title(root, &paper)? {
-        return Ok(CoolPaperImport::AlreadyInLibrary { title });
+        return Ok(PageImport::AlreadyInLibrary { title });
     }
     let (pdf_bytes, pdf_error) = prepare_pdf(&agent, &paper.pdf_url);
     let summary = commit_paper(root, paper, pdf_bytes, pdf_error)?;
-    Ok(CoolPaperImport::Imported(summary))
+    Ok(PageImport::Imported(summary))
+}
+
+/// Import one row from Google Scholar, Scopus or CVF Open Access. Prefer a DOI
+/// when the row exposes one, then the row's own page metadata, and finally the
+/// metadata scraped from the result list.
+pub fn import_web_page(root: &Path, request: &WebImportRequest) -> Result<PageImport> {
+    let _guard = COOLPAPER_IMPORT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let agent = http_agent();
+    let mut paper = paper_from_web_request(request);
+    let mut fetched = if paper.doi.is_empty() {
+        None
+    } else {
+        fetch_crossref(&agent, &paper.doi).ok()
+    };
+    let mut from_doi = fetched.is_some();
+    if fetched.is_none() && is_http_url(&paper.url) && !looks_like_pdf(&paper.url) {
+        fetched = fetch_text(&agent, &paper.url)
+            .ok()
+            .and_then(|html| parse_web_metadata(&html, &paper.url));
+        from_doi = false;
+    }
+    if let Some(fetched) = fetched {
+        merge_web_metadata(&mut paper, fetched, from_doi);
+    }
+    if paper.title.trim().is_empty() {
+        bail!("未能从该页面读取文献标题");
+    }
+    if is_http_url(&request.pdf_url) {
+        paper.pdf_url = request.pdf_url.trim().to_string();
+    }
+    if is_http_url(&request.code_url) {
+        paper.code_url = request.code_url.trim().to_string();
+    }
+    if is_http_url(&request.project_url) {
+        paper.project_url = request.project_url.trim().to_string();
+    }
+    if paper.pdf_url.is_empty() && looks_like_pdf(&paper.url) {
+        paper.pdf_url = paper.url.clone();
+    }
+    if let Some(title) = existing_title(root, &paper)? {
+        return Ok(PageImport::AlreadyInLibrary { title });
+    }
+    let (pdf_bytes, pdf_error) = prepare_pdf(&agent, &paper.pdf_url);
+    let summary = commit_paper(root, paper, pdf_bytes, pdf_error)?;
+    Ok(PageImport::Imported(summary))
+}
+
+fn valid_page_import_id(branch: &str, id: &str) -> bool {
+    id.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-'))
+        || (branch == "arxiv"
+            && id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '.' | '_' | '-' | '/')))
+}
+
+fn paper_from_web_request(request: &WebImportRequest) -> Paper {
+    let doi = normalize_doi(&request.doi);
+    let year = request.year.trim().to_string();
+    Paper {
+        arxiv_id: None,
+        title: clean_meta_text(&request.title),
+        authors: request
+            .authors
+            .iter()
+            .filter_map(|name| {
+                let (first, last) = split_web_author(name);
+                if first.is_empty() && last.is_empty() {
+                    None
+                } else {
+                    Some((first, last))
+                }
+            })
+            .collect(),
+        date: year,
+        publication: clean_meta_text(&request.publication),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi,
+        url: request.url.trim().to_string(),
+        publisher: String::new(),
+        abstract_note: clean_meta_text(&request.abstract_note),
+        item_type: "journalArticle".to_string(),
+        tags: Vec::new(),
+        pdf_url: request.pdf_url.trim().to_string(),
+        code_url: String::new(),
+        project_url: String::new(),
+    }
+}
+
+fn merge_web_metadata(paper: &mut Paper, fetched: Paper, prefer_authors: bool) {
+    if paper.title.trim().is_empty() {
+        paper.title = fetched.title;
+    }
+    if paper.authors.is_empty() || (prefer_authors && !fetched.authors.is_empty()) {
+        paper.authors = fetched.authors;
+    }
+    if paper.date.is_empty() {
+        paper.date = fetched.date;
+    }
+    if paper.publication.is_empty() {
+        paper.publication = fetched.publication;
+    }
+    if paper.publisher.is_empty() {
+        paper.publisher = fetched.publisher;
+    }
+    if paper.abstract_note.is_empty() {
+        paper.abstract_note = fetched.abstract_note;
+    }
+    if paper.doi.is_empty() {
+        paper.doi = fetched.doi;
+    }
+    if paper.volume.is_empty() {
+        paper.volume = fetched.volume;
+    }
+    if paper.issue.is_empty() {
+        paper.issue = fetched.issue;
+    }
+    if paper.pages.is_empty() {
+        paper.pages = fetched.pages;
+    }
+    if paper.pdf_url.is_empty() {
+        paper.pdf_url = fetched.pdf_url;
+    }
+    if fetched.item_type == "conferencePaper" {
+        paper.item_type = fetched.item_type;
+    }
+}
+
+fn parse_web_metadata(html: &str, page_url: &str) -> Option<Paper> {
+    let title = first_meta(html, &["citation_title", "og:title", "twitter:title"])
+        .or_else(|| html_title(html))?;
+    let title = clean_meta_text(&title);
+    if title.is_empty() {
+        return None;
+    }
+    let authors = all_meta(html, &["citation_author", "citation_authors"])
+        .into_iter()
+        .flat_map(|value| {
+            value
+                .split([';', '|'])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| split_web_author(name))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let date = first_meta(
+        html,
+        &[
+            "citation_publication_date",
+            "citation_date",
+            "citation_year",
+            "dc.date",
+            "date",
+        ],
+    )
+    .unwrap_or_default();
+    let publication = first_meta(
+        html,
+        &[
+            "citation_journal_title",
+            "citation_conference_title",
+            "citation_inbook_title",
+            "citation_book_title",
+            "og:site_name",
+        ],
+    )
+    .unwrap_or_default();
+    let publisher = first_meta(html, &["citation_publisher"]).unwrap_or_default();
+    let doi = normalize_doi(&first_meta(html, &["citation_doi", "doi"]).unwrap_or_default());
+    let pdf_url = first_meta(html, &["citation_pdf_url"])
+        .map(|url| url.split("||").next().unwrap_or(&url).trim().to_string())
+        .filter(|url| is_http_url(url))
+        .unwrap_or_default();
+    let abstract_note = first_meta(
+        html,
+        &["citation_abstract", "description", "og:description"],
+    )
+    .map(|text| clean_meta_text(&text))
+    .or_else(|| element_text_by_id(html, "abstract"))
+    .unwrap_or_default();
+    let volume = first_meta(html, &["citation_volume"]).unwrap_or_default();
+    let issue = first_meta(html, &["citation_issue"]).unwrap_or_default();
+    let first_page = first_meta(html, &["citation_firstpage"]);
+    let last_page = first_meta(html, &["citation_lastpage"]);
+    let pages = match (first_page, last_page) {
+        (Some(first), Some(last)) if first != last => format!("{first}-{last}"),
+        (Some(first), _) => first,
+        _ => String::new(),
+    };
+    let conference = first_meta(html, &["citation_conference_title"]).is_some();
+    Some(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date: clean_meta_text(&date),
+        publication: clean_meta_text(&publication),
+        volume: clean_meta_text(&volume),
+        issue: clean_meta_text(&issue),
+        pages,
+        doi,
+        url: page_url.to_string(),
+        publisher: clean_meta_text(&publisher),
+        abstract_note,
+        item_type: if conference {
+            "conferencePaper".to_string()
+        } else {
+            "journalArticle".to_string()
+        },
+        tags: Vec::new(),
+        pdf_url,
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn first_meta(html: &str, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| meta_content(html, name))
+        .map(|text| clean_meta_text(&text))
+}
+
+fn all_meta(html: &str, names: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<meta") {
+        let after = &rest[start + 5..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..end];
+        rest = &after[end + 1..];
+        let attributes = tag_attributes(tag);
+        let matches_name = attributes.iter().any(|(key, value)| {
+            (key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("property"))
+                && names.iter().any(|name| value.eq_ignore_ascii_case(name))
+        });
+        if !matches_name {
+            continue;
+        }
+        if let Some((_, content)) = attributes
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("content"))
+        {
+            let content = content.trim();
+            if !content.is_empty() {
+                values.push(content.to_string());
+            }
+        }
+    }
+    values
+}
+
+fn html_title(html: &str) -> Option<String> {
+    let start = html.find("<title")?;
+    let after = &html[start..];
+    let open_end = after.find('>')?;
+    let body = &after[open_end + 1..];
+    let close = body.find("</title>")?;
+    Some(clean_meta_text(&body[..close]))
+}
+
+fn element_text_by_id(html: &str, id: &str) -> Option<String> {
+    let needle = format!("id=\"{id}\"");
+    let start = html.find(&needle)?;
+    let after = &html[start..];
+    let open_end = after.find('>')?;
+    let body = &after[open_end + 1..];
+    let close = body.find("</div>")?;
+    let text = clean_meta_text(&body[..close]);
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn split_web_author(name: &str) -> (String, String) {
+    let name = clean_meta_text(name);
+    if let Some((last, first)) = name.split_once(',') {
+        return (first.trim().to_string(), last.trim().to_string());
+    }
+    split_name(&name)
+}
+
+fn normalize_doi(raw: &str) -> String {
+    let raw = raw.trim().trim_end_matches(['.', ',', ';', ')', ']', '}']);
+    let raw = raw
+        .strip_prefix("https://doi.org/")
+        .or_else(|| raw.strip_prefix("http://doi.org/"))
+        .or_else(|| raw.strip_prefix("https://dx.doi.org/"))
+        .or_else(|| raw.strip_prefix("http://dx.doi.org/"))
+        .or_else(|| raw.strip_prefix("doi:"))
+        .unwrap_or(raw);
+    raw.trim().to_string()
+}
+
+fn looks_like_pdf(url: &str) -> bool {
+    url.to_ascii_lowercase()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .ends_with(".pdf")
 }
 
 fn fetch_coolpaper_page(agent: &ureq::Agent, id: &str, upstream_url: &str) -> Result<Paper> {
@@ -218,7 +537,8 @@ fn meta_content(html: &str, name: &str) -> Option<String> {
         rest = &after[end + 1..];
         let attributes = tag_attributes(tag);
         let matches_name = attributes.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("name") && value.eq_ignore_ascii_case(name)
+            (key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("property"))
+                && value.eq_ignore_ascii_case(name)
         });
         if !matches_name {
             continue;
@@ -721,14 +1041,18 @@ fn parse_identifier(input: &str) -> Result<(Identifier, String)> {
     let lower = trimmed.to_lowercase();
 
     if lower.contains("arxiv.org/abs/") || lower.contains("arxiv.org/pdf/") {
-        let id = trimmed
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".pdf")
+        let marker = if lower.contains("arxiv.org/abs/") {
+            "arxiv.org/abs/"
+        } else {
+            "arxiv.org/pdf/"
+        };
+        let start = lower.find(marker).unwrap_or_default() + marker.len();
+        let id = trimmed[start..]
             .split(['?', '#'])
             .next()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .trim_end_matches(".pdf");
         return Ok((Identifier::Arxiv, id.to_string()));
     }
     if let Some(rest) = lower.strip_prefix("arxiv:") {
@@ -754,7 +1078,22 @@ fn parse_identifier(input: &str) -> Result<(Identifier, String)> {
 }
 
 fn is_arxiv_id(value: &str) -> bool {
-    let base = value.split('v').next().unwrap_or(value);
+    let base = match value.rsplit_once('v') {
+        Some((base, version))
+            if !version.is_empty() && version.chars().all(|ch| ch.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => value,
+    };
+    if let Some((archive, number)) = base.split_once('/') {
+        return !archive.is_empty()
+            && archive
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.'))
+            && number.len() == 7
+            && number.chars().all(|ch| ch.is_ascii_digit());
+    }
     let mut parts = base.split('.');
     matches!(
         (parts.next(), parts.next(), parts.next()),
@@ -1126,10 +1465,29 @@ mod tests {
             (Identifier::Arxiv, "1810.04805".to_string())
         );
         assert_eq!(
+            parse_identifier("https://arxiv.org/abs/hep-th/9901001").unwrap(),
+            (Identifier::Arxiv, "hep-th/9901001".to_string())
+        );
+        assert_eq!(
+            parse_identifier("https://arxiv.org/pdf/math.GT/0309136v2.pdf").unwrap(),
+            (Identifier::Arxiv, "math.GT/0309136v2".to_string())
+        );
+        assert!(is_arxiv_id("1706.03762v5"));
+        assert!(is_arxiv_id("hep-th/9901001"));
+        assert!(!is_arxiv_id("not a paper"));
+        assert_eq!(
             parse_identifier("https://doi.org/10.1145/3292500.3330701").unwrap(),
             (Identifier::Doi, "10.1145/3292500.3330701".to_string())
         );
         assert!(parse_identifier("not a paper").is_err());
+    }
+
+    #[test]
+    fn accepts_old_style_arxiv_ids_only_for_arxiv() {
+        assert!(valid_page_import_id("arxiv", "hep-th/9901001"));
+        assert!(valid_page_import_id("arxiv", "2501.12345"));
+        assert!(!valid_page_import_id("venue", "hep-th/9901001"));
+        assert!(!valid_page_import_id("arxiv", "bad id"));
     }
 
     #[test]
@@ -1140,6 +1498,107 @@ mod tests {
         );
         assert_eq!(slugify("中文标题"), "");
         assert_eq!(truncate("a-b-c-d", 4), "a-b");
+    }
+
+    const WEB_PAPER_PAGE: &str = r#"<!DOCTYPE html><html><head>
+<meta name="citation_title" content="Deterministic Image-to-Image Translation">
+<meta name="citation_author" content="Xiao, Bohan">
+<meta name="citation_author" content="Wang, Peiyong">
+<meta name="citation_publication_date" content="2025">
+<meta name="citation_conference_title" content="Proceedings of CVPR">
+<meta name="citation_firstpage" content="28232">
+<meta name="citation_lastpage" content="28241">
+<meta name="citation_pdf_url" content="https://openaccess.thecvf.com/paper.pdf">
+</head><body><div id="abstract">A deterministic bridge model &amp; experiments.</div></body></html>"#;
+
+    #[test]
+    fn parses_online_library_highwire_metadata() {
+        let paper =
+            parse_web_metadata(WEB_PAPER_PAGE, "https://openaccess.thecvf.com/paper.html").unwrap();
+        assert_eq!(paper.title, "Deterministic Image-to-Image Translation");
+        assert_eq!(
+            paper.authors,
+            vec![
+                ("Bohan".to_string(), "Xiao".to_string()),
+                ("Peiyong".to_string(), "Wang".to_string()),
+            ]
+        );
+        assert_eq!(paper.date, "2025");
+        assert_eq!(paper.publication, "Proceedings of CVPR");
+        assert_eq!(paper.pages, "28232-28241");
+        assert_eq!(
+            paper.abstract_note,
+            "A deterministic bridge model & experiments."
+        );
+        assert_eq!(paper.pdf_url, "https://openaccess.thecvf.com/paper.pdf");
+        assert_eq!(paper.item_type, "conferencePaper");
+    }
+
+    #[test]
+    fn falls_back_to_scraped_result_metadata() {
+        let paper = paper_from_web_request(&WebImportRequest {
+            title: "A result card title".to_string(),
+            authors: vec!["Ada Lovelace".to_string()],
+            publication: "Journal of Tests".to_string(),
+            year: "2024".to_string(),
+            doi: "https://doi.org/10.1000/example.".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(paper.title, "A result card title");
+        assert_eq!(
+            paper.authors,
+            vec![("Ada".to_string(), "Lovelace".to_string())]
+        );
+        assert_eq!(paper.doi, "10.1000/example");
+        assert_eq!(paper.date, "2024");
+    }
+
+    #[test]
+    fn prefers_crossref_authors_when_doi_resolves() {
+        let mut paper = paper_from_web_request(&WebImportRequest {
+            title: "Attention Is All You Need".to_string(),
+            authors: vec!["A Vaswani".to_string()],
+            ..Default::default()
+        });
+        let fetched = paper_from_web_request(&WebImportRequest {
+            title: "Attention Is All You Need".to_string(),
+            authors: vec!["Ashish Vaswani".to_string()],
+            ..Default::default()
+        });
+        merge_web_metadata(&mut paper, fetched, true);
+        assert_eq!(
+            paper.authors,
+            vec![("Ashish".to_string(), "Vaswani".to_string())]
+        );
+
+        let mut scraped_page = paper_from_web_request(&WebImportRequest {
+            title: "Attention Is All You Need".to_string(),
+            authors: vec!["A Vaswani".to_string()],
+            ..Default::default()
+        });
+        let page_metadata = paper_from_web_request(&WebImportRequest {
+            title: "Attention Is All You Need".to_string(),
+            authors: vec!["Ashish Vaswani".to_string()],
+            ..Default::default()
+        });
+        merge_web_metadata(&mut scraped_page, page_metadata, false);
+        assert_eq!(
+            scraped_page.authors,
+            vec![("A".to_string(), "Vaswani".to_string())]
+        );
+    }
+
+    #[test]
+    fn normalizes_doi_from_page_links() {
+        assert_eq!(
+            normalize_doi("https://doi.org/10.1000/example."),
+            "10.1000/example"
+        );
+        assert_eq!(
+            normalize_doi("https://dx.doi.org/10.1000/example)."),
+            "10.1000/example"
+        );
+        assert_eq!(normalize_doi("doi:10.1000/example"), "10.1000/example");
     }
 
     const COOLPAPER_PAGE: &str = r#"<!DOCTYPE html><html><head>
