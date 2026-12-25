@@ -344,6 +344,12 @@ pub fn workspace_conversations_path(root: &Path) -> PathBuf {
     workspace_config_dir(root).join(CONVERSATIONS_FILE)
 }
 
+/// Scheduled automations and their run history live with the workspace so a
+/// synced library carries its plans to another machine.
+pub fn workspace_automations_path(root: &Path) -> PathBuf {
+    workspace_config_dir(root).join("automations.json")
+}
+
 /// `config_path` resolves against the active workspace. Before a workspace has
 /// been selected it falls back to the locator path, which is also the legacy
 /// pre-workspace config location on existing installations.

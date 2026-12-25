@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{
-        ChatMessage, TodoItem, TodoStatus, Usage, config, llm, mcp, permissions, skills, tools,
+        ChatMessage, TodoItem, TodoStatus, Usage, automation, config, llm, mcp, permissions,
+        skills, tools,
     },
     i18n::tr,
     theme,
@@ -48,6 +49,15 @@ pub enum AgentEvent {
     OpenSkills,
     OpenMcp,
     CloseSidebar,
+    /// A scheduled or manual automation turn reached a terminal state. The app
+    /// writes the outcome back to the automation store.
+    AutomationFinished {
+        automation_id: String,
+        run_id: String,
+        trigger: automation::Trigger,
+        outcome: automation::RunOutcome,
+        error: Option<String>,
+    },
 }
 
 impl EventEmitter<AgentEvent> for AgentPanel {}
@@ -211,6 +221,34 @@ struct ConversationStore {
     conversations: Vec<StoredConversation>,
 }
 
+/// One dispatch handed to the Agent panel. The panel is the only execution
+/// runtime available to scheduled work, so automations are serialized through
+/// this queue instead of starting a second hidden transcript.
+#[derive(Clone, Debug)]
+pub struct AutomationRunRequest {
+    pub automation_id: String,
+    pub run_id: String,
+    pub title: String,
+    pub prompt: String,
+    pub target_conversation_id: Option<String>,
+    pub model_selection: Option<automation::ModelSelection>,
+    pub mode: Option<permissions::PermissionMode>,
+    pub trigger: automation::Trigger,
+}
+
+#[derive(Clone, Debug)]
+struct PendingAutomationRun {
+    request: AutomationRunRequest,
+    session_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveAutomationRun {
+    automation_id: String,
+    run_id: String,
+    trigger: automation::Trigger,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashKind {
     Skill,
@@ -327,6 +365,17 @@ pub struct AgentPanel {
     last_scroll: Instant,
     pending_submit: bool,
     pending_scheduled: Option<String>,
+    /// Scheduled work queued by the app; rendered into the transcript only
+    /// when the panel is idle.
+    pending_automation: Option<PendingAutomationRun>,
+    /// Identity of the automation turn currently running in this transcript.
+    automation_run: Option<ActiveAutomationRun>,
+    /// Per-run model override. It never mutates the user's active route.
+    run_route_override: Option<(String, String)>,
+    /// The user's permission choice before a scheduled run borrowed the panel.
+    permission_before_automation: Option<permissions::PermissionMode>,
+    /// First persisted title for a new automation conversation.
+    pending_conversation_title: Option<String>,
 }
 
 impl AgentPanel {
@@ -458,6 +507,11 @@ impl AgentPanel {
             last_scroll: Instant::now(),
             pending_submit: false,
             pending_scheduled: None,
+            pending_automation: None,
+            automation_run: None,
+            run_route_override: None,
+            permission_before_automation: None,
+            pending_conversation_title: None,
         };
         panel.slash_interceptor = Some(panel.install_slash_interceptor(cx));
         panel
@@ -520,6 +574,162 @@ impl AgentPanel {
             self.pending_scheduled = Some(prompt);
             cx.notify();
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.running
+            || self.pending_submit
+            || self.automation_run.is_some()
+            || self.pending_automation.is_some()
+            || self.pending_scheduled.is_some()
+    }
+
+    pub fn active_automation(&self) -> Option<(String, String, automation::Trigger)> {
+        self.automation_run
+            .as_ref()
+            .map(|run| (run.automation_id.clone(), run.run_id.clone(), run.trigger))
+    }
+
+    /// Queue one automation dispatch. Returns the conversation id the run will
+    /// use, or `None` when the panel is busy. A conversation-bound automation
+    /// reuses its conversation; a form-created automation opens a fresh one.
+    pub fn queue_automation(
+        &mut self,
+        request: AutomationRunRequest,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.is_busy() {
+            return None;
+        }
+        let target_usable = request.target_conversation_id.as_deref().is_some_and(|id| {
+            self.conversation_id.as_deref() == Some(id)
+                || self
+                    .history
+                    .iter()
+                    .any(|conversation| conversation.id == id)
+        });
+        let session_id = if target_usable {
+            request.target_conversation_id.clone().unwrap_or_default()
+        } else {
+            format!("automation-{}", uuid::Uuid::new_v4())
+        };
+        self.pending_automation = Some(PendingAutomationRun {
+            request,
+            session_id: session_id.clone(),
+        });
+        cx.notify();
+        Some(session_id)
+    }
+
+    fn begin_pending_automation(
+        &mut self,
+        pending: PendingAutomationRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = pending.request;
+        let target = request
+            .target_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(target) = target {
+            if self.conversation_id.as_deref() != Some(target) {
+                self.persist_conversation();
+                if let Some(record) = self
+                    .history
+                    .iter()
+                    .find(|conversation| conversation.id == target)
+                    .cloned()
+                {
+                    self.apply_conversation_record(record);
+                } else {
+                    self.reset_conversation(cx);
+                    self.conversation_id = Some(pending.session_id.clone());
+                    self.pending_conversation_title = Some(request.title.clone());
+                }
+            }
+        } else {
+            self.reset_conversation(cx);
+            self.conversation_id = Some(pending.session_id.clone());
+            self.pending_conversation_title = Some(request.title.clone());
+        }
+        if self.permission_before_automation.is_none() {
+            self.permission_before_automation = Some(self.permission);
+        }
+        self.permission = request.mode.unwrap_or_default();
+        self.run_route_override = request
+            .model_selection
+            .as_ref()
+            .filter(|selection| selection.is_valid())
+            .map(|selection| (selection.provider_id.clone(), selection.model_id.clone()));
+        self.automation_run = Some(ActiveAutomationRun {
+            automation_id: request.automation_id,
+            run_id: request.run_id,
+            trigger: request.trigger,
+        });
+        self.input
+            .update(cx, |input, cx| input.set_value(request.prompt, window, cx));
+        self.pending_submit = true;
+        self.status = tr!("正在启动定时任务…", "Starting scheduled task…").to_string();
+        cx.notify();
+    }
+
+    fn effective_route(&self) -> Option<(&config::ProviderConfig, String)> {
+        if let Some((provider_id, model_id)) = &self.run_route_override
+            && let Some(provider) = self.config.provider(provider_id)
+            && provider.enabled
+            && provider.models.iter().any(|model| model == model_id)
+        {
+            return Some((provider, model_id.clone()));
+        }
+        self.config.active_route()
+    }
+
+    fn effective_context_limit(&self) -> u64 {
+        self.effective_route()
+            .and_then(|(provider, model)| provider.context_limit_for(&model))
+            .unwrap_or(DEFAULT_CONTEXT_LIMIT)
+    }
+
+    fn tool_session(&self) -> tools::ToolSession {
+        let model_selection =
+            self.effective_route()
+                .map(|(provider, model)| automation::ModelSelection {
+                    provider_id: provider.id.clone(),
+                    model_id: model,
+                });
+        tools::ToolSession {
+            conversation_id: self.conversation_id.clone(),
+            automation_id: self
+                .automation_run
+                .as_ref()
+                .map(|run| run.automation_id.clone()),
+            model_selection,
+            permission: self.permission,
+        }
+    }
+
+    fn finish_automation_run(
+        &mut self,
+        outcome: automation::RunOutcome,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.automation_run.take() else {
+            return;
+        };
+        self.run_route_override = None;
+        if let Some(permission) = self.permission_before_automation.take() {
+            self.permission = permission;
+        }
+        cx.emit(AgentEvent::AutomationFinished {
+            automation_id: run.automation_id,
+            run_id: run.run_id,
+            trigger: run.trigger,
+            outcome,
+            error,
+        });
     }
 
     /// Offer the current library-tree selection as inline references above the
@@ -866,9 +1076,12 @@ impl AgentPanel {
     /// workspace. Used when switching to another workspace, whose transcript
     /// must not receive the previous workspace's conversation.
     fn clear_conversation(&mut self, cx: &mut Context<Self>) {
+        self.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
         self.generation = self.generation.wrapping_add(1);
         self.stop.store(true, Ordering::Relaxed);
         self.running = false;
+        self.run_route_override = None;
+        self.pending_conversation_title = None;
         self.messages.clear();
         self.conversation_id = None;
         self.ephemeral_system = None;
@@ -918,9 +1131,13 @@ impl AgentPanel {
                 id
             }
         };
+        let title = self
+            .pending_conversation_title
+            .take()
+            .unwrap_or_else(|| conversation_title(&self.messages));
         let record = StoredConversation {
             id: id.clone(),
-            title: conversation_title(&self.messages),
+            title,
             updated_at: now_secs(),
             messages: self.messages.clone(),
         };
@@ -939,6 +1156,22 @@ impl AgentPanel {
         else {
             return;
         };
+        self.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
+        self.apply_conversation_record(record);
+        self.status = if self.config.active_route().is_some() {
+            tr!("已载入历史对话", "History loaded").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Load a transcript without touching the composer. Used when a scheduled
+    /// run is resumed in its bound conversation.
+    fn apply_conversation_record(&mut self, record: StoredConversation) {
         self.generation = self.generation.wrapping_add(1);
         self.stop.store(true, Ordering::Relaxed);
         self.running = false;
@@ -957,17 +1190,9 @@ impl AgentPanel {
         self.error = None;
         self.history_menu = false;
         self.model_menu = false;
-        self.status = if self.config.active_route().is_some() {
-            tr!("已载入历史对话", "History loaded").to_string()
-        } else {
-            tr!("尚未配置模型", "No model configured").to_string()
-        };
+        self.pending_conversation_title = None;
         self.expanded_reasoning.clear();
         self.expanded_tools.clear();
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.scroll_to_bottom();
-        cx.notify();
     }
 
     fn rebuild_transcript(&mut self) {
@@ -1189,14 +1414,14 @@ impl AgentPanel {
         if text.is_empty() {
             return;
         }
-        if self.config.active_route().is_none() {
-            self.error = Some(
-                tr!(
-                    "尚未配置供应商和模型。请先在设置页添加，或从 ZCode 导入。",
-                    "No provider/model configured. Add one in Settings or import from ZCode."
-                )
-                .to_string(),
-            );
+        if self.effective_route().is_none() {
+            let message = tr!(
+                "尚未配置供应商和模型。请先在设置页添加，或从 ZCode 导入。",
+                "No provider/model configured. Add one in Settings or import from ZCode."
+            )
+            .to_string();
+            self.error = Some(message.clone());
+            self.finish_automation_run(automation::RunOutcome::Failed, Some(message), cx);
             cx.notify();
             return;
         }
@@ -1238,7 +1463,7 @@ impl AgentPanel {
     }
 
     fn needs_compaction(&self) -> bool {
-        self.context_tokens >= compact_trigger(context_limit(&self.config))
+        self.context_tokens >= compact_trigger(self.effective_context_limit())
             && self.context_tokens > self.compaction_cooldown
             && plan_compaction(&self.messages).is_some()
     }
@@ -1246,7 +1471,7 @@ impl AgentPanel {
     fn begin_compaction(&mut self, cx: &mut Context<Self>) -> Option<CompactionSpec> {
         let plan = plan_compaction(&self.messages)?;
         let (provider_name, endpoint, api_key, model) = {
-            let (provider, model) = self.config.active_route()?;
+            let (provider, model) = self.effective_route()?;
             (
                 provider.name.clone(),
                 provider.endpoint(),
@@ -1287,7 +1512,7 @@ impl AgentPanel {
         self.persist_conversation();
         let new_tokens = estimate_messages_tokens(&self.messages);
         self.context_tokens = new_tokens;
-        let cooldown = (context_limit(&self.config) / 20).clamp(1_000, 4_000);
+        let cooldown = (self.effective_context_limit() / 20).clamp(1_000, 4_000);
         self.compaction_cooldown = new_tokens.saturating_add(cooldown);
         self.status = tr!("上下文已压缩", "Context compacted").to_string();
         self.push_notice(
@@ -1307,7 +1532,7 @@ impl AgentPanel {
     }
 
     fn fail_compaction(&mut self, message: String, cx: &mut Context<Self>) {
-        let backoff = (context_limit(&self.config) / 10).clamp(1_000, 10_000);
+        let backoff = (self.effective_context_limit() / 10).clamp(1_000, 10_000);
         self.compaction_cooldown = self.context_tokens.saturating_add(backoff);
         self.status = tr!("上下文压缩失败", "Context compaction failed").to_string();
         self.push_notice(
@@ -1325,7 +1550,7 @@ impl AgentPanel {
     }
 
     fn prepare_request(&self) -> Option<RequestSpec> {
-        let (provider, model) = self.config.active_route()?;
+        let (provider, model) = self.effective_route()?;
         let selected_line = match (self.selected, self.selected_title.as_ref()) {
             (Some(id), Some(title)) => format!("当前打开的条目：{title}（item_id={id}）。"),
             _ => "当前没有打开条目。".to_string(),
@@ -1367,7 +1592,11 @@ impl AgentPanel {
             api_key: provider.api_key.clone(),
             model,
             messages,
-            tools: tools::specs_for(&self.loaded_tool_groups),
+            tools: if self.automation_run.is_some() {
+                tools::specs_for_automation_run(&self.loaded_tool_groups)
+            } else {
+                tools::specs_for(&self.loaded_tool_groups)
+            },
             max_steps: self.config.max_steps(),
         })
     }
@@ -1503,6 +1732,7 @@ impl AgentPanel {
                                 return;
                             }
                             this.running = false;
+                            this.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
                             this.status = tr!("已停止", "Stopped").to_string();
                             this.push_notice(
                                 tr!("已停止本轮任务。", "This turn was stopped."),
@@ -1690,6 +1920,11 @@ impl AgentPanel {
                                     false,
                                 );
                                 this.running = false;
+                                this.finish_automation_run(
+                                    automation::RunOutcome::Stopped,
+                                    None,
+                                    cx,
+                                );
                                 this.status = tr!("已停止", "Stopped").to_string();
                             } else {
                                 this.finish_error(message, cx);
@@ -1737,6 +1972,7 @@ impl AgentPanel {
                             return;
                         }
                         this.running = false;
+                        this.finish_automation_run(automation::RunOutcome::Succeeded, None, cx);
                         this.status = tr!("完成", "Done").to_string();
                         this.scroll_to_bottom();
                         cx.emit(AgentEvent::LibraryChanged);
@@ -1808,15 +2044,19 @@ impl AgentPanel {
                         let worker_permission = this
                             .update(cx, |this, _| this.permission)
                             .unwrap_or_default();
+                        let worker_session = this
+                            .update(cx, |this, _| this.tool_session())
+                            .unwrap_or_default();
                         cx.background_executor()
                             .spawn(async move {
-                                tools::execute(
+                                tools::execute_with_session(
                                     &worker_root,
                                     selected,
                                     &worker_name,
                                     &worker_args,
                                     &worker_cancel,
                                     worker_permission,
+                                    &worker_session,
                                 )
                             })
                             .await
@@ -1886,6 +2126,7 @@ impl AgentPanel {
                         }
                         this.push_notice(tr!("已停止本轮任务。", "This turn was stopped."), false);
                         this.running = false;
+                        this.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
                         this.status = tr!("已停止", "Stopped").to_string();
                         cx.notify();
                     });
@@ -1983,6 +2224,7 @@ impl AgentPanel {
         let message = message.into();
         self.push_notice(message.clone(), true);
         self.running = false;
+        self.finish_automation_run(automation::RunOutcome::Failed, Some(message.clone()), cx);
         self.status = tr!("出错", "Error").to_string();
         self.error = Some(message);
         cx.notify();
@@ -4633,9 +4875,9 @@ impl AgentPanel {
                         .child(format!(
                             "{} {} tokens{} {} tokens {}",
                             tr!("当前模型窗口", "Model window:"),
-                            format_tokens(context_limit(&self.config)),
+                            format_tokens(self.effective_context_limit()),
                             tr!("；约", ". Compaction near"),
-                            format_tokens(compact_trigger(context_limit(&self.config))),
+                            format_tokens(compact_trigger(self.effective_context_limit())),
                             tr!(
                                 "tokens 时自动压缩较早的消息与工具结果，保留任务目标、关键条目 ID、最近对话和压缩摘要。各模型的窗口可在上方模型处单独设置。",
                                 "tokens: older messages and tool results are compacted automatically, keeping goals, key item IDs, recent turns and a summary. Set each model's window above."
@@ -6126,7 +6368,9 @@ impl AgentPanel {
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.running {
-            if let Some(prompt) = self.pending_scheduled.take() {
+            if let Some(pending) = self.pending_automation.take() {
+                self.begin_pending_automation(pending, window, cx);
+            } else if let Some(prompt) = self.pending_scheduled.take() {
                 self.input
                     .update(cx, |input, cx| input.set_value(prompt, window, cx));
                 self.pending_submit = true;

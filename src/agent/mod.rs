@@ -1,18 +1,21 @@
 //! Native implementation of a dsh-standard-style agent loop for the library.
 
+pub mod automation;
+pub mod automation_cron;
 pub mod config;
 pub mod llm;
 pub mod mcp;
 pub mod page_bridge;
 pub mod panel;
 pub mod permissions;
-pub mod scheduler;
 pub mod skills;
 pub mod tools;
 
 use serde::{Deserialize, Serialize};
 
-pub use panel::{AgentEvent, AgentPanel, ReferenceTarget, SelectionReference};
+pub use panel::{
+    AgentEvent, AgentPanel, AutomationRunRequest, ReferenceTarget, SelectionReference,
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolCall {
