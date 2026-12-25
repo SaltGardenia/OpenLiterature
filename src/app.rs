@@ -22,6 +22,25 @@ use gpui_platform::application;
 
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
+fn sync_secret_placeholder(backend: crate::sync::SyncBackend, saved: bool) -> String {
+    if saved {
+        tr!("已保存（留空保持不变）", "Saved (leave blank to keep)").to_string()
+    } else {
+        match backend {
+            crate::sync::SyncBackend::Git => tr!("GitHub token", "GitHub token"),
+            crate::sync::SyncBackend::WebDav => {
+                tr!("密码或应用密码", "Password or app password")
+            }
+            crate::sync::SyncBackend::S3 => "Secret Access Key",
+        }
+        .to_string()
+    }
+}
+
+fn text_input_value(input: &Entity<TextInput>, cx: &App) -> String {
+    input.read(cx).content().trim().to_string()
+}
+
 use crate::{
     agent::{AgentEvent, AgentPanel, ReferenceTarget, SelectionReference},
     assets, config,
@@ -188,19 +207,20 @@ pub fn run() {
             std::process::exit(1);
         }
         let config = config::load();
-        let repository = config.sync.repository.trim().to_string();
-        if repository.is_empty() {
-            eprintln!("sync repository is not configured");
+        let settings = config.sync.clone();
+        if let Err(error) = crate::sync::validate_sync_config(&settings) {
+            eprintln!("sync is not configured: {error:#}");
             std::process::exit(2);
         }
-        let token = match config::sync_token(&repository) {
-            Ok(Some(token)) => token,
+        let identity = crate::sync::secret_identity(&settings);
+        let secret = match config::sync_secret(&identity) {
+            Ok(Some(secret)) if !secret.trim().is_empty() => secret,
             _ => {
-                eprintln!("sync token is not saved on this machine");
+                eprintln!("sync credentials are not saved on this machine");
                 std::process::exit(2);
             }
         };
-        match crate::sync::sync_workspace(&root, &repository, &token) {
+        match crate::sync::sync_workspace_configured(&root, &settings, &secret) {
             Ok(outcome) => {
                 if outcome.pulled {
                     let _ = library_db::reconcile_folder_index(&root);
@@ -505,7 +525,7 @@ fn print_help() {
          --library <路径>  指定书库文件夹；默认为“文档/OpenLiterature”\n  \
          --add <标识>      导入 arXiv ID 或 DOI 后退出\n  \
          --dump            在终端打印书库摘要后退出\n  \
-         --sync            执行一次 Git 同步后退出\n  \
+         --sync            按已配置的渠道执行一次同步后退出\n  \
          --list-tools      列出 agent 工具后退出\n  \
          --tool <名称>     直接执行一个 agent 工具后退出（结果以 JSON 打印）\n  \
          --args <JSON>     传给 --tool 的参数对象\n  \
@@ -1759,9 +1779,22 @@ struct OpenLiterature {
     shortcut_capture: Option<Subscription>,
     base_key_bindings: Vec<KeyBinding>,
     sync_config: config::SyncConfig,
+    sync_backend: crate::sync::SyncBackend,
     sync_repo_input: Entity<TextInput>,
     sync_token_input: Entity<TextInput>,
-    sync_token_saved: bool,
+    sync_webdav_url_input: Entity<TextInput>,
+    sync_webdav_username_input: Entity<TextInput>,
+    sync_webdav_password_input: Entity<TextInput>,
+    sync_s3_endpoint_input: Entity<TextInput>,
+    sync_s3_region_input: Entity<TextInput>,
+    sync_s3_bucket_input: Entity<TextInput>,
+    sync_s3_prefix_input: Entity<TextInput>,
+    sync_s3_access_key_input: Entity<TextInput>,
+    sync_s3_secret_input: Entity<TextInput>,
+    sync_s3_path_style: bool,
+    /// Identity whose secret is known to be stored locally. Rendering compares
+    /// it with the draft identity so editing an endpoint hides a stale "saved".
+    sync_secret_saved_identity: Option<String>,
     sync_busy: bool,
     sync_status: Option<String>,
     sync_error: Option<String>,
@@ -2121,6 +2154,13 @@ impl OpenLiterature {
                 cx,
             )
         });
+        let sync_backend = crate::sync::SyncBackend::from_config(&sync_config);
+        let sync_secret_saved_identity =
+            if config::has_sync_secret(&crate::sync::secret_identity(&sync_config)) {
+                Some(crate::sync::secret_identity(&sync_config))
+            } else {
+                None
+            };
         let sync_repo_input = cx.new(|cx| {
             TextInput::with_content(
                 "https://github.com/user/repo.git",
@@ -2128,20 +2168,89 @@ impl OpenLiterature {
                 cx,
             )
         });
-        let sync_token_saved = config::has_sync_token(&sync_config.repository);
         let sync_token_input = cx.new(|cx| {
-            let placeholder = if sync_token_saved {
-                tr!(
-                    "已保存（留空保持不变）",
-                    "Token saved (leave blank to keep)"
-                )
-            } else {
-                tr!("GitHub token", "GitHub token")
-            };
-            let mut input = TextInput::new(placeholder, cx);
+            let saved =
+                config::has_sync_secret(&crate::sync::secret_identity(&config::SyncConfig {
+                    backend: "git".into(),
+                    ..sync_config.clone()
+                }));
+            let mut input = TextInput::new(
+                sync_secret_placeholder(crate::sync::SyncBackend::Git, saved),
+                cx,
+            );
             input.set_masked(true, cx);
             input
         });
+        let webdav_saved =
+            config::has_sync_secret(&crate::sync::secret_identity(&config::SyncConfig {
+                backend: "webdav".into(),
+                ..sync_config.clone()
+            }));
+        let sync_webdav_url_input = cx.new(|cx| {
+            TextInput::with_content(
+                "https://dav.example.com/library/",
+                sync_config.webdav_url.clone(),
+                cx,
+            )
+        });
+        let sync_webdav_username_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("WebDAV 用户名", "WebDAV username"),
+                sync_config.webdav_username.clone(),
+                cx,
+            )
+        });
+        let sync_webdav_password_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                sync_secret_placeholder(crate::sync::SyncBackend::WebDav, webdav_saved),
+                cx,
+            );
+            input.set_masked(true, cx);
+            input
+        });
+        let s3_saved =
+            config::has_sync_secret(&crate::sync::secret_identity(&config::SyncConfig {
+                backend: "s3".into(),
+                ..sync_config.clone()
+            }));
+        let sync_s3_endpoint_input = cx.new(|cx| {
+            TextInput::with_content(
+                "https://s3.us-east-1.amazonaws.com",
+                sync_config.s3_endpoint.clone(),
+                cx,
+            )
+        });
+        let sync_s3_region_input =
+            cx.new(|cx| TextInput::with_content("us-east-1", sync_config.s3_region.clone(), cx));
+        let sync_s3_bucket_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!("Bucket 名称", "Bucket name"),
+                sync_config.s3_bucket.clone(),
+                cx,
+            )
+        });
+        let sync_s3_prefix_input = cx.new(|cx| {
+            TextInput::with_content(
+                tr!(
+                    "例如 library/ 或 team/papers（可留空）",
+                    "e.g. library/ or team/papers (optional)"
+                ),
+                sync_config.s3_prefix.clone(),
+                cx,
+            )
+        });
+        let sync_s3_access_key_input = cx.new(|cx| {
+            TextInput::with_content("Access Key ID", sync_config.s3_access_key.clone(), cx)
+        });
+        let sync_s3_secret_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                sync_secret_placeholder(crate::sync::SyncBackend::S3, s3_saved),
+                cx,
+            );
+            input.set_masked(true, cx);
+            input
+        });
+        let sync_s3_path_style = sync_config.s3_path_style;
         let network_proxy_input = cx
             .new(|cx| TextInput::with_content("http://127.0.0.1:7897", network.proxy.clone(), cx));
         let web_url_inputs = {
@@ -2391,9 +2500,20 @@ impl OpenLiterature {
             shortcut_capture: None,
             base_key_bindings,
             sync_config,
+            sync_backend,
             sync_repo_input,
             sync_token_input,
-            sync_token_saved,
+            sync_webdav_url_input,
+            sync_webdav_username_input,
+            sync_webdav_password_input,
+            sync_s3_endpoint_input,
+            sync_s3_region_input,
+            sync_s3_bucket_input,
+            sync_s3_prefix_input,
+            sync_s3_access_key_input,
+            sync_s3_secret_input,
+            sync_s3_path_style,
+            sync_secret_saved_identity,
             sync_busy: false,
             sync_status: None,
             sync_error: None,
@@ -4070,29 +4190,73 @@ impl OpenLiterature {
             resolve_default_template(&self.library_root, &config.default_note_template);
         self.ui = config.ui;
         self.sync_config = config.sync;
+        self.sync_backend = crate::sync::SyncBackend::from_config(&self.sync_config);
         self.sync_generation = self.sync_generation.wrapping_add(1);
         self.sync_busy = false;
         self.sync_status = None;
         self.sync_error = None;
         self.sync_last_success = None;
         self.sync_last_attempt = 0;
-        let repository = self.sync_config.repository.clone();
-        self.sync_repo_input.update(cx, |input, cx| {
-            input.replace_content(repository.clone(), cx)
-        });
-        self.sync_token_saved = config::has_sync_token(&repository);
-        let placeholder = if self.sync_token_saved {
-            tr!(
-                "已保存（留空保持不变）",
-                "Token saved (leave blank to keep)"
-            )
-        } else {
-            tr!("GitHub token", "GitHub token")
+
+        let sync_config = self.sync_config.clone();
+        let secret_saved = |backend: crate::sync::SyncBackend| {
+            let settings = config::SyncConfig {
+                backend: backend.key().to_string(),
+                ..sync_config.clone()
+            };
+            config::has_sync_secret(&crate::sync::secret_identity(&settings))
         };
+        self.sync_repo_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.repository.clone(), cx)
+        });
+        self.sync_webdav_url_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.webdav_url.clone(), cx)
+        });
+        self.sync_webdav_username_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.webdav_username.clone(), cx)
+        });
+        self.sync_s3_endpoint_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.s3_endpoint.clone(), cx)
+        });
+        self.sync_s3_region_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.s3_region.clone(), cx)
+        });
+        self.sync_s3_bucket_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.s3_bucket.clone(), cx)
+        });
+        self.sync_s3_prefix_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.s3_prefix.clone(), cx)
+        });
+        self.sync_s3_access_key_input.update(cx, |input, cx| {
+            input.replace_content(sync_config.s3_access_key.clone(), cx)
+        });
+        self.sync_s3_path_style = sync_config.s3_path_style;
+
         self.sync_token_input.update(cx, |input, cx| {
             input.replace_content("", cx);
-            input.set_placeholder(placeholder);
+            input.set_placeholder(sync_secret_placeholder(
+                crate::sync::SyncBackend::Git,
+                secret_saved(crate::sync::SyncBackend::Git),
+            ));
         });
+        self.sync_webdav_password_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(sync_secret_placeholder(
+                crate::sync::SyncBackend::WebDav,
+                secret_saved(crate::sync::SyncBackend::WebDav),
+            ));
+        });
+        self.sync_s3_secret_input.update(cx, |input, cx| {
+            input.replace_content("", cx);
+            input.set_placeholder(sync_secret_placeholder(
+                crate::sync::SyncBackend::S3,
+                secret_saved(crate::sync::SyncBackend::S3),
+            ));
+        });
+
+        let identity = crate::sync::secret_identity(&self.sync_config);
+        self.sync_secret_saved_identity =
+            (!identity.trim().is_empty() && config::has_sync_secret(&identity)).then_some(identity);
         theme::apply_ui_config(&self.ui);
         self.columns = load_columns();
         cx.notify();
@@ -4118,12 +4282,219 @@ impl OpenLiterature {
         .detach();
     }
 
+    fn draft_sync_settings(&self, cx: &App) -> config::SyncConfig {
+        let mut settings = self.sync_config.clone();
+        settings.backend = self.sync_backend.key().to_string();
+        settings.repository = text_input_value(&self.sync_repo_input, cx);
+        settings.webdav_url = text_input_value(&self.sync_webdav_url_input, cx);
+        settings.webdav_username = text_input_value(&self.sync_webdav_username_input, cx);
+        settings.s3_endpoint = text_input_value(&self.sync_s3_endpoint_input, cx);
+        settings.s3_region = text_input_value(&self.sync_s3_region_input, cx);
+        settings.s3_bucket = text_input_value(&self.sync_s3_bucket_input, cx);
+        settings.s3_prefix = text_input_value(&self.sync_s3_prefix_input, cx);
+        settings.s3_access_key = text_input_value(&self.sync_s3_access_key_input, cx);
+        settings.s3_path_style = self.sync_s3_path_style;
+        settings
+    }
+
+    fn selected_sync_secret_input(&self) -> Entity<TextInput> {
+        match self.sync_backend {
+            crate::sync::SyncBackend::Git => self.sync_token_input.clone(),
+            crate::sync::SyncBackend::WebDav => self.sync_webdav_password_input.clone(),
+            crate::sync::SyncBackend::S3 => self.sync_s3_secret_input.clone(),
+        }
+    }
+
+    fn sync_channel_card(
+        &self,
+        backend: crate::sync::SyncBackend,
+        id: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        icon_name: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.sync_backend == backend;
+        div()
+            .id(id)
+            .flex_1()
+            .min_w(px(0.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .bg(rgb(if selected {
+                theme::colors().selection
+            } else {
+                theme::colors().panel_alt
+            }))
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::colors().accent
+            } else {
+                theme::colors().border
+            }))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_sync_backend(backend, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon(
+                        icon_name,
+                        14.,
+                        if selected {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(if selected {
+                                theme::colors().text_strong
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(title),
+                    )
+                    .when(selected, |element| {
+                        element.child(ui::icon("check", 12., theme::colors().accent))
+                    }),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .text_size(px(9.))
+                    .line_height(px(13.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(subtitle),
+            )
+    }
+
+    fn sync_input_row(
+        &self,
+        label: &str,
+        icon_name: &'static str,
+        input: Entity<TextInput>,
+        secret_saved: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon(icon_name, 14., theme::colors().muted))
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .capture_key_down(cx.listener(
+                                |this, event: &KeyDownEvent, window, cx| {
+                                    match event.keystroke.key.as_str() {
+                                        "enter" | "return" => {
+                                            this.save_sync_settings(Some(true), true, cx);
+                                            cx.stop_propagation();
+                                        }
+                                        "escape" => {
+                                            this.close_settings(window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                        _ => {}
+                                    }
+                                },
+                            ))
+                            .child(input),
+                    )
+                    .when(secret_saved, |row| {
+                        row.child(ui::chip(tr!("已保存", "SAVED"), theme::colors().green))
+                            .child(
+                                div()
+                                    .id("sync-clear-secret")
+                                    .h(px(34.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_sync_secret(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::colors().red))
+                                            .child(tr!("清除", "Clear")),
+                                    ),
+                            )
+                    }),
+            )
+    }
+
+    fn refresh_sync_secret_state(&mut self, cx: &mut Context<Self>) {
+        let settings = self.draft_sync_settings(cx);
+        let identity = crate::sync::secret_identity(&settings);
+        let saved = !identity.trim().is_empty() && config::has_sync_secret(&identity);
+        self.sync_secret_saved_identity = saved.then_some(identity);
+        let backend = self.sync_backend;
+        let placeholder = sync_secret_placeholder(backend, saved);
+        self.selected_sync_secret_input()
+            .update(cx, |input, _cx| input.set_placeholder(placeholder));
+    }
+
+    fn set_sync_backend(&mut self, backend: crate::sync::SyncBackend, cx: &mut Context<Self>) {
+        if self.sync_backend == backend {
+            return;
+        }
+        self.sync_backend = backend;
+        self.sync_error = None;
+        self.refresh_sync_secret_state(cx);
+        cx.notify();
+    }
+
+    fn set_s3_path_style(&mut self, path_style: bool, cx: &mut Context<Self>) {
+        if self.sync_s3_path_style == path_style {
+            return;
+        }
+        self.sync_s3_path_style = path_style;
+        self.sync_error = None;
+        cx.notify();
+    }
+
     fn maybe_auto_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.sync_config.enabled
-            || self.sync_busy
-            || self.sync_config.repository.trim().is_empty()
-            || !config::has_sync_token(&self.sync_config.repository)
-        {
+        if !self.sync_config.enabled || self.sync_busy {
+            return;
+        }
+        if crate::sync::validate_sync_config(&self.sync_config).is_err() {
+            return;
+        }
+        let identity = crate::sync::secret_identity(&self.sync_config);
+        if identity.trim().is_empty() || !config::has_sync_secret(&identity) {
             return;
         }
         let interval = u64::from(self.sync_config.interval_minutes.max(1)) * 60;
@@ -4135,37 +4506,47 @@ impl OpenLiterature {
     }
 
     fn save_sync_settings(&mut self, enable: Option<bool>, sync_now: bool, cx: &mut Context<Self>) {
-        let raw = self.sync_repo_input.read(cx).content().trim().to_string();
-        let repository = match crate::sync::validate_repository(&raw) {
-            Ok(repository) => repository,
-            Err(error) => {
-                self.sync_error = Some(format!("{error:#}"));
-                cx.notify();
-                return;
-            }
-        };
-        let token = self.sync_token_input.read(cx).content().trim().to_string();
-        if token.is_empty() && !config::has_sync_token(&repository) {
-            self.sync_error =
-                Some(tr!("请输入 GitHub token。", "Enter a GitHub token.").to_string());
-            cx.notify();
-            return;
-        }
-        if !token.is_empty()
-            && let Err(error) = config::save_sync_token(&repository, &token)
-        {
-            self.sync_error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
-
-        let mut settings = self.sync_config.clone();
-        settings.repository = repository.clone();
+        let mut settings = self.draft_sync_settings(cx);
         if let Some(enable) = enable {
             settings.enabled = enable;
         }
         if settings.interval_minutes == 0 {
             settings.interval_minutes = 15;
+        }
+        if let Err(error) = crate::sync::validate_sync_config(&settings) {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        let identity = crate::sync::secret_identity(&settings);
+        let secret_input = self.selected_sync_secret_input();
+        let secret = secret_input.read(cx).content().trim().to_string();
+        if secret.is_empty() && !config::has_sync_secret(&identity) {
+            self.sync_error = Some(
+                match self.sync_backend {
+                    crate::sync::SyncBackend::Git => {
+                        tr!("请输入 GitHub token。", "Enter a GitHub token.")
+                    }
+                    crate::sync::SyncBackend::WebDav => tr!(
+                        "请输入 WebDAV 密码或应用密码。",
+                        "Enter the WebDAV password or app password."
+                    ),
+                    crate::sync::SyncBackend::S3 => tr!(
+                        "请输入 S3 Secret Access Key。",
+                        "Enter the S3 Secret Access Key."
+                    ),
+                }
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if !secret.is_empty()
+            && let Err(error) = config::save_sync_secret(&identity, &secret)
+        {
+            self.sync_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
         }
         if let Err(error) = config::save_sync(&settings) {
             self.sync_error = Some(format!("{error:#}"));
@@ -4174,16 +4555,13 @@ impl OpenLiterature {
         }
 
         self.sync_config = settings;
-        self.sync_repo_input
-            .update(cx, |input, cx| input.replace_content(repository, cx));
-        self.sync_token_input.update(cx, |input, cx| {
+        let backend = self.sync_backend;
+        let placeholder = sync_secret_placeholder(backend, true);
+        secret_input.update(cx, |input, cx| {
             input.replace_content("", cx);
-            input.set_placeholder(tr!(
-                "已保存（留空保持不变）",
-                "Token saved (leave blank to keep)"
-            ));
+            input.set_placeholder(placeholder);
         });
-        self.sync_token_saved = true;
+        self.sync_secret_saved_identity = Some(identity);
         self.sync_error = None;
         if sync_now {
             self.start_sync(true, cx);
@@ -4202,20 +4580,20 @@ impl OpenLiterature {
 
     fn toggle_sync_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if enabled {
-            if self.sync_config.repository.trim().is_empty() {
-                self.sync_error = Some(
-                    tr!(
-                        "请先填写仓库链接和 token，再开启自动同步。",
-                        "Enter a repository and token before enabling automatic sync."
-                    )
-                    .to_string(),
-                );
+            if let Err(error) = crate::sync::validate_sync_config(&self.sync_config) {
+                self.sync_error = Some(format!("{error:#}"));
                 cx.notify();
                 return;
             }
-            if !config::has_sync_token(&self.sync_config.repository) {
-                self.sync_error =
-                    Some(tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string());
+            let identity = crate::sync::secret_identity(&self.sync_config);
+            if identity.trim().is_empty() || !config::has_sync_secret(&identity) {
+                self.sync_error = Some(
+                    tr!(
+                        "请先保存当前同步渠道的凭据，再开启自动同步。",
+                        "Save credentials for the current sync channel before enabling automatic sync."
+                    )
+                    .to_string(),
+                );
                 cx.notify();
                 return;
             }
@@ -4250,17 +4628,23 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn clear_sync_token(&mut self, cx: &mut Context<Self>) {
-        let repository = self.sync_config.repository.clone();
-        if let Err(error) = config::clear_sync_token(&repository) {
+    fn clear_sync_secret(&mut self, cx: &mut Context<Self>) {
+        let settings = self.draft_sync_settings(cx);
+        let identity = crate::sync::secret_identity(&settings);
+        if identity.trim().is_empty() {
+            return;
+        }
+        if let Err(error) = config::clear_sync_secret(&identity) {
             self.sync_error = Some(format!("{error:#}"));
             cx.notify();
             return;
         }
-        self.sync_token_saved = false;
-        self.sync_token_input.update(cx, |input, cx| {
+        self.sync_secret_saved_identity = None;
+        let backend = self.sync_backend;
+        let placeholder = sync_secret_placeholder(backend, false);
+        self.selected_sync_secret_input().update(cx, |input, cx| {
             input.replace_content("", cx);
-            input.set_placeholder(tr!("GitHub token", "GitHub token"));
+            input.set_placeholder(placeholder);
         });
         let mut settings = self.sync_config.clone();
         settings.enabled = false;
@@ -4273,8 +4657,8 @@ impl OpenLiterature {
         self.sync_error = None;
         self.sync_status = Some(
             tr!(
-                "已清除 token，自动同步已关闭",
-                "Token cleared; automatic sync is off"
+                "已清除凭据，自动同步已关闭",
+                "Credentials cleared; automatic sync is off"
             )
             .to_string(),
         );
@@ -4512,13 +4896,9 @@ impl OpenLiterature {
             }
             return;
         }
-        let repository = self.sync_config.repository.clone();
-        if repository.trim().is_empty() {
-            let message = tr!(
-                "请先填写 GitHub 仓库链接。",
-                "Enter a GitHub repository URL."
-            )
-            .to_string();
+        let settings = self.sync_config.clone();
+        if let Err(error) = crate::sync::validate_sync_config(&settings) {
+            let message = format!("{error:#}");
             self.sync_error = Some(message.clone());
             if manual {
                 self.set_status(message, cx);
@@ -4527,11 +4907,23 @@ impl OpenLiterature {
             }
             return;
         }
-        let token = match config::sync_token(&repository) {
-            Ok(Some(token)) if !token.trim().is_empty() => token,
+        let identity = crate::sync::secret_identity(&settings);
+        let secret = match config::sync_secret(&identity) {
+            Ok(Some(secret)) if !secret.trim().is_empty() => secret,
             Ok(_) => {
-                let message =
-                    tr!("请先保存 GitHub token。", "Save a GitHub token first.").to_string();
+                let message = match crate::sync::SyncBackend::from_config(&settings) {
+                    crate::sync::SyncBackend::Git => {
+                        tr!("请先保存 GitHub token。", "Save a GitHub token first.")
+                    }
+                    crate::sync::SyncBackend::WebDav => {
+                        tr!("请先保存 WebDAV 密码。", "Save the WebDAV password first.")
+                    }
+                    crate::sync::SyncBackend::S3 => tr!(
+                        "请先保存 S3 Secret Access Key。",
+                        "Save the S3 Secret Access Key first."
+                    ),
+                }
+                .to_string();
                 self.sync_error = Some(message.clone());
                 if manual {
                     self.set_status(message, cx);
@@ -4563,10 +4955,12 @@ impl OpenLiterature {
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::sync::sync_workspace(&root, &repository, &token) })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::sync::sync_workspace_configured(&root, &settings, &secret)
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 if this.sync_generation != generation {
                     return;
@@ -16855,20 +17249,11 @@ impl OpenLiterature {
             SettingsSection::Sync => {
                 let enabled = self.sync_config.enabled;
                 let busy = self.sync_busy;
-                let token_saved = self.sync_token_saved;
-                let input_box = |element: gpui::Div| {
-                    element
-                        .h(px(34.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .items_center()
-                        .px(px(9.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme::colors().bg))
-                        .border_1()
-                        .border_color(rgb(theme::colors().border))
-                };
+                let backend = self.sync_backend;
+                let draft_identity = crate::sync::secret_identity(&self.draft_sync_settings(cx));
+                let secret_saved =
+                    self.sync_secret_saved_identity.as_deref() == Some(draft_identity.as_str());
+                let path_style = self.sync_s3_path_style;
                 let button = |id: &'static str, label: &'static str, primary: bool| {
                     div()
                         .id(id)
@@ -16908,108 +17293,233 @@ impl OpenLiterature {
                     .child(heading(
                         tr!("同步", "Sync"),
                         tr!(
-                            "用 GitHub 仓库在多台设备之间同步整个书库文件夹。",
-                            "Sync the whole library folder across devices with a GitHub repository."
+                            "用 Git 仓库、WebDAV 目录或 S3 兼容对象存储在多台设备之间同步整个书库。",
+                            "Sync the whole library across devices with a Git repository, a WebDAV collection, or S3-compatible object storage."
                         ),
                     ))
-                    .child(ui::section_label(tr!("GITHUB 仓库", "GITHUB REPOSITORY")))
+                    .child(ui::section_label(tr!("同步渠道", "SYNC CHANNEL")))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_stretch()
                             .gap_2()
-                            .child(ui::icon("network", 14., theme::colors().muted))
-                            .child(
-                                input_box(div())
-                                    .capture_key_down(cx.listener(
-                                        |this, event: &KeyDownEvent, window, cx| {
-                                            match event.keystroke.key.as_str() {
-                                                "enter" => {
-                                                    this.save_sync_settings(Some(true), true, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                                "escape" => {
-                                                    this.close_settings(window, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                                _ => {}
-                                            }
-                                        },
-                                    ))
-                                    .child(self.sync_repo_input.clone()),
-                            )
-                            .child(
-                                button("sync-save", tr!("保存并同步", "Save and sync"), true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_sync_settings(Some(true), true, cx);
-                                    })),
-                            ),
+                            .child(self.sync_channel_card(
+                                crate::sync::SyncBackend::Git,
+                                "sync-backend-git",
+                                "Git",
+                                tr!("GitHub 仓库", "GitHub repository"),
+                                "network",
+                                cx,
+                            ))
+                            .child(self.sync_channel_card(
+                                crate::sync::SyncBackend::WebDav,
+                                "sync-backend-webdav",
+                                "WebDAV",
+                                tr!("坚果云、Nextcloud", "Nextcloud, Nutstore"),
+                                "globe",
+                                cx,
+                            ))
+                            .child(self.sync_channel_card(
+                                crate::sync::SyncBackend::S3,
+                                "sync-backend-s3",
+                                "S3",
+                                tr!("R2、MinIO、AWS", "R2, MinIO, AWS"),
+                                "database",
+                                cx,
+                            )),
                     )
-                    .child(hint(tr!(
-                        "使用 HTTPS 链接，例如 https://github.com/user/library.git；空仓库或有内容的仓库都可以。",
-                        "Use an HTTPS URL such as https://github.com/user/library.git; empty and existing repositories both work."
-                    )
-                    .to_string()))
-                    .child(ui::divider())
-                    .child(ui::section_label(tr!("访问令牌", "ACCESS TOKEN")))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ui::icon("database", 14., theme::colors().muted))
-                            .child(
-                                input_box(div())
-                                    .capture_key_down(cx.listener(
-                                        |this, event: &KeyDownEvent, window, cx| {
-                                            match event.keystroke.key.as_str() {
-                                                "enter" => {
-                                                    this.save_sync_settings(Some(true), true, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                                "escape" => {
-                                                    this.close_settings(window, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                                _ => {}
-                                            }
-                                        },
-                                    ))
-                                    .child(self.sync_token_input.clone()),
+                    .child(ui::divider());
+
+                match backend {
+                    crate::sync::SyncBackend::Git => {
+                        content = content
+                            .child(ui::section_label(tr!("GITHUB 仓库", "GITHUB REPOSITORY")))
+                            .child(self.sync_input_row(
+                                tr!("仓库链接", "Repository URL"),
+                                "network",
+                                self.sync_repo_input.clone(),
+                                false,
+                                cx,
+                            ))
+                            .child(hint(tr!(
+                                "使用 HTTPS 链接，例如 https://github.com/user/library.git；空仓库或有内容的仓库都可以。",
+                                "Use an HTTPS URL such as https://github.com/user/library.git; empty and existing repositories both work."
                             )
-                            .when(token_saved, |element| {
-                                element
-                                    .child(ui::chip(
-                                        tr!("已保存", "SAVED"),
-                                        theme::colors().green,
-                                    ))
+                            .to_string()))
+                            .child(ui::section_label(tr!("访问令牌", "ACCESS TOKEN")))
+                            .child(self.sync_input_row(
+                                tr!("Token", "Token"),
+                                "database",
+                                self.sync_token_input.clone(),
+                                secret_saved,
+                                cx,
+                            ))
+                            .child(hint(tr!(
+                                "token 只保存在本机应用配置目录，不会写进书库或 Git 远程地址。",
+                                "The token is stored only in the local app config directory, never in the library or the Git remote URL."
+                            )
+                            .to_string()));
+                    }
+                    crate::sync::SyncBackend::WebDav => {
+                        content = content
+                            .child(ui::section_label(tr!("WEBDAV 目录", "WEBDAV COLLECTION")))
+                            .child(self.sync_input_row(
+                                tr!("目录地址", "Collection URL"),
+                                "globe",
+                                self.sync_webdav_url_input.clone(),
+                                false,
+                                cx,
+                            ))
+                            .child(hint(tr!(
+                                "必须填写已经创建好的目录，OpenLiterature 不会自动创建；请使用支持 ETag 与条件写入的标准 WebDAV 服务。",
+                                "Enter an existing collection; OpenLiterature does not create it. Use a standard WebDAV service that supports ETag and conditional writes."
+                            )
+                            .to_string()))
+                            .child(ui::section_label(tr!("账号", "ACCOUNT")))
+                            .child(self.sync_input_row(
+                                tr!("用户名", "Username"),
+                                "file-text",
+                                self.sync_webdav_username_input.clone(),
+                                false,
+                                cx,
+                            ))
+                            .child(self.sync_input_row(
+                                tr!("密码或应用密码", "Password or app password"),
+                                "database",
+                                self.sync_webdav_password_input.clone(),
+                                secret_saved,
+                                cx,
+                            ))
+                            .child(hint(tr!(
+                                "密码只保存在本机应用配置目录，不会写进书库。",
+                                "The password is stored only in the local app config directory, never in the library."
+                            )
+                            .to_string()));
+                    }
+                    crate::sync::SyncBackend::S3 => {
+                        content = content
+                            .child(ui::section_label(tr!("S3 兼容存储", "S3-COMPATIBLE STORAGE")))
+                            .child(self.sync_input_row(
+                                tr!("Endpoint", "Endpoint"),
+                                "globe",
+                                self.sync_s3_endpoint_input.clone(),
+                                false,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .id("sync-clear-token")
-                                            .h(px(34.))
-                                            .px(px(10.))
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.sync_input_row(
+                                                tr!("区域", "Region"),
+                                                "globe",
+                                                self.sync_s3_region_input.clone(),
+                                                false,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.sync_input_row(
+                                                tr!("Bucket", "Bucket"),
+                                                "database",
+                                                self.sync_s3_bucket_input.clone(),
+                                                false,
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                            .child(self.sync_input_row(
+                                tr!("路径前缀（可选）", "Prefix (optional)"),
+                                "folder",
+                                self.sync_s3_prefix_input.clone(),
+                                false,
+                                cx,
+                            ))
+                            .child(self.sync_input_row(
+                                tr!("Access Key ID", "Access Key ID"),
+                                "file-text",
+                                self.sync_s3_access_key_input.clone(),
+                                false,
+                                cx,
+                            ))
+                            .child(self.sync_input_row(
+                                tr!("Secret Access Key", "Secret Access Key"),
+                                "database",
+                                self.sync_s3_secret_input.clone(),
+                                secret_saved,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("sync-s3-path-style-row")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        div()
                                             .flex()
-                                            .items_center()
-                                            .rounded(px(6.))
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(theme::colors().text_strong))
+                                                    .child(tr!(
+                                                        "Path-style 访问",
+                                                        "Path-style requests"
+                                                    )),
+                                            )
+                                            .child(hint(tr!(
+                                                "R2、MinIO 与大多数网关需要开启；AWS S3 可按 Bucket 域名关闭。",
+                                                "Enable for R2, MinIO and most gateways; disable for virtual-hosted AWS S3 buckets."
+                                            )
+                                            .to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sync-s3-path-style")
+                                            .w(px(36.))
+                                            .h(px(20.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(if path_style {
+                                                theme::colors().accent
+                                            } else {
+                                                theme::colors().border
+                                            }))
                                             .cursor_pointer()
-                                            .hover(|style| style.bg(rgb(theme::colors().hover)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_sync_token(cx);
+                                                this.set_s3_path_style(!this.sync_s3_path_style, cx);
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme::colors().red))
-                                                    .child(tr!("清除", "Clear")),
+                                                    .mt(px(3.))
+                                                    .ml(px(if path_style { 19. } else { 3. }))
+                                                    .size(px(14.))
+                                                    .rounded_full()
+                                                    .bg(rgb(theme::colors().bg)),
                                             ),
-                                    )
-                            }),
-                    )
-                    .child(hint(tr!(
-                        "token 只保存在本机应用配置目录，不会写进书库或 Git 远程地址。",
-                        "The token is stored only in the local app config directory, never in the library or the Git remote URL."
-                    )
-                    .to_string()))
+                                    ),
+                            )
+                            .child(hint(tr!(
+                                "文件以内容哈希命名并保持不可变；凭据只保存在本机应用配置目录，不会写进书库。",
+                                "Files are content-addressed and immutable; credentials stay in the local app config directory and never enter the library."
+                            )
+                            .to_string()));
+                    }
+                }
+
+                content = content
                     .child(ui::divider())
                     .child(ui::section_label(tr!("自动同步", "AUTOMATIC SYNC")))
                     .child(
@@ -17039,8 +17549,8 @@ impl OpenLiterature {
                                             )),
                                     )
                                     .child(hint(tr!(
-                                        "启动时和间隔到期后，自动提交本地修改、拉取并推送。",
-                                        "On launch and when the interval elapses, commit local changes, pull and push."
+                                        "启动时和间隔到期后，自动上传本地修改并拉取远端更新。",
+                                        "On launch and when the interval elapses, upload local changes and pull remote updates."
                                     )
                                     .to_string())),
                             )
@@ -17151,8 +17661,8 @@ impl OpenLiterature {
                                             )),
                                     )
                                     .child(hint(tr!(
-                                        "使用已保存的仓库与 token，不受自动同步开关和间隔影响。",
-                                        "Uses the saved repository and token, independent of the automatic sync switch and interval."
+                                        "使用已保存的渠道与凭据，不受自动同步开关和间隔影响。",
+                                        "Uses the saved channel and credentials, independent of the automatic sync switch and interval."
                                     )
                                     .to_string())),
                             )
@@ -17208,6 +17718,25 @@ impl OpenLiterature {
                                                 tr!("手动同步", "Sync now")
                                             }),
                                     ),
+                            ),
+                    )
+                    .child(ui::divider())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(hint(tr!(
+                                "保存后会立即同步一次，并开启自动同步。",
+                                "Saving syncs once and enables automatic sync."
+                            )
+                            .to_string()))
+                            .child(
+                                button("sync-save", tr!("保存并同步", "Save and sync"), true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_sync_settings(Some(true), true, cx);
+                                    })),
                             ),
                     )
                     .child(
@@ -17281,8 +17810,8 @@ impl OpenLiterature {
                     })
                     .child(ui::divider())
                     .child(hint(tr!(
-                        "同步以整个书库文件夹为单位；同一时间只应在一台设备上编辑。多台设备同时改动同一份数据库时，同步会停止并提示冲突，不会静默覆盖。",
-                        "Sync covers the whole library folder. Edit on one device at a time. If two devices change the same database concurrently, sync stops and reports the conflict instead of overwriting silently."
+                        "同步以整个书库文件夹为单位；WebDAV 与 S3 会按文件内容做三方合并，同一文件在两端都被修改时停止同步并提示冲突，不会静默覆盖。",
+                        "Sync covers the whole library folder. WebDAV and S3 perform a three-way merge by file content; if the same file changed on both sides, sync stops and reports the conflict instead of overwriting silently."
                     )
                     .to_string()));
             }
