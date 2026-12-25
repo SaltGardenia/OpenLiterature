@@ -262,6 +262,16 @@ impl TranslatePage {
                         .to_string(),
                     ));
                 }
+                if !provider.model_enabled(&self.config.model) {
+                    return Some((
+                        false,
+                        tr!(
+                            "所选模型已停用，请重新选择或到模型设置中启用",
+                            "The selected model is disabled; choose another or enable it in Settings → Models"
+                        )
+                        .to_string(),
+                    ));
+                }
                 if provider.api_key.trim().is_empty() {
                     return Some((
                         true,
@@ -576,7 +586,7 @@ impl TranslatePage {
             .agent
             .providers
             .iter()
-            .filter(|provider| provider.enabled)
+            .filter(|provider| provider.enabled && provider.enabled_models().next().is_some())
             .collect::<Vec<_>>();
         if enabled.is_empty() {
             providers = providers.child(
@@ -678,7 +688,7 @@ impl TranslatePage {
                         .child(tr!("该供应商还没有模型", "This provider has no models")),
                 );
             }
-            for model in &provider.models {
+            for model in provider.enabled_models() {
                 let active = selected_here && &self.config.model == model;
                 let provider_id = provider.id.clone();
                 let model_id = model.clone();
