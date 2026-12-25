@@ -25,12 +25,17 @@
 
 感谢以下的优秀开源项目，在我们的开发过程中参考了功能、UI等优秀的设计，一些优秀的插件我们进行了原生的全量接入，再次感谢你们的开源精神❤️
 
-| 项目                                                                   | 详情            |
-| -------------------------------------------------------------------- | ------------- |
-| [zotero](https://github.com/zotero/zotero)                           | 条目管理          |
-| [obsidian-releases](https://github.com/obsidianmd/obsidian-releases) | Markdown渲染，双链 |
-| [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)  | Agent 架构      |
-| [zed](https://github.com/zed-industries/zed)                         | UI设计          |
+| 项目                                                                          | 详情               |
+| --------------------------------------------------------------------------- | ---------------- |
+| [zotero](https://github.com/zotero/zotero)                                  | 条目管理             |
+| [obsidian-releases](https://github.com/obsidianmd/obsidian-releases)        | Markdown渲染，双链关系图 |
+| [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)         | Agent 架构         |
+| [zed](https://github.com/zed-industries/zed)                                | UI设计             |
+| [zotero-cocotranslate](https://github.com/iftechio/zotero-cocotranslate)    | 划词翻译             |
+| [zotero-cita](https://github.com/zotero-cita/zotero-cita)                   | 引用关系图            |
+| [zotero-better-bibtex](https://github.com/retorquere/zotero-better-bibtex)  | BibTeX 导出        |
+| [zotero-youyayi](https://github.com/Agoniedi/zotero-youyayi)                | 全文翻译             |
+| [zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) | 全文翻译             |
 
 ### 性能与资源占用
 
