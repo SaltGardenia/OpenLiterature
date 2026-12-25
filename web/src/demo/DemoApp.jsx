@@ -71,10 +71,7 @@ function DemoSection() {
             {t('在线演示', 'Live demo')}
           </h2>
           <p>
-            {t(
-              '真实测试书库 · 32 篇论文 · 点击侧栏、标签、PDF 与 Agent 直接体验',
-              'Real test library · 32 papers · click the sidebar, tabs, PDFs and Agent to explore',
-            )}
+            {t('点击侧栏、标签页、表格和 Agent 建议，直接体验。', 'Click the sidebar, tabs, table, and Agent suggestions to explore it directly.')}
           </p>
         </div>
 
@@ -102,18 +99,12 @@ function DemoSection() {
           ].map((chart) => (
             <figure className="demo-chart" key={chart.src}>
               <div className="demo-chart-scroll">
-                <img src={chart.src} alt={chart.alt} width={chart.width} height={chart.height} decoding="async" />
+                <img src={chart.src} alt={chart.alt} width={chart.width} height={chart.height} loading="lazy" decoding="async" />
               </div>
               <figcaption>{chart.alt}</figcaption>
             </figure>
           ))}
         </div>
-        <p className="demo-footnote">
-          {t(
-            '在线演示在浏览器中运行，数据只存在于本次会话；PDF 页面为测试书库的前若干页预览，Agent 与翻译服务为本地脚本模拟，不会访问外部网络。',
-            'This demo runs in your browser and keeps data for this session only. PDF pages are previews from the test library; the Agent and translation services are simulated locally and make no external requests.',
-          )}
-        </p>
       </div>
     </section>
   )
@@ -313,7 +304,6 @@ function DemoShell({ scale }) {
           dispatch({ type: 'NOTICE', text, kind: 'info' })
         }
       />
-      <TabBar scale={scale} />
       <div className="app-body">
         {state.sidebarOpen && !reading && (
           <>
@@ -323,9 +313,12 @@ function DemoShell({ scale }) {
             <div className="app-resizer" onPointerDown={(event) => startResize('sidebar', event)} />
           </>
         )}
-        <main className="app-workspace">
-          <PageView key={activeTab?.id || 'blank'} tab={activeTab} item={item} />
-        </main>
+        <div className="app-workspace-column">
+          <TabBar scale={scale} />
+          <main className="app-workspace">
+            <PageView key={activeTab?.id || 'blank'} tab={activeTab} item={item} />
+          </main>
+        </div>
         {state.agentOpen && !reading && (
           <div className="app-resizer" onPointerDown={(event) => startResize('agent', event)} />
         )}
