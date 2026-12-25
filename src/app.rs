@@ -46,7 +46,7 @@ use crate::{
         AgentEvent, AgentPanel, AutomationRunRequest, ReferenceTarget, SelectionReference,
         automation,
     },
-    assets, config,
+    assets, coco_translate, config,
     data::{
         self, library_db, meta,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
@@ -851,7 +851,7 @@ impl TopMenuAction {
             Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
-            Self::FullTranslate => tr!("全篇翻译", "Whole-document translation"),
+            Self::FullTranslate => tr!("全文翻译", "Full translation"),
             Self::Automations => tr!("自动化任务", "Scheduled automations"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
@@ -1553,6 +1553,13 @@ struct GetTranslationMenu {
     item_id: i64,
 }
 
+#[derive(Clone, Copy)]
+enum GetTranslationAction {
+    Full,
+    PdfTranslator,
+    Coco,
+}
+
 struct MetadataFetch {
     item_id: i64,
     input: Entity<TextInput>,
@@ -1921,6 +1928,7 @@ struct OpenLiterature {
 enum PdfTranslationEngine {
     PdfTranslator,
     YouyaYi,
+    Coco,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2947,6 +2955,24 @@ impl OpenLiterature {
         self.active_tab = Some(id);
         self.search_menu_open = false;
         cx.notify();
+    }
+
+    fn show_full_translate_coco(&mut self, cx: &mut Context<Self>) {
+        if let Some(entity) = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::FullTranslate { entity, .. }) => Some(entity.clone()),
+            _ => None,
+        }) {
+            entity.update(cx, |page, cx| page.show_coco(cx));
+        }
+    }
+
+    fn show_full_translate_youya(&mut self, cx: &mut Context<Self>) {
+        if let Some(entity) = self.tabs.iter().find_map(|tab| match &tab.content {
+            Some(TabContent::FullTranslate { entity, .. }) => Some(entity.clone()),
+            _ => None,
+        }) {
+            entity.update(cx, |page, cx| page.show_youya(cx));
+        }
     }
 
     fn open_full_translate_tab(&mut self, cx: &mut Context<Self>) {
@@ -4178,7 +4204,7 @@ impl OpenLiterature {
             PageKind::CitationGraph => tr!("引用关系图", "Citation graph").to_string(),
             PageKind::BibExport => tr!("导出 BibTeX", "Export BibTeX").to_string(),
             PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
-            PageKind::FullTranslate => tr!("全篇翻译", "Whole-document translation").to_string(),
+            PageKind::FullTranslate => tr!("全文翻译", "Full translation").to_string(),
             PageKind::Automations => tr!("自动化任务", "Scheduled automations").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
@@ -6940,6 +6966,7 @@ impl OpenLiterature {
         if let Err(error) = pdf_full_translate::validate(&settings) {
             self.set_status(format!("{error:#}"), cx);
             self.open_full_translate_tab(cx);
+            self.show_full_translate_youya(cx);
             return;
         }
         let Some(item) = self
@@ -7097,6 +7124,316 @@ impl OpenLiterature {
                 }
             }
             let open_path = if settings.auto_open {
+                first_output.clone()
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.finish_pdf_translation(item_id, generation, file_count, cx);
+                if let Some(path) = open_path {
+                    this.pending_pdf_open = Some((item_id, path));
+                }
+                this.reload_silent(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Send every source PDF in the item folder through CocoTranslate's cloud
+    /// pipeline, then save the bilingual and/or translated-only result.
+    fn start_coco_translation(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if self
+            .pdf_translation
+            .get(&item_id)
+            .is_some_and(PdfTranslationJob::active)
+        {
+            return;
+        }
+        let settings = config::load().full_translate;
+        let Some(client) = (match coco_translate::Client::from_stored() {
+            Ok(client) => client,
+            Err(error) => {
+                self.set_status(format!("{error:#}"), cx);
+                self.open_full_translate_tab(cx);
+                self.show_full_translate_coco(cx);
+                return;
+            }
+        }) else {
+            self.set_status(
+                tr!(
+                    "请先在「工具 → 全文翻译 → 椰子翻译」登录账号",
+                    "Sign in to CocoTranslate first under Tools → Full translation → CocoTranslate"
+                ),
+                cx,
+            );
+            self.open_full_translate_tab(cx);
+            self.show_full_translate_coco(cx);
+            return;
+        };
+        let Some(item) = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let pdfs = scan_item_files(&item.folder)
+            .into_iter()
+            .filter(|path| pdf_translate::is_source_pdf(path))
+            .collect::<Vec<_>>();
+        if pdfs.is_empty() {
+            self.set_status(
+                tr!(
+                    "这个文件夹中没有可翻译的 PDF",
+                    "No PDFs to translate in this folder"
+                ),
+                cx,
+            );
+            return;
+        }
+        let generation = self
+            .pdf_translation
+            .get(&item_id)
+            .map(|job| job.generation)
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let file_count = pdfs.len();
+        self.pdf_translation.insert(
+            item_id,
+            PdfTranslationJob {
+                engine: PdfTranslationEngine::Coco,
+                generation,
+                file_index: 1,
+                file_count,
+                phase: PdfTranslationPhase::Preparing,
+                error: None,
+            },
+        );
+        cx.notify();
+        let folder = item.folder.clone();
+        cx.spawn(async move |this, cx| {
+            macro_rules! fail {
+                ($message:expr) => {{
+                    let _ = this.update(cx, |this, cx| {
+                        this.fail_pdf_translation(item_id, generation, $message, cx);
+                    });
+                    return;
+                }};
+            }
+            // Blocking API calls move the client into the background thread and
+            // back, so a token refresh made during one call is kept for the next.
+            macro_rules! blocking {
+                ($client:ident, $body:expr) => {{
+                    let (returned, result) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut client = $client;
+                            let result = $body(&mut client);
+                            (client, result)
+                        })
+                        .await;
+                    $client = returned;
+                    result
+                }};
+            }
+
+            let mut client = client;
+            let model = if settings.coco_model.trim().is_empty() {
+                let plans = blocking!(client, |client: &mut coco_translate::Client| client
+                    .fetch_plans());
+                match plans {
+                    Ok(plans) => plans.default_model(),
+                    Err(error) => fail!(format!("{error:#}")),
+                }
+            } else {
+                settings.coco_model.trim().to_string()
+            };
+            let mut first_output: Option<PathBuf> = None;
+
+            for (index, pdf) in pdfs.iter().enumerate() {
+                let file_index = index + 1;
+                macro_rules! set_phase {
+                    ($phase:expr) => {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.set_pdf_translation_phase(
+                                    item_id, generation, file_index, file_count, $phase, cx,
+                                );
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    };
+                }
+                let source_name = pdf
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("paper.pdf")
+                    .to_string();
+                let page_count = cx
+                    .background_executor()
+                    .spawn({
+                        let pdf = pdf.clone();
+                        async move { pdf::page_count(&pdf) }
+                    })
+                    .await;
+                let page_count = match page_count {
+                    Ok(count) => count,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                if let Err(error) = coco_translate::validate_pages(page_count) {
+                    fail!(format!("{error:#}"));
+                }
+                let bytes = cx
+                    .background_executor()
+                    .spawn({
+                        let pdf = pdf.clone();
+                        async move { fs::read(&pdf) }
+                    })
+                    .await;
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                if bytes.len() > coco_translate::MAX_UPLOAD_BYTES {
+                    fail!(
+                        tr!(
+                            format!(
+                                "PDF 超过椰子翻译的 {} MB 大小限制",
+                                coco_translate::MAX_UPLOAD_BYTES / (1024 * 1024)
+                            ),
+                            format!(
+                                "The PDF exceeds CocoTranslate's {} MB limit",
+                                coco_translate::MAX_UPLOAD_BYTES / (1024 * 1024)
+                            )
+                        )
+                        .to_string()
+                    );
+                }
+
+                set_phase!(PdfTranslationPhase::Uploading);
+                let upload_name = source_name.clone();
+                let uploaded = blocking!(client, |client: &mut coco_translate::Client| client
+                    .upload(&upload_name, &bytes));
+                let object_key = match uploaded {
+                    Ok(key) => key,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+
+                let task_source_name = source_name.clone();
+                let task_target = settings.coco_target_lang.clone();
+                let task_model = model.clone();
+                let task_output = settings.coco_output.clone();
+                let task = blocking!(client, |client: &mut coco_translate::Client| {
+                    client.create_task(
+                        &object_key,
+                        &task_source_name,
+                        &task_target,
+                        &task_model,
+                        &task_output,
+                    )
+                });
+                let task = match task {
+                    Ok(task) => task,
+                    Err(error) => fail!(format!("{error:#}")),
+                };
+                let task_id = task.id.clone();
+                set_phase!(match task.queue_position {
+                    Some(queue) if queue.position > 0 => PdfTranslationPhase::Queued {
+                        position: queue.position as u64,
+                        total: queue.total_waiting as u64,
+                    },
+                    _ => PdfTranslationPhase::Translating { percent: 0 },
+                });
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(60 * 60);
+                let completed = loop {
+                    if std::time::Instant::now() >= deadline {
+                        fail!(
+                            tr!("等待翻译结果超时", "Timed out waiting for the translation")
+                                .to_string()
+                        );
+                    }
+                    let poll_task_id = task_id.clone();
+                    let status = blocking!(client, |client: &mut coco_translate::Client| client
+                        .get_task(&poll_task_id));
+                    match status {
+                        Ok(task) => match task.status.as_str() {
+                            "PENDING" => {
+                                let phase = match task.queue_position {
+                                    Some(queue) => PdfTranslationPhase::Queued {
+                                        position: queue.position as u64,
+                                        total: queue.total_waiting as u64,
+                                    },
+                                    None => PdfTranslationPhase::Queued {
+                                        position: 0,
+                                        total: 0,
+                                    },
+                                };
+                                set_phase!(phase);
+                            }
+                            "TRANSLATING" => {
+                                set_phase!(PdfTranslationPhase::Translating {
+                                    percent: task.progress_percent(),
+                                });
+                            }
+                            "COMPLETED" => break task,
+                            "FAILED" => fail!(coco_task_failure(
+                                task.error_code.as_deref().unwrap_or_default()
+                            )),
+                            "CANCELLED" => {
+                                fail!(
+                                    tr!("椰子翻译任务已取消", "CocoTranslate task was cancelled")
+                                        .to_string()
+                                )
+                            }
+                            _ => {}
+                        },
+                        Err(error) => fail!(format!("{error:#}")),
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2500))
+                        .await;
+                };
+                let _ = completed;
+
+                set_phase!(PdfTranslationPhase::Downloading);
+                let destination = pdf
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| folder.clone());
+                let modes: &[&str] = match settings.coco_output.as_str() {
+                    "dual" => &["dual"],
+                    "mono" => &["mono"],
+                    _ => &["dual", "mono"],
+                };
+                for mode in modes {
+                    let download_task_id = task_id.clone();
+                    let download_destination = destination.clone();
+                    let download_source_name = source_name.clone();
+                    let downloaded =
+                        blocking!(client, |client: &mut coco_translate::Client| client
+                            .download(
+                                &download_task_id,
+                                mode,
+                                &download_destination,
+                                &download_source_name
+                            ));
+                    match downloaded {
+                        Ok(path) => {
+                            if first_output.is_none() {
+                                first_output = Some(path);
+                            }
+                        }
+                        Err(error) => fail!(format!("{error:#}")),
+                    }
+                }
+            }
+
+            let open_path = if settings.coco_auto_open {
                 first_output.clone()
             } else {
                 None
@@ -7448,10 +7785,16 @@ impl OpenLiterature {
             updated = true;
         }
         if updated {
-            let prefix = if engine == PdfTranslationEngine::YouyaYi {
-                tr!("全篇翻译失败", "Whole-document translation failed")
-            } else {
-                tr!("PDF 翻译失败", "PDF translation failed")
+            let prefix = match engine {
+                PdfTranslationEngine::YouyaYi => {
+                    tr!("全文翻译失败", "Full translation failed")
+                }
+                PdfTranslationEngine::Coco => {
+                    tr!("椰子翻译失败", "CocoTranslate failed")
+                }
+                PdfTranslationEngine::PdfTranslator => {
+                    tr!("PDF 翻译失败", "PDF translation failed")
+                }
             };
             self.set_status(format!("{prefix}：{message}"), cx);
         }
@@ -7487,6 +7830,19 @@ impl OpenLiterature {
                     tr!(
                         "有鸭译完成：双语对照与纯译文 PDF 已保存",
                         "YouyaTranslate finished: bilingual and translated PDFs were saved"
+                    )
+                    .to_string()
+                }
+            } else if engine == PdfTranslationEngine::Coco {
+                if file_count > 1 {
+                    tr!(
+                        format!("椰子翻译完成：已生成 {file_count} 个 PDF 的译文"),
+                        format!("CocoTranslate finished: translated PDFs for {file_count} files")
+                    )
+                } else {
+                    tr!(
+                        "椰子翻译完成：双语对照 / 纯译文 PDF 已保存",
+                        "CocoTranslate finished: bilingual and translated-only PDFs were saved"
                     )
                     .to_string()
                 }
@@ -10273,8 +10629,8 @@ impl OpenLiterature {
         let window_height = f32::from(window.bounds().size.height);
         let left = (f32::from(menu.position.x) - width + 8.0)
             .clamp(8.0, (window_width - width - 8.0).max(8.0));
-        let top = if f32::from(menu.position.y) + 112.0 > window_height {
-            (f32::from(menu.position.y) - 108.0).max(8.0)
+        let top = if f32::from(menu.position.y) + 168.0 > window_height {
+            (f32::from(menu.position.y) - 164.0).max(8.0)
         } else {
             f32::from(menu.position.y) + 4.0
         };
@@ -10298,7 +10654,7 @@ impl OpenLiterature {
                 this.get_translation_menu = None;
                 cx.notify();
             }));
-        for (index, (icon, title, detail, full)) in [
+        for (index, (icon, title, detail, action)) in [
             (
                 "book-open",
                 tr!("有鸭译", "YouyaTranslate"),
@@ -10306,7 +10662,7 @@ impl OpenLiterature {
                     "保留原文版式 · 生成双语与纯译 PDF",
                     "Keep the original layout · bilingual and translated PDFs"
                 ),
-                true,
+                GetTranslationAction::Full,
             ),
             (
                 "globe",
@@ -10318,7 +10674,16 @@ impl OpenLiterature {
                     "云端免费翻译 · 英文版与中英对照版",
                     "Free cloud translation · English and bilingual PDFs"
                 ),
-                false,
+                GetTranslationAction::PdfTranslator,
+            ),
+            (
+                "sparkles",
+                tr!("椰子翻译", "CocoTranslate"),
+                tr!(
+                    "云端 AI 精译 · 双语对照与纯译文",
+                    "Cloud AI translation · bilingual and translated-only PDFs"
+                ),
+                GetTranslationAction::Coco,
             ),
         ]
         .into_iter()
@@ -10337,10 +10702,12 @@ impl OpenLiterature {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.get_translation_menu = None;
-                        if full {
-                            this.start_full_translation(item_id, cx);
-                        } else {
-                            this.start_pdf_translation(item_id, cx);
+                        match action {
+                            GetTranslationAction::Full => this.start_full_translation(item_id, cx),
+                            GetTranslationAction::PdfTranslator => {
+                                this.start_pdf_translation(item_id, cx)
+                            }
+                            GetTranslationAction::Coco => this.start_coco_translation(item_id, cx),
                         }
                         cx.notify();
                     }))
@@ -14886,6 +15253,12 @@ impl OpenLiterature {
                             "YouyaTranslate is translating page by page and laying out the result locally"
                         )
                         .to_string()
+                    } else if job.engine == PdfTranslationEngine::Coco {
+                        tr!(
+                            "椰子翻译正在云端处理，排队和进度会实时更新",
+                            "CocoTranslate is processing in the cloud; queue and progress update live"
+                        )
+                        .to_string()
                     } else {
                         tr!(
                             "正在通过 pdftranslator.org 免费翻译，排队位置会实时更新",
@@ -14932,8 +15305,8 @@ impl OpenLiterature {
                         .hover(|style| style.bg(rgb(theme::colors().hover)))
                         .opacity(if translation_active { 0.55 } else { 1.0 })
                         .tooltip(ui::tooltip(tr!(
-                            "选择有鸭译全篇翻译，或使用 pdftranslator 的每月免费额度",
-                            "Choose YouyaTranslate or pdftranslator's monthly free pages"
+                            "选择有鸭译、pdftranslator 或椰子翻译获取全文翻译",
+                            "Get full-document translation with YouyaTranslate, pdftranslator or CocoTranslate"
                         )))
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             let open = this
@@ -14950,12 +15323,11 @@ impl OpenLiterature {
                             };
                             cx.notify();
                         }))
-                        .child(ui::icon("sparkles", 11., theme::colors().purple))
                         .child(
                             div()
                                 .text_size(px(9.))
                                 .text_color(rgb(theme::colors().text))
-                                .child(tr!("获取翻译", "GET TRANSLATION")),
+                                .child(tr!("获取全文翻译", "GET FULL TRANSLATION")),
                         )
                         .child(ui::icon("chevron-down", 8., theme::colors().muted)),
                 )
@@ -20127,6 +20499,39 @@ fn scan_item_files(folder: &Path) -> Vec<PathBuf> {
         })
     });
     files
+}
+
+fn coco_task_failure(code: &str) -> String {
+    let detail = match code {
+        "NO_TRANSLATABLE_TEXT" | "SCANNED_PDF" => tr!(
+            "PDF 中没有可翻译的文字，可能是扫描件",
+            "The PDF has no translatable text; it may be a scan"
+        ),
+        "UNDECODABLE_CHARS" => tr!(
+            "PDF 文字无法被正确解码",
+            "The PDF text could not be decoded"
+        ),
+        "ALREADY_TRANSLATED" => {
+            tr!("这份 PDF 已经是译文", "This PDF is already a translation")
+        }
+        "AUTH_FAILED" => tr!(
+            "椰子翻译账号鉴权失败，请重新登录",
+            "CocoTranslate authentication failed; sign in again"
+        ),
+        "SERVICE_UNAVAILABLE" => tr!(
+            "椰子翻译服务暂时不可用，请稍后重试",
+            "CocoTranslate is temporarily unavailable; try again later"
+        ),
+        _ => tr!(
+            "椰子翻译任务失败，请稍后重试",
+            "CocoTranslate failed; try again later"
+        ),
+    };
+    if code.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{detail}（{code}）")
+    }
 }
 
 fn pdf_translation_label(job: &PdfTranslationJob) -> String {

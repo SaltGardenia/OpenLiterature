@@ -6,6 +6,7 @@
 mod agent;
 mod app;
 mod assets;
+mod coco_translate;
 mod config;
 mod data;
 mod i18n;
