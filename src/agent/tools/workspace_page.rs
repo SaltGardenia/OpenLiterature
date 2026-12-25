@@ -19,11 +19,11 @@ pub fn specs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "workspace_page_read",
-                "description": "Read the external page open in the app's main workspace (ccfddl, coolpaper, Hugging Face daily papers or paper with code). Returns title, URL, visible text and a numbered list of interactive elements. Use it whenever the user says 'this page', '当前页面' or asks about content visible in the workspace. This reads the embedded in-app page, not a separate browser.",
+                "description": "Read the external page open in the app's main workspace (ccfddl, coolpaper, Hugging Face daily papers, paper with code, Google Scholar, Scopus, CVF Open Access or arXiv). Returns title, URL, visible text and a numbered list of interactive elements. Use it whenever the user says 'this page', '当前页面' or asks about content visible in the workspace. This reads the embedded in-app page, not a separate browser.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "page": {"type": "string", "enum": ["ccfddl", "coolpaper", "huggingface", "paperswithcode"], "description": "Defaults to the external page in the active workspace tab."}
+                        "page": {"type": "string", "enum": ["ccfddl", "coolpaper", "huggingface", "paperswithcode", "scholar", "scopus", "cvf"], "description": "Defaults to the external page in the active workspace tab."}
                     }
                 }
             }
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["click", "type", "scroll", "evaluate"]},
-                        "page": {"type": "string", "enum": ["ccfddl", "coolpaper", "huggingface", "paperswithcode"], "description": "Defaults to the external page in the active workspace tab."},
+                        "page": {"type": "string", "enum": ["ccfddl", "coolpaper", "huggingface", "paperswithcode", "scholar", "scopus", "cvf", "arxiv"], "description": "Defaults to the external page in the active workspace tab."},
                         "element": {"type": "integer", "minimum": 1, "description": "Element number from workspace_page_read. Required for click and type."},
                         "text": {"type": "string", "description": "Text to enter for type."},
                         "submit": {"type": "boolean", "default": false, "description": "Submit the form after typing."},

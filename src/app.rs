@@ -605,6 +605,10 @@ enum PageKind {
     Coolpaper,
     HuggingFace,
     PapersWithCode,
+    Scholar,
+    Scopus,
+    CvfOpenAccess,
+    Arxiv,
     Settings,
     Trash,
     Item(i64),
@@ -632,24 +636,36 @@ enum WebPageKind {
     Coolpaper,
     HuggingFace,
     PapersWithCode,
+    Scholar,
+    Scopus,
+    CvfOpenAccess,
+    Arxiv,
 }
 
 impl WebPageKind {
     fn name(self) -> &'static str {
         match self {
             Self::Ccfddl => "ccfddl",
-            Self::Coolpaper => "coolpaper",
-            Self::HuggingFace => "Hugging Face",
+            Self::Coolpaper => "Papers.cool",
+            Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "paper with code",
+            Self::Scholar => "Google Scholar",
+            Self::Scopus => "ScienceDirect",
+            Self::CvfOpenAccess => "CVF Open Access",
+            Self::Arxiv => "arXiv",
         }
     }
 
     fn display_name(self) -> &'static str {
         match self {
             Self::Ccfddl => "CCFDDL",
-            Self::Coolpaper => "CoolPaper",
-            Self::HuggingFace => "Hugging Face",
+            Self::Coolpaper => "Papers.cool",
+            Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "Papers with Code",
+            Self::Scholar => "Google Scholar",
+            Self::Scopus => "ScienceDirect",
+            Self::CvfOpenAccess => "CVF Open Access",
+            Self::Arxiv => "arXiv",
         }
     }
 
@@ -659,6 +675,10 @@ impl WebPageKind {
             Self::Coolpaper => "coolpaper",
             Self::HuggingFace => "huggingface",
             Self::PapersWithCode => "paperswithcode",
+            Self::Scholar => "scholar",
+            Self::Scopus => "scopus",
+            Self::CvfOpenAccess => "cvf",
+            Self::Arxiv => "arxiv",
         }
     }
 
@@ -673,6 +693,10 @@ impl WebPageKind {
             "coolpaper" => Some(Self::Coolpaper),
             "huggingface" | "huggingfacedailypaper" => Some(Self::HuggingFace),
             "paperswithcode" | "paperwithcode" => Some(Self::PapersWithCode),
+            "scholar" | "googlescholar" => Some(Self::Scholar),
+            "scopus" => Some(Self::Scopus),
+            "cvf" | "cvfopenaccess" | "openaccesscvf" => Some(Self::CvfOpenAccess),
+            "arxiv" | "arxivorg" => Some(Self::Arxiv),
             _ => None,
         }
     }
@@ -683,6 +707,10 @@ impl WebPageKind {
             PageKind::Coolpaper => Some(Self::Coolpaper),
             PageKind::HuggingFace => Some(Self::HuggingFace),
             PageKind::PapersWithCode => Some(Self::PapersWithCode),
+            PageKind::Scholar => Some(Self::Scholar),
+            PageKind::Scopus => Some(Self::Scopus),
+            PageKind::CvfOpenAccess => Some(Self::CvfOpenAccess),
+            PageKind::Arxiv => Some(Self::Arxiv),
             _ => None,
         }
     }
@@ -693,6 +721,10 @@ impl WebPageKind {
             Self::Coolpaper => "newspaper",
             Self::HuggingFace => "smile",
             Self::PapersWithCode => "code",
+            Self::Scholar => "search",
+            Self::Scopus => "globe",
+            Self::CvfOpenAccess => "book-open",
+            Self::Arxiv => "file-text",
         }
     }
 
@@ -702,6 +734,10 @@ impl WebPageKind {
             Self::Coolpaper => ui::coolpaper::URL,
             Self::HuggingFace => ui::huggingface::URL,
             Self::PapersWithCode => ui::papers_with_code::URL,
+            Self::Scholar => ui::online_import::SCHOLAR_URL,
+            Self::Scopus => ui::online_import::SCOPUS_URL,
+            Self::CvfOpenAccess => ui::online_import::CVF_URL,
+            Self::Arxiv => ui::online_import::ARXIV_URL,
         }
     }
 }
@@ -769,6 +805,10 @@ impl TopMenu {
                 TopMenuAction::Models,
             ],
             Self::Online => &[
+                TopMenuAction::Scholar,
+                TopMenuAction::Scopus,
+                TopMenuAction::CvfOpenAccess,
+                TopMenuAction::Arxiv,
                 TopMenuAction::Coolpaper,
                 TopMenuAction::HuggingFace,
                 TopMenuAction::PapersWithCode,
@@ -795,15 +835,19 @@ enum TopMenuAction {
     Coolpaper,
     HuggingFace,
     PapersWithCode,
+    Scholar,
+    Scopus,
+    CvfOpenAccess,
+    Arxiv,
 }
 
 impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
-            Self::LibraryStats => tr!("文献库统计视图", "Library statistics"),
+            Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
-            Self::Templates => tr!("模板", "Templates"),
+            Self::Templates => tr!("笔记模板", "Note templates"),
             Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
@@ -813,9 +857,13 @@ impl TopMenuAction {
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
             Self::Models => tr!("模型", "Models"),
-            Self::Coolpaper => tr!("Papers.cool 论文推荐", "Papers.cool recommendations"),
-            Self::HuggingFace => tr!("Hugging Face 每日论文", "Hugging Face daily papers"),
+            Self::Coolpaper => "Papers.cool",
+            Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => tr!("Papers with Code", "Papers with Code"),
+            Self::Scholar => "Google Scholar",
+            Self::Scopus => "ScienceDirect",
+            Self::CvfOpenAccess => "CVF Open Access",
+            Self::Arxiv => "arXiv",
         }
     }
 }
@@ -1748,6 +1796,14 @@ struct OpenLiterature {
     huggingface_error: Option<String>,
     papers_with_code_page: Option<WebPage>,
     papers_with_code_error: Option<String>,
+    scholar_page: Option<WebPage>,
+    scholar_error: Option<String>,
+    scopus_page: Option<WebPage>,
+    scopus_error: Option<String>,
+    cvf_page: Option<WebPage>,
+    cvf_error: Option<String>,
+    arxiv_page: Option<WebPage>,
+    arxiv_error: Option<String>,
     /// Editable address-bar values, one per embedded site.
     web_url_inputs: HashMap<WebPageKind, Entity<TextInput>>,
     search_menu_open: bool,
@@ -2278,6 +2334,10 @@ impl OpenLiterature {
                 WebPageKind::Coolpaper,
                 WebPageKind::HuggingFace,
                 WebPageKind::PapersWithCode,
+                WebPageKind::Scholar,
+                WebPageKind::Scopus,
+                WebPageKind::CvfOpenAccess,
+                WebPageKind::Arxiv,
             ] {
                 let view = view.clone();
                 let url = kind.url().to_string();
@@ -2476,6 +2536,14 @@ impl OpenLiterature {
             huggingface_error: None,
             papers_with_code_page: None,
             papers_with_code_error: None,
+            scholar_page: None,
+            scholar_error: None,
+            scopus_page: None,
+            scopus_error: None,
+            cvf_page: None,
+            cvf_error: None,
+            arxiv_page: None,
+            arxiv_error: None,
             web_url_inputs,
             search_menu_open: false,
             search_docs: Vec::new(),
@@ -3130,14 +3198,14 @@ impl OpenLiterature {
         let Some(kind) = kind else {
             let message = if request.page.is_some() {
                 tr!(
-                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode",
-                    "Unknown external page; expected ccfddl, coolpaper, huggingface or paperswithcode"
+                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode、scholar、scopus、cvf",
+                    "Unknown external page; expected ccfddl, coolpaper, huggingface, paperswithcode, scholar, scopus or cvf"
                 )
                 .to_string()
             } else {
                 tr!(
-                    "主工作区当前没有打开外部页面，请先打开 ccfddl、coolpaper、Hugging Face 或 paper with code",
-                    "No external page is open in the workspace; open ccfddl, coolpaper, Hugging Face or paper with code first"
+                    "主工作区当前没有打开外部页面，请先打开一个在线文献库",
+                    "No external page is open in the workspace; open an online library first"
                 )
                 .to_string()
             };
@@ -3165,6 +3233,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => self.coolpaper_page.as_ref(),
             WebPageKind::HuggingFace => self.huggingface_page.as_ref(),
             WebPageKind::PapersWithCode => self.papers_with_code_page.as_ref(),
+            WebPageKind::Scholar => self.scholar_page.as_ref(),
+            WebPageKind::Scopus => self.scopus_page.as_ref(),
+            WebPageKind::CvfOpenAccess => self.cvf_page.as_ref(),
+            WebPageKind::Arxiv => self.arxiv_page.as_ref(),
         }
     }
 
@@ -3174,6 +3246,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => self.coolpaper_error.as_ref(),
             WebPageKind::HuggingFace => self.huggingface_error.as_ref(),
             WebPageKind::PapersWithCode => self.papers_with_code_error.as_ref(),
+            WebPageKind::Scholar => self.scholar_error.as_ref(),
+            WebPageKind::Scopus => self.scopus_error.as_ref(),
+            WebPageKind::CvfOpenAccess => self.cvf_error.as_ref(),
+            WebPageKind::Arxiv => self.arxiv_error.as_ref(),
         }
     }
 
@@ -3193,6 +3269,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => Some(ui::coolpaper::SCRIPT),
             WebPageKind::HuggingFace => Some(ui::huggingface::SCRIPT),
             WebPageKind::PapersWithCode => Some(ui::papers_with_code::SCRIPT),
+            WebPageKind::Scholar
+            | WebPageKind::Scopus
+            | WebPageKind::CvfOpenAccess
+            | WebPageKind::Arxiv => Some(ui::online_import::SCRIPT),
         };
         match WebPage::new(window, cx, kind.url(), script, net::web_proxy()) {
             Ok(page) => {
@@ -3214,6 +3294,22 @@ impl OpenLiterature {
                         self.papers_with_code_page = Some(page);
                         self.papers_with_code_error = None;
                     }
+                    WebPageKind::Scholar => {
+                        self.scholar_page = Some(page);
+                        self.scholar_error = None;
+                    }
+                    WebPageKind::Scopus => {
+                        self.scopus_page = Some(page);
+                        self.scopus_error = None;
+                    }
+                    WebPageKind::CvfOpenAccess => {
+                        self.cvf_page = Some(page);
+                        self.cvf_error = None;
+                    }
+                    WebPageKind::Arxiv => {
+                        self.arxiv_page = Some(page);
+                        self.arxiv_error = None;
+                    }
                 }
                 self.listen_to_page(kind, messages, cx);
             }
@@ -3224,6 +3320,10 @@ impl OpenLiterature {
                 WebPageKind::PapersWithCode => {
                     self.papers_with_code_error = Some(error.to_string())
                 }
+                WebPageKind::Scholar => self.scholar_error = Some(error.to_string()),
+                WebPageKind::Scopus => self.scopus_error = Some(error.to_string()),
+                WebPageKind::CvfOpenAccess => self.cvf_error = Some(error.to_string()),
+                WebPageKind::Arxiv => self.arxiv_error = Some(error.to_string()),
             },
         }
     }
@@ -3273,6 +3373,10 @@ impl OpenLiterature {
             WebPageKind::Coolpaper => PageKind::Coolpaper,
             WebPageKind::HuggingFace => PageKind::HuggingFace,
             WebPageKind::PapersWithCode => PageKind::PapersWithCode,
+            WebPageKind::Scholar => PageKind::Scholar,
+            WebPageKind::Scopus => PageKind::Scopus,
+            WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
+            WebPageKind::Arxiv => PageKind::Arxiv,
         };
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
@@ -3329,10 +3433,30 @@ impl OpenLiterature {
                         id,
                         branch,
                         url,
+                        title,
+                        pdf_url,
+                        doi,
+                        authors,
+                        publication,
+                        year,
+                        abstract_note,
                         code_url,
                         project_url,
-                        ..
-                    } => this.start_page_import(kind, id, branch, url, code_url, project_url, cx),
+                    } => {
+                        let request = data::import::WebImportRequest {
+                            url,
+                            pdf_url,
+                            doi,
+                            title: title.unwrap_or_default(),
+                            authors,
+                            publication,
+                            year,
+                            abstract_note,
+                            code_url,
+                            project_url,
+                        };
+                        this.start_page_import(kind, id, branch, request, cx)
+                    }
                     ui::web_page::PageMessage::OpenExternal { url } => {
                         if ui::web_page::is_web_url(&url) {
                             cx.open_url(&url);
@@ -3364,9 +3488,7 @@ impl OpenLiterature {
         kind: WebPageKind,
         id: String,
         branch: String,
-        url: String,
-        code_url: String,
-        project_url: String,
+        request: data::import::WebImportRequest,
         cx: &mut Context<Self>,
     ) {
         let root = self.library_root.clone();
@@ -3375,19 +3497,23 @@ impl OpenLiterature {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    data::import::import_coolpaper(
-                        &root,
-                        &branch,
-                        &task_id,
-                        &url,
-                        &code_url,
-                        &project_url,
-                    )
+                    if branch == "web" {
+                        data::import::import_web_page(&root, &request)
+                    } else {
+                        data::import::import_coolpaper(
+                            &root,
+                            &branch,
+                            &task_id,
+                            &request.url,
+                            &request.code_url,
+                            &request.project_url,
+                        )
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let (ok, message) = match result {
-                    Ok(data::import::CoolPaperImport::Imported(summary)) => {
+                    Ok(data::import::PageImport::Imported(summary)) => {
                         this.apply_default_note_template(&summary.folder);
                         this.schedule_reload(cx);
                         let message = if i18n::is_zh() {
@@ -3408,7 +3534,7 @@ impl OpenLiterature {
                         };
                         (true, message)
                     }
-                    Ok(data::import::CoolPaperImport::AlreadyInLibrary { title }) => {
+                    Ok(data::import::PageImport::AlreadyInLibrary { title }) => {
                         let message = if i18n::is_zh() {
                             format!("《{title}》已在书库中")
                         } else {
@@ -4060,9 +4186,13 @@ impl OpenLiterature {
             PageKind::Skills => tr!("技能", "Skills").to_string(),
             PageKind::Mcp => "MCP".to_string(),
             PageKind::Ccfddl => "ccfddl".to_string(),
-            PageKind::Coolpaper => "coolpaper".to_string(),
-            PageKind::HuggingFace => "Hugging Face daily papers".to_string(),
+            PageKind::Coolpaper => "Papers.cool".to_string(),
+            PageKind::HuggingFace => "Hugging Face Daily Papers".to_string(),
             PageKind::PapersWithCode => "paper with code".to_string(),
+            PageKind::Scholar => "Google Scholar".to_string(),
+            PageKind::Scopus => "ScienceDirect".to_string(),
+            PageKind::CvfOpenAccess => "CVF Open Access".to_string(),
+            PageKind::Arxiv => "arXiv".to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Trash => tr!("回收站", "Trash").to_string(),
             PageKind::Item(item_id) => self
@@ -4134,6 +4264,10 @@ impl OpenLiterature {
             PageKind::Coolpaper => "newspaper",
             PageKind::HuggingFace => "smile",
             PageKind::PapersWithCode => "code",
+            PageKind::Scholar => "search",
+            PageKind::Scopus => "globe",
+            PageKind::CvfOpenAccess => "book-open",
+            PageKind::Arxiv => "file-text",
             PageKind::Settings => "settings",
             PageKind::Trash => "trash",
             PageKind::Item(_) => "book-open",
@@ -4923,17 +5057,33 @@ impl OpenLiterature {
         self.huggingface_error = None;
         self.papers_with_code_page = None;
         self.papers_with_code_error = None;
+        self.scholar_page = None;
+        self.scholar_error = None;
+        self.scopus_page = None;
+        self.scopus_error = None;
+        self.cvf_page = None;
+        self.cvf_error = None;
+        self.arxiv_page = None;
+        self.arxiv_error = None;
         for kind in [
             WebPageKind::Ccfddl,
             WebPageKind::Coolpaper,
             WebPageKind::HuggingFace,
             WebPageKind::PapersWithCode,
+            WebPageKind::Scholar,
+            WebPageKind::Scopus,
+            WebPageKind::CvfOpenAccess,
+            WebPageKind::Arxiv,
         ] {
             let page_kind = match kind {
                 WebPageKind::Ccfddl => PageKind::Ccfddl,
                 WebPageKind::Coolpaper => PageKind::Coolpaper,
                 WebPageKind::HuggingFace => PageKind::HuggingFace,
                 WebPageKind::PapersWithCode => PageKind::PapersWithCode,
+                WebPageKind::Scholar => PageKind::Scholar,
+                WebPageKind::Scopus => PageKind::Scopus,
+                WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
+                WebPageKind::Arxiv => PageKind::Arxiv,
             };
             if self.tabs.iter().any(|tab| tab.kind == page_kind) {
                 self.create_web_page(kind, window, cx);
@@ -9222,7 +9372,15 @@ impl OpenLiterature {
             ),
             TopMenu::Online => matches!(
                 kind,
-                Some(PageKind::Coolpaper | PageKind::HuggingFace | PageKind::PapersWithCode)
+                Some(
+                    PageKind::Scholar
+                        | PageKind::Scopus
+                        | PageKind::CvfOpenAccess
+                        | PageKind::Arxiv
+                        | PageKind::Coolpaper
+                        | PageKind::HuggingFace
+                        | PageKind::PapersWithCode
+                )
             ),
         }
     }
@@ -9274,6 +9432,18 @@ impl OpenLiterature {
             }
             TopMenuAction::PapersWithCode => {
                 self.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
+            }
+            TopMenuAction::Scholar => {
+                self.open_web_page_tab(WebPageKind::Scholar, window, cx);
+            }
+            TopMenuAction::Scopus => {
+                self.open_web_page_tab(WebPageKind::Scopus, window, cx);
+            }
+            TopMenuAction::CvfOpenAccess => {
+                self.open_web_page_tab(WebPageKind::CvfOpenAccess, window, cx);
+            }
+            TopMenuAction::Arxiv => {
+                self.open_web_page_tab(WebPageKind::Arxiv, window, cx);
             }
         }
     }
@@ -9698,7 +9868,7 @@ impl OpenLiterature {
                 // Linux append minimize/maximize/close after this child, so the
                 // field naturally sits just left of the caption buttons there.
                 div()
-                    .w(px(410.))
+                    .w(px(320.))
                     .h(px(30.))
                     .mr(px(8.))
                     .on_children_prepainted({
@@ -10861,18 +11031,10 @@ impl OpenLiterature {
             .child(self.icon_button_with_tooltip(
                 "sidebar-sync",
                 "refresh",
-                tr!("同步书库", "Sync library"),
+                tr!("手动同步书库", "Sync library now"),
                 self.sync_busy,
                 cx,
-                |this, _, window, cx| {
-                    this.start_sync(true, cx);
-                    // A missing repository or token should lead somewhere
-                    // actionable instead of an invisible status message.
-                    if !this.sync_busy && this.sync_error.is_some() {
-                        this.settings_section = SettingsSection::Sync;
-                        this.open_settings(window, cx);
-                    }
-                },
+                |this, _, _, cx| this.start_sync(true, cx),
             ));
         header = header.child(actions);
 
@@ -11668,6 +11830,14 @@ impl OpenLiterature {
             active.as_ref(),
             Some((PageKind::PapersWithCode, _, _, _, _))
         ) && !overlays;
+        let scholar_visible =
+            matches!(active.as_ref(), Some((PageKind::Scholar, _, _, _, _))) && !overlays;
+        let scopus_visible =
+            matches!(active.as_ref(), Some((PageKind::Scopus, _, _, _, _))) && !overlays;
+        let cvf_visible =
+            matches!(active.as_ref(), Some((PageKind::CvfOpenAccess, _, _, _, _))) && !overlays;
+        let arxiv_visible =
+            matches!(active.as_ref(), Some((PageKind::Arxiv, _, _, _, _))) && !overlays;
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
@@ -11679,6 +11849,18 @@ impl OpenLiterature {
         }
         if let Some(page) = &self.papers_with_code_page {
             page.set_visible(papers_with_code_visible);
+        }
+        if let Some(page) = &self.scholar_page {
+            page.set_visible(scholar_visible);
+        }
+        if let Some(page) = &self.scopus_page {
+            page.set_visible(scopus_visible);
+        }
+        if let Some(page) = &self.cvf_page {
+            page.set_visible(cvf_visible);
+        }
+        if let Some(page) = &self.arxiv_page {
+            page.set_visible(arxiv_visible);
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -11797,6 +11979,18 @@ impl OpenLiterature {
                     papers_with_code_visible,
                     WebPageKind::PapersWithCode,
                 )
+                .into_any_element(),
+            Some((PageKind::Scholar, _, _, _, _)) => self
+                .render_web_page(window, cx, scholar_visible, WebPageKind::Scholar)
+                .into_any_element(),
+            Some((PageKind::Scopus, _, _, _, _)) => self
+                .render_web_page(window, cx, scopus_visible, WebPageKind::Scopus)
+                .into_any_element(),
+            Some((PageKind::CvfOpenAccess, _, _, _, _)) => self
+                .render_web_page(window, cx, cvf_visible, WebPageKind::CvfOpenAccess)
+                .into_any_element(),
+            Some((PageKind::Arxiv, _, _, _, _)) => self
+                .render_web_page(window, cx, arxiv_visible, WebPageKind::Arxiv)
                 .into_any_element(),
             Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
@@ -13227,6 +13421,26 @@ impl OpenLiterature {
                         WebPageKind::PapersWithCode => tr!(
                             "论文列表正在加载，每篇论文旁会显示「导入」按钮。",
                             "Papers are loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::Scholar => tr!(
+                            "搜索结果加载后，每条结果下方会显示「导入」按钮。若出现人机验证，请先在页面内完成。",
+                            "After results load, each result gets an Import button. Complete any human verification in the page first."
+                        )
+                        .to_string(),
+                        WebPageKind::Scopus => tr!(
+                            "搜索结果加载后，每条文献会显示「导入」按钮。机构登录或验证请在页面内完成。",
+                            "Each result gets an Import button after the search loads. Complete institutional login or verification in the page."
+                        )
+                        .to_string(),
+                        WebPageKind::CvfOpenAccess => tr!(
+                            "论文列表正在加载，每篇论文旁会显示「导入」按钮。",
+                            "The paper list is loading. Each paper will get an Import button."
+                        )
+                        .to_string(),
+                        WebPageKind::Arxiv => tr!(
+                            "arXiv 页面正在加载；检索或列表页的每篇论文旁会显示「导入」按钮。",
+                            "arXiv is loading; search and listing pages will get an Import button for each paper."
                         )
                         .to_string(),
                     },
