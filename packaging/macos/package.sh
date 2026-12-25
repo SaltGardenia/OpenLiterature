@@ -39,9 +39,36 @@ codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 # A DMG made from the .app bundle alone has no drag target. Stage the app with
 # an /Applications symlink so the mounted image matches the standard macOS
 # drag-to-install layout.
-trap 'rm -rf "$STAGE"' EXIT
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE" "$TMP_DIR"' EXIT
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/OpenLiterature.app"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "OpenLiterature" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
-echo "built $DMG"
+
+# Intel runners occasionally report "Resource busy" when a previous
+# OpenLiterature volume is still mounted. Detach it, build into a temp file and
+# retry, so a transient DiskImages failure does not fail the whole release.
+for volume in /Volumes/OpenLiterature*; do
+  if [ -d "$volume" ]; then
+    hdiutil detach "$volume" -force >/dev/null 2>&1 || true
+  fi
+done
+
+tmp_dmg="$TMP_DIR/OpenLiterature-macos-${ARCH}.dmg"
+for attempt in 1 2 3; do
+  rm -f "$tmp_dmg"
+  if hdiutil create \
+    -volname "OpenLiterature" \
+    -srcfolder "$STAGE" \
+    -ov \
+    -format UDZO \
+    "$tmp_dmg" >/dev/null; then
+    mv "$tmp_dmg" "$DMG"
+    echo "built $DMG"
+    exit 0
+  fi
+  echo "hdiutil create failed (attempt ${attempt}/3), retrying..." >&2
+  sleep 3
+done
+echo "failed to create $DMG" >&2
+exit 1
