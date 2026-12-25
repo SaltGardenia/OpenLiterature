@@ -73,6 +73,15 @@
   letter-spacing: 0.03em;
 }
 
+.demo-disclaimer {
+  margin: 0 0 20px;
+  color: rgba(247, 241, 227, 0.42);
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
 .app-stage {
   position: relative;
   width: 100%;

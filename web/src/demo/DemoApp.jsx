@@ -75,6 +75,13 @@ function DemoSection() {
           </p>
         </div>
 
+        <p className="demo-disclaimer">
+          {t(
+            '在线演示未完全复刻实际内容，建议下载体验。',
+            'The live demo does not fully replicate the real app; download it for the full experience.',
+          )}
+        </p>
+
         <div className="app-stage" ref={stageRef} style={{ '--app-scale': scale }}>
           <div className="app-window">
             <DemoShell scale={scale} />
