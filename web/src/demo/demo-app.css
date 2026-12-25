@@ -35,7 +35,7 @@
 }
 
 .demo-inner {
-  width: min(1280px, calc(100% - 48px));
+  width: min(1800px, calc(100% - 48px));
   margin: 0 auto;
 }
 

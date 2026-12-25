@@ -1,6 +1,5 @@
 import { Fragment } from 'react'
-import readmeZh from '../../README.md?raw'
-import readmeEn from '../../README.en.md?raw'
+import siteCopy from './content/site-copy.json'
 import iconSvg from '../../assets/branding/icon.svg'
 import iconPng from '../../img/icon-256.png'
 import badgeWindows from '../../img/badge-windows.svg'
@@ -62,8 +61,8 @@ function parseScenes(raw) {
 }
 
 const docs = {
-  zh: parseScenes(readmeZh),
-  en: parseScenes(readmeEn),
+  zh: parseScenes(siteCopy.zh),
+  en: parseScenes(siteCopy.en),
 }
 
 function parseTagline(raw) {
@@ -83,8 +82,8 @@ function parseTagline(raw) {
 }
 
 const taglines = {
-  zh: parseTagline(readmeZh),
-  en: parseTagline(readmeEn),
+  zh: parseTagline(siteCopy.zh),
+  en: parseTagline(siteCopy.en),
 }
 
 function InlineText({ text }) {

@@ -50,7 +50,7 @@ function DemoSection() {
     const media = window.matchMedia('(max-width: 900px)')
     const update = () => {
       if (media.matches) setScale(1)
-      else setScale(Math.min(1, stage.clientWidth / 1400))
+      else setScale(Math.min(1.3, stage.clientWidth / 1400))
     }
     update()
     const observer = new ResizeObserver(update)
