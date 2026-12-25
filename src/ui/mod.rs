@@ -1,3 +1,4 @@
+pub mod automation_page;
 pub mod bib_export;
 pub mod citation_graph;
 pub mod coolpaper;

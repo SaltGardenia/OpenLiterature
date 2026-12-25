@@ -42,7 +42,10 @@ fn text_input_value(input: &Entity<TextInput>, cx: &App) -> String {
 }
 
 use crate::{
-    agent::{AgentEvent, AgentPanel, ReferenceTarget, SelectionReference},
+    agent::{
+        AgentEvent, AgentPanel, AutomationRunRequest, ReferenceTarget, SelectionReference,
+        automation,
+    },
     assets, config,
     data::{
         self, library_db, meta,
@@ -53,6 +56,7 @@ use crate::{
     net, pdf, pdf_full_translate, pdf_translate, theme,
     ui::{
         self,
+        automation_page::AutomationPage,
         bib_export::{BibExportEvent, BibExportPage},
         citation_graph::{CitationGraphEvent, CitationGraphPage},
         full_translate_page::{FullTranslatePage, FullTranslatePageEvent},
@@ -591,6 +595,7 @@ enum PageKind {
     BibExport,
     Translate,
     FullTranslate,
+    Automations,
     Templates,
     Prompts,
     Models,
@@ -757,6 +762,7 @@ impl TopMenu {
                 TopMenuAction::FullTranslate,
             ],
             Self::Agent => &[
+                TopMenuAction::Automations,
                 TopMenuAction::Prompts,
                 TopMenuAction::Skills,
                 TopMenuAction::Mcp,
@@ -781,6 +787,7 @@ enum TopMenuAction {
     ExportBib,
     Translate,
     FullTranslate,
+    Automations,
     Prompts,
     Skills,
     Mcp,
@@ -801,6 +808,7 @@ impl TopMenuAction {
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
             Self::Translate => tr!("划词翻译", "Selection translation"),
             Self::FullTranslate => tr!("全篇翻译", "Whole-document translation"),
+            Self::Automations => tr!("自动化任务", "Scheduled automations"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
@@ -1367,6 +1375,9 @@ enum TabContent {
     FullTranslate {
         entity: Entity<FullTranslatePage>,
         _subscription: gpui::Subscription,
+    },
+    Automations {
+        entity: Entity<AutomationPage>,
     },
 }
 
@@ -2325,6 +2336,20 @@ impl OpenLiterature {
                 this.show_details = false;
                 cx.notify();
             }
+            AgentEvent::AutomationFinished {
+                run_id,
+                outcome,
+                error,
+                ..
+            } => {
+                let _ = crate::agent::automation::mark_run_outcome(
+                    &this.library_root,
+                    run_id,
+                    *outcome,
+                    error.as_deref(),
+                );
+                cx.notify();
+            }
         })
         .detach();
         let tabs = vec![Tab {
@@ -2382,34 +2407,18 @@ impl OpenLiterature {
             });
         }
 
-        // Recurring monitors run while the window is open. The scheduler only
-        // queues a prompt; the agent panel submits it on its next idle render.
+        // Scheduled automations run while the window is open. The scheduler
+        // claims a due plan in the workspace store, then hands it to the single
+        // Agent transcript; the panel reports the turn outcome through
+        // AgentEvent::AutomationFinished.
         {
             let agent = agent.clone();
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(30))
-                        .await;
-                    let now = crate::agent::scheduler::now();
-                    let Some(schedule) = crate::agent::scheduler::due(now) else {
-                        continue;
-                    };
-                    let prompt = schedule.prompt.clone();
-                    let id = schedule.id.clone();
-                    let agent = agent.clone();
-                    let queued = this
-                        .update(cx, |app, cx| {
-                            app.show_details = true;
-                            agent.update(cx, |panel, cx| {
-                                panel.queue_scheduled(prompt, cx);
-                            });
-                            cx.notify();
-                        })
-                        .is_ok();
-                    if queued {
-                        crate::agent::scheduler::mark_run(&id, now);
-                    }
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.tick_automation_scheduler(&agent, cx);
+                    });
                 }
             })
             .detach();
@@ -2903,6 +2912,31 @@ impl OpenLiterature {
                 entity,
                 _subscription: subscription,
             }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_automations_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::Automations)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let root = self.library_root.clone();
+        let entity = cx.new(|cx| AutomationPage::new(root, window, cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Automations,
+            content: Some(TabContent::Automations { entity }),
         });
         self.active_tab = Some(id);
         self.search_menu_open = false;
@@ -3892,6 +3926,7 @@ impl OpenLiterature {
             | Some(TabContent::BibExport { .. })
             | Some(TabContent::Translate { .. })
             | Some(TabContent::FullTranslate { .. })
+            | Some(TabContent::Automations { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -4018,6 +4053,7 @@ impl OpenLiterature {
             PageKind::BibExport => tr!("导出 BibTeX", "Export BibTeX").to_string(),
             PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
             PageKind::FullTranslate => tr!("全篇翻译", "Whole-document translation").to_string(),
+            PageKind::Automations => tr!("自动化任务", "Scheduled automations").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -4088,6 +4124,7 @@ impl OpenLiterature {
             PageKind::BibExport => "download",
             PageKind::Translate => "globe",
             PageKind::FullTranslate => "book-open",
+            PageKind::Automations => "clock",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -6032,6 +6069,130 @@ impl OpenLiterature {
                 self.trash_error = Some(format!("{error:#}"));
             }
         }
+        cx.notify();
+    }
+
+    /// One scheduler tick. Claims at most one due plan or manual run, skips
+    /// windows missed during sleep/shutdown, and hands the work to the Agent
+    /// panel only when it is idle. The panel is the single execution runtime,
+    /// so runs are serialized instead of opening hidden transcripts.
+    fn tick_automation_scheduler(&mut self, agent: &Entity<AgentPanel>, cx: &mut Context<Self>) {
+        let root = self.library_root.clone();
+        let now = automation::now_ms();
+        if agent.read(cx).is_busy() {
+            if let Some((automation_id, _, automation::Trigger::Manual)) =
+                agent.read(cx).active_automation()
+            {
+                let _ = automation::touch_manual_claim(&root, &automation_id);
+            }
+            return;
+        }
+        for _ in 0..4 {
+            let claimed = match automation::claim_due(&root, now, 1) {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    eprintln!("automation scheduler: {error:#}");
+                    return;
+                }
+            };
+            let Some(item) = claimed.into_iter().next() else {
+                break;
+            };
+            let scheduled_at = automation::resolve_scheduled_at(&item, now);
+            let is_retry = item.dispatch_attempts > 0;
+            let missed = !is_retry
+                && item
+                    .next_run_at
+                    .is_some_and(|next| next <= now - automation::MISFIRE_GRACE_MS);
+            let run_id = automation::schedule_run_id(&item.automation_id, scheduled_at);
+            if missed {
+                let next_run_at = if item.is_one_shot() {
+                    None
+                } else {
+                    automation::next_run_for(&item, now)
+                };
+                let _ = automation::skip_and_reschedule(
+                    &root,
+                    &item.automation_id,
+                    &run_id,
+                    scheduled_at,
+                    "computer_asleep_or_app_not_running",
+                    next_run_at,
+                    item.is_one_shot(),
+                );
+                continue;
+            }
+            let request = AutomationRunRequest {
+                automation_id: item.automation_id.clone(),
+                run_id: run_id.clone(),
+                title: item.title.clone(),
+                prompt: item.prompt.clone(),
+                target_conversation_id: item.target_conversation().map(str::to_string),
+                model_selection: item.model_selection.clone(),
+                mode: item.mode,
+                trigger: automation::Trigger::Schedule,
+            };
+            let queued = agent.update(cx, |panel, cx| panel.queue_automation(request, cx));
+            let Some(session_id) = queued else {
+                let _ = automation::release_claim(&root, &item.automation_id);
+                return;
+            };
+            let run = automation::AutomationRun {
+                run_id: run_id.clone(),
+                automation_id: item.automation_id.clone(),
+                scheduled_at: Some(scheduled_at),
+                trigger: automation::Trigger::Schedule,
+                model_selection: item.model_selection.clone(),
+                dispatch_status: automation::RunDispatchStatus::Claimed,
+                attempts: 0,
+                created_at: now,
+                updated_at: now,
+                ..automation::AutomationRun::default()
+            };
+            let _ = automation::upsert_run_claimed(&root, &run);
+            let _ = automation::mark_run_dispatch(
+                &root,
+                &run_id,
+                automation::RunDispatchStatus::Dispatched,
+                Some(&session_id),
+                None,
+            );
+            let next_run_at = automation::next_run_for(&item, now);
+            let _ = automation::mark_dispatched(&root, &item.automation_id, now, next_run_at);
+            self.show_details = true;
+            cx.notify();
+            return;
+        }
+        let claimed_manual = match automation::claim_manual_run(&root, now) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                eprintln!("automation scheduler: {error:#}");
+                return;
+            }
+        };
+        let Some((item, run)) = claimed_manual else {
+            return;
+        };
+        let request = AutomationRunRequest {
+            automation_id: item.automation_id.clone(),
+            run_id: run.run_id.clone(),
+            title: item.title.clone(),
+            prompt: item.prompt.clone(),
+            target_conversation_id: item.target_conversation().map(str::to_string),
+            model_selection: run
+                .model_selection
+                .clone()
+                .or_else(|| item.model_selection.clone()),
+            mode: item.mode,
+            trigger: automation::Trigger::Manual,
+        };
+        let queued = agent.update(cx, |panel, cx| panel.queue_automation(request, cx));
+        let Some(session_id) = queued else {
+            let _ = automation::release_manual_run_claim(&root, &item.automation_id, &run.run_id);
+            return;
+        };
+        let _ = automation::mark_manual_run_dispatched(&root, &run.run_id, Some(&session_id), now);
+        self.show_details = true;
         cx.notify();
     }
 
@@ -9051,7 +9212,13 @@ impl OpenLiterature {
             ),
             TopMenu::Agent => matches!(
                 kind,
-                Some(PageKind::Prompts | PageKind::Models | PageKind::Skills | PageKind::Mcp)
+                Some(
+                    PageKind::Automations
+                        | PageKind::Prompts
+                        | PageKind::Models
+                        | PageKind::Skills
+                        | PageKind::Mcp
+                )
             ),
             TopMenu::Online => matches!(
                 kind,
@@ -9094,6 +9261,7 @@ impl OpenLiterature {
             TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
             TopMenuAction::Translate => self.open_translate_tab(cx),
             TopMenuAction::FullTranslate => self.open_full_translate_tab(cx),
+            TopMenuAction::Automations => self.open_automations_tab(window, cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
@@ -11451,6 +11619,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let automations_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Automations { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -11564,6 +11741,17 @@ impl OpenLiterature {
                 None => div().into_any_element(),
             },
             Some((PageKind::FullTranslate, _, _, _, _)) => match full_translate_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::Automations, _, _, _, _)) => match automations_entity {
                 Some(page) => div()
                     .flex()
                     .flex_col()
