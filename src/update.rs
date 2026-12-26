@@ -90,45 +90,24 @@ impl Default for UpdateState {
     }
 }
 
-/// Badge shown next to the title-bar settings button. It covers both an update
-/// that is currently available/downloaded and the one-shot notice written when
-/// the user starts installing an update (so the next launch can still point at
-/// the About page).
-pub fn badge_visible(phase: UpdatePhase, installed_notice: Option<&str>) -> bool {
-    installed_notice.is_some()
-        || matches!(
-            phase,
-            UpdatePhase::Available | UpdatePhase::Downloading | UpdatePhase::Ready
-        )
+/// Badge shown next to the title-bar settings button. It only tracks an update
+/// the user can still act on; once the running build is up to date (including
+/// right after a successful install and relaunch) nothing is shown.
+pub fn badge_visible(phase: UpdatePhase) -> bool {
+    matches!(
+        phase,
+        UpdatePhase::Available | UpdatePhase::Downloading | UpdatePhase::Ready
+    )
 }
 
-const INSTALLED_NOTICE_FILE: &str = "update-installed-notice";
+const LEGACY_INSTALLED_NOTICE_FILE: &str = "update-installed-notice";
 
-fn installed_notice_path() -> PathBuf {
-    crate::config::app_config_dir().join(INSTALLED_NOTICE_FILE)
-}
-
-/// Version of the update the user asked to install, kept until the About page
-/// is opened after the relaunch. A failed install relaunches the old version,
-/// so only surface the notice when the running binary really is that version.
-pub fn load_installed_notice() -> Option<String> {
-    let version = fs::read_to_string(installed_notice_path()).ok()?;
-    let version = version.trim().to_string();
-    if version.is_empty() || version != current_version() {
-        let _ = fs::remove_file(installed_notice_path());
-        return None;
-    }
-    Some(version)
-}
-
-pub fn save_installed_notice(version: &str) {
-    let directory = crate::config::app_config_dir();
-    let _ = fs::create_dir_all(&directory);
-    let _ = fs::write(directory.join(INSTALLED_NOTICE_FILE), version.trim());
-}
-
-pub fn clear_installed_notice() {
-    let _ = fs::remove_file(installed_notice_path());
+/// Older builds persisted the version just installed and kept the badge
+/// visible across launches until the About page was opened. That made the
+/// badge linger after a successful update, so the file is now dropped on
+/// startup and the badge follows the live update state only.
+pub fn remove_legacy_installed_notice() {
+    let _ = fs::remove_file(crate::config::app_config_dir().join(LEGACY_INSTALLED_NOTICE_FILE));
 }
 
 #[derive(Clone, Debug)]
@@ -882,15 +861,16 @@ mod tests {
     }
 
     #[test]
-    fn update_badge_covers_available_and_installed_states() {
-        assert!(badge_visible(UpdatePhase::Available, None));
-        assert!(badge_visible(UpdatePhase::Downloading, None));
-        assert!(badge_visible(UpdatePhase::Ready, None));
-        assert!(badge_visible(UpdatePhase::UpToDate, Some("0.4.3")));
-        assert!(!badge_visible(UpdatePhase::UpToDate, None));
-        assert!(!badge_visible(UpdatePhase::Checking, None));
-        assert!(!badge_visible(UpdatePhase::Error, None));
-        assert!(!badge_visible(UpdatePhase::Installing, None));
+    fn update_badge_only_tracks_actionable_updates() {
+        assert!(badge_visible(UpdatePhase::Available));
+        assert!(badge_visible(UpdatePhase::Downloading));
+        assert!(badge_visible(UpdatePhase::Ready));
+        assert!(!badge_visible(UpdatePhase::Idle));
+        assert!(!badge_visible(UpdatePhase::Checking));
+        assert!(!badge_visible(UpdatePhase::NoRelease));
+        assert!(!badge_visible(UpdatePhase::UpToDate));
+        assert!(!badge_visible(UpdatePhase::Error));
+        assert!(!badge_visible(UpdatePhase::Installing));
     }
 
     #[test]
