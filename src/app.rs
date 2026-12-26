@@ -68,6 +68,7 @@ use crate::{
         graph_view::{GraphEvent, GraphView},
         library_stats::{LibraryStatsEvent, LibraryStatsPage},
         note_workspace::{NoteEvent, NoteWorkspace},
+        office_page::OfficePage,
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
@@ -657,6 +658,7 @@ enum PageKind {
         note: PathBuf,
     },
     Image(PathBuf),
+    Office(PathBuf),
 }
 
 /// An embedded website shown in a workspace tab.
@@ -1472,6 +1474,9 @@ enum TabContent {
         entity: Entity<BookmarkManagerPage>,
         _subscription: gpui::Subscription,
     },
+    Office {
+        entity: Entity<OfficePage>,
+    },
 }
 
 struct Tab {
@@ -1905,6 +1910,9 @@ struct OpenLiterature {
     /// dropdown aligns under it instead of the window centre.
     search_anchor: Rc<Cell<Option<Pixels>>>,
     expanded_dirs: HashSet<PathBuf>,
+    /// Entry whose folder contents are expanded in the sidebar. Selecting
+    /// another entry replaces this, which collapses the previous entry.
+    expanded_item: Option<PathBuf>,
     selected_dir: PathBuf,
     tree_selection: HashSet<PathBuf>,
     tree_anchor: Option<PathBuf>,
@@ -2656,6 +2664,7 @@ impl OpenLiterature {
             search_result_index: 0,
             search_anchor: Rc::new(Cell::new(None)),
             expanded_dirs,
+            expanded_item: None,
             selected_dir,
             tree_selection: HashSet::new(),
             tree_anchor: None,
@@ -2766,7 +2775,11 @@ impl OpenLiterature {
         self.tree_selection.clear();
         self.tree_selection.insert(folder.clone());
         self.tree_anchor = Some(folder.clone());
-        self.selected_dir = folder;
+        self.selected_dir = folder.clone();
+        if self.expanded_item.as_ref() != Some(&folder) {
+            self.expanded_item = Some(folder);
+            self.tree_dirty = true;
+        }
         self.sync_agent_references(cx);
     }
 
@@ -4107,6 +4120,86 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_office_view(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, PageKind::Office(candidate) if candidate == &path))
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| OfficePage::new(path.clone(), cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Office(path),
+            content: Some(TabContent::Office { entity }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    /// Item folder that owns a file, if the file lives inside one.
+    fn item_id_for_path(&self, path: &Path) -> Option<i64> {
+        self.library
+            .items
+            .iter()
+            .filter(|item| path.starts_with(&item.folder))
+            .max_by_key(|item| item.folder.components().count())
+            .map(|item| item.id)
+    }
+
+    /// Open a file from the sidebar in the main workspace. Returns false when
+    /// the file type has no in-app viewer and was handed to the system.
+    fn open_workspace_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let item_id = self.item_id_for_path(&path);
+        match extension.as_str() {
+            "md" => {
+                let Some(item_id) = item_id else {
+                    cx.open_with_system(&path);
+                    return false;
+                };
+                self.open_note_path(item_id, path, window, cx);
+                true
+            }
+            "pdf" => {
+                let Some(item_id) = item_id else {
+                    cx.open_with_system(&path);
+                    return false;
+                };
+                self.open_pdf_path(item_id, path, window, cx);
+                true
+            }
+            _ if is_image_path(&path) => {
+                self.open_image(path, cx);
+                true
+            }
+            _ if is_office_path(&path) => {
+                self.open_office_view(path, cx);
+                true
+            }
+            _ => {
+                cx.open_with_system(&path);
+                false
+            }
+        }
+    }
+
     fn open_note_workspace(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self
             .library
@@ -4539,6 +4632,7 @@ impl OpenLiterature {
             | Some(TabContent::AgentConfig { .. })
             | Some(TabContent::Browser { .. })
             | Some(TabContent::BookmarkManager { .. })
+            | Some(TabContent::Office { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -4722,6 +4816,11 @@ impl OpenLiterature {
                 .and_then(|name| name.to_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| tr!("图片", "Image").to_string()),
+            PageKind::Office(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| tr!("文档", "Document").to_string()),
             PageKind::Pdf { path, .. } => path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -4771,6 +4870,17 @@ impl OpenLiterature {
             PageKind::Note { .. } => "file-text",
             PageKind::Template(_) => "file-text",
             PageKind::Image(_) => "file",
+            PageKind::Office(ref path) => match path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "xlsx" | "xlsm" | "xls" => "table",
+                "pptx" | "pptm" | "ppt" => "columns",
+                _ => "file-text",
+            },
             PageKind::Pdf { .. } => "file-text",
             PageKind::Reading { .. } => "columns",
         }
@@ -5760,6 +5870,7 @@ impl OpenLiterature {
                 self.filter = ViewFilter::All;
                 self.expanded_dirs.clear();
                 self.expanded_dirs.insert(self.library_root.clone());
+                self.expanded_item = None;
                 let items = self.library_root.join("items");
                 if items.is_dir() {
                     self.expanded_dirs.insert(items.clone());
@@ -9214,6 +9325,7 @@ impl OpenLiterature {
         self.selected = None;
         self.expanded_authors.clear();
         self.expanded_dirs.clear();
+        self.expanded_item = None;
         let items = path.join("items");
         self.expanded_dirs.insert(path.clone());
         if items.is_dir() {
@@ -12515,6 +12627,7 @@ impl OpenLiterature {
         collect_visible_entries(
             &self.library_root.join("items"),
             &self.expanded_dirs,
+            self.expanded_item.as_deref(),
             &mut entries,
         );
         entries
@@ -12549,6 +12662,15 @@ impl OpenLiterature {
             self.tree_anchor = Some(path.to_path_buf());
         }
         self.selected_dir = path.to_path_buf();
+        if !shift
+            && !ctrl
+            && path.is_dir()
+            && path.join("metadata.json").is_file()
+            && self.expanded_item.as_deref() != Some(path)
+        {
+            self.expanded_item = Some(path.to_path_buf());
+            self.tree_dirty = true;
+        }
         self.sync_agent_references(cx);
     }
 
@@ -12741,7 +12863,12 @@ impl OpenLiterature {
             {
                 rows.push(TreeRow::InlineCreate { depth: depth + 1 });
             }
-            if is_dir && !is_item && self.expanded_dirs.contains(&child) {
+            let expanded = if is_item {
+                self.expanded_item.as_deref() == Some(child.as_path())
+            } else {
+                self.expanded_dirs.contains(&child)
+            };
+            if is_dir && expanded {
                 self.collect_tree_rows(&child, depth + 1, item_map, rows);
             }
         }
@@ -12764,7 +12891,11 @@ impl OpenLiterature {
                     })
                 })
         });
-        let expanded = is_dir && !is_item && self.expanded_dirs.contains(&entry.path);
+        let expanded = if is_item {
+            self.expanded_item.as_deref() == Some(entry.path.as_path())
+        } else {
+            is_dir && self.expanded_dirs.contains(&entry.path)
+        };
         let selected = self.selected_dir == entry.path;
         let tree_selected = self.tree_selection.contains(&entry.path);
         let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
@@ -12813,7 +12944,7 @@ impl OpenLiterature {
                     cx,
                 );
             }))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.tree_menu = None;
                 let modifiers = event.modifiers();
                 let multi = modifiers.shift || modifiers.control;
@@ -12831,19 +12962,17 @@ impl OpenLiterature {
                     this.tree_dirty = true;
                     cx.notify();
                 } else {
-                    if is_image_path(&row_path) {
-                        this.open_image(row_path.clone(), cx);
-                    } else {
-                        cx.open_with_system(&row_path);
+                    let opened = this.open_workspace_file(row_path.clone(), window, cx);
+                    if !opened {
+                        this.set_status(
+                            if i18n::is_zh() {
+                                format!("已打开 {name_for_click}")
+                            } else {
+                                format!("Opened {name_for_click}")
+                            },
+                            cx,
+                        );
                     }
-                    this.set_status(
-                        if i18n::is_zh() {
-                            format!("已打开 {name_for_click}")
-                        } else {
-                            format!("Opened {name_for_click}")
-                        },
-                        cx,
-                    );
                 }
             }));
 
@@ -12899,7 +13028,7 @@ impl OpenLiterature {
             .min_w(px(0.))
             .flex_shrink_1()
             .rounded_sm();
-        if is_dir && !is_item {
+        if is_dir {
             content = content.child(ui::icon(
                 if expanded {
                     "chevron-down"
@@ -12913,9 +13042,13 @@ impl OpenLiterature {
             content = content.child(div().w(px(9.)));
         }
         let icon_name = if is_item {
-            "file-text"
+            "book-open"
         } else if is_dir {
             if expanded { "folder-open" } else { "folder" }
+        } else if is_image_path(&entry.path) {
+            "file"
+        } else if is_office_path(&entry.path) {
+            "file-text"
         } else {
             "file-text"
         };
@@ -13076,6 +13209,15 @@ impl OpenLiterature {
                 .find(|tab| tab.id == id)
                 .and_then(|tab| match &tab.content {
                     Some(TabContent::Automations { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let office_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Office { entity }) => Some(entity.clone()),
                     _ => None,
                 })
         });
@@ -13368,6 +13510,17 @@ impl OpenLiterature {
             Some((PageKind::Image(path), _, _, _, _)) => {
                 self.render_image_page(path.as_path()).into_any_element()
             }
+            Some((PageKind::Office(_), _, _, _, _)) => match office_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             Some((PageKind::Pdf { .. }, _, Some(pdf), _, _)) => div()
                 .flex()
                 .flex_col()
@@ -16454,12 +16607,17 @@ impl OpenLiterature {
                     "pdf" => "file-text",
                     "md" => "file-text",
                     "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "file",
+                    "xlsx" | "xlsm" | "xls" => "table",
+                    "pptx" | "pptm" | "ppt" => "columns",
                     _ => "file",
                 };
                 let icon_color = match ext.as_str() {
                     "pdf" => theme::colors().red,
                     "md" => theme::colors().accent,
                     "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => theme::colors().green,
+                    "docx" | "docm" | "doc" => theme::colors().accent,
+                    "xlsx" | "xlsm" | "xls" => theme::colors().green,
+                    "pptx" | "pptm" | "ppt" => theme::colors().orange,
                     _ => theme::colors().muted,
                 };
                 let kind = match ext.as_str() {
@@ -16505,6 +16663,9 @@ impl OpenLiterature {
                                 }
                                 _ if is_image_path(&path_for_click) => {
                                     this.open_image(path_for_click.clone(), cx);
+                                }
+                                _ if is_office_path(&path_for_click) => {
+                                    this.open_office_view(path_for_click.clone(), cx);
                                 }
                                 _ => {
                                     cx.open_with_system(&path_for_click);
@@ -21803,6 +21964,17 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
+fn is_office_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "doc" | "xls" | "ppt"
+            )
+        })
+}
+
 /// Resolve where a sidebar drop lands. Rows inside the dragged item's current
 /// folder keep their normal target; the blank part of a row outside that folder
 /// means the library root, so users do not have to scroll to the empty space
@@ -21817,7 +21989,12 @@ fn tree_drop_target(root: &Path, source: &Path, row_path: &Path, row_target: &Pa
     row_target.to_path_buf()
 }
 
-fn collect_visible_entries(dir: &Path, expanded: &HashSet<PathBuf>, entries: &mut Vec<PathBuf>) {
+fn collect_visible_entries(
+    dir: &Path,
+    expanded: &HashSet<PathBuf>,
+    expanded_item: Option<&Path>,
+    entries: &mut Vec<PathBuf>,
+) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
@@ -21860,11 +22037,16 @@ fn collect_visible_entries(dir: &Path, expanded: &HashSet<PathBuf>, entries: &mu
     });
     for child in children {
         entries.push(child.clone());
-        if child.is_dir()
-            && child.join("metadata.json").is_file() == false
-            && expanded.contains(&child)
-        {
-            collect_visible_entries(&child, expanded, entries);
+        if child.is_dir() {
+            let is_item = child.join("metadata.json").is_file();
+            let expand = if is_item {
+                expanded_item == Some(child.as_path())
+            } else {
+                expanded.contains(&child)
+            };
+            if expand {
+                collect_visible_entries(&child, expanded, expanded_item, entries);
+            }
         }
     }
 }
@@ -21959,6 +22141,34 @@ mod shortcut_tests {
         assert_eq!(normalize_web_url("javascript:alert(1)"), None);
         assert_eq!(normalize_web_url("file:///etc/passwd"), None);
         assert_eq!(normalize_web_url("   "), None);
+    }
+
+    #[test]
+    fn workspace_file_types_cover_images_and_office_documents() {
+        for name in [
+            "cover.png",
+            "photo.JPG",
+            "scan.jpeg",
+            "plot.webp",
+            "figure.svg",
+        ] {
+            assert!(is_image_path(Path::new(name)), "{name}");
+        }
+        for name in [
+            "paper.docx",
+            "paper.docm",
+            "data.xlsx",
+            "data.xlsm",
+            "deck.pptx",
+            "deck.pptm",
+            "legacy.doc",
+            "legacy.xls",
+            "legacy.ppt",
+        ] {
+            assert!(is_office_path(Path::new(name)), "{name}");
+        }
+        assert!(!is_office_path(Path::new("notes.md")));
+        assert!(!is_image_path(Path::new("paper.pdf")));
     }
 
     #[test]
