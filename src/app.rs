@@ -819,13 +819,13 @@ impl TopMenu {
                 TopMenuAction::Models,
             ],
             Self::Online => &[
-                TopMenuAction::Scholar,
-                TopMenuAction::Scopus,
-                TopMenuAction::CvfOpenAccess,
                 TopMenuAction::Arxiv,
-                TopMenuAction::Coolpaper,
+                TopMenuAction::CvfOpenAccess,
+                TopMenuAction::Scholar,
                 TopMenuAction::HuggingFace,
+                TopMenuAction::Coolpaper,
                 TopMenuAction::PapersWithCode,
+                TopMenuAction::Scopus,
             ],
             Self::Open => &[TopMenuAction::Browser],
             // Bookmarks renders from the live bookmark tree instead of a
@@ -21983,6 +21983,22 @@ mod shortcut_tests {
                 TopMenuAction::Templates,
                 TopMenuAction::Translate,
                 TopMenuAction::FullTranslate,
+            ]
+        );
+    }
+
+    #[test]
+    fn online_menu_is_sorted_alphabetically() {
+        assert_eq!(
+            TopMenu::Online.actions(),
+            &[
+                TopMenuAction::Arxiv,
+                TopMenuAction::CvfOpenAccess,
+                TopMenuAction::Scholar,
+                TopMenuAction::HuggingFace,
+                TopMenuAction::Coolpaper,
+                TopMenuAction::PapersWithCode,
+                TopMenuAction::Scopus,
             ]
         );
     }
