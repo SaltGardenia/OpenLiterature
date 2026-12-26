@@ -1911,9 +1911,6 @@ struct OpenLiterature {
     update: update::UpdateState,
     update_generation: u64,
     update_auto_checked: bool,
-    /// Version from an update the user asked to install, loaded from the
-    /// machine-local notice file so the badge survives the relaunch.
-    update_installed_notice: Option<String>,
     /// PDF translations started from the item page, keyed by item id.
     pdf_translation: HashMap<i64, PdfTranslationJob>,
     /// A generated translation PDF to open once the workspace can access a window.
@@ -2202,6 +2199,7 @@ impl OpenLiterature {
         let shortcuts = initial_config.shortcuts.clone();
         let sync_config = initial_config.sync.clone();
         let network = net::load();
+        update::remove_legacy_installed_notice();
         theme::apply_ui_config(&ui);
         let component_font_size = px(ui.ui_font_size);
         gpui_component::Theme::update(cx, |theme| {
@@ -2639,7 +2637,6 @@ impl OpenLiterature {
             update: update::UpdateState::new(),
             update_generation: 0,
             update_auto_checked: false,
-            update_installed_notice: update::load_installed_notice(),
             pdf_translation: HashMap::new(),
             pending_pdf_open: None,
             trash_entries: Vec::new(),
@@ -9308,7 +9305,6 @@ impl OpenLiterature {
     #[cfg(target_os = "macos")]
     fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_section = SettingsSection::About;
-        self.acknowledge_update_notice(cx);
         self.open_settings(window, cx);
     }
 
@@ -10237,7 +10233,7 @@ impl OpenLiterature {
                     .child(ui::keycap(&search_shortcut)),
             )
             .child(div().flex().items_center().gap_1().pr(px(8.)).when(
-                update::badge_visible(self.update.phase, self.update_installed_notice.as_deref()),
+                update::badge_visible(self.update.phase),
                 |row| {
                     row.child(
                         div()
@@ -10258,7 +10254,6 @@ impl OpenLiterature {
                                 "Update — open About"
                             )))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.acknowledge_update_notice(cx);
                                 this.settings_section = SettingsSection::About;
                                 this.open_settings(window, cx);
                             }))
@@ -16951,9 +16946,6 @@ impl OpenLiterature {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = section;
-                        if section == SettingsSection::About {
-                            this.acknowledge_update_notice(cx);
-                        }
                         cx.notify();
                     }))
                     .child(ui::icon(
@@ -17176,13 +17168,6 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn acknowledge_update_notice(&mut self, cx: &mut Context<Self>) {
-        if self.update_installed_notice.take().is_some() {
-            update::clear_installed_notice();
-            cx.notify();
-        }
-    }
-
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.update.downloaded_path.clone() else {
             self.update.phase = update::UpdatePhase::Error;
@@ -17203,10 +17188,6 @@ impl OpenLiterature {
         self.persist_open_notes(cx);
         match update::install(&path) {
             Ok(quit) => {
-                if let Some(version) = self.update.latest.clone() {
-                    update::save_installed_notice(&version);
-                    self.update_installed_notice = Some(version);
-                }
                 if quit {
                     self.update.message = tr!(
                         "正在关闭应用并安装更新，完成后会自动重新打开…",
