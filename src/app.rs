@@ -22,6 +22,10 @@ use gpui_platform::application;
 
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
+/// Synthetic item id for a PDF opened from outside the library. It never
+/// reaches the database; annotations go to an app-data folder instead.
+const STANDALONE_FILE_ID: i64 = -1;
+
 fn sync_secret_placeholder(backend: crate::sync::SyncBackend, saved: bool) -> String {
     if saved {
         tr!("已保存（留空保持不变）", "Saved (leave blank to keep)").to_string()
@@ -105,6 +109,7 @@ actions!(
         FsConfirm,
         FsDismiss,
         OpenImport,
+        OpenFileDialog,
         ImportConfirm,
         ImportDismiss,
         OpenNote,
@@ -368,6 +373,7 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-w", CloseWindow, Some("OpenLiterature")),
         KeyBinding::new("cmd-m", MinimizeWindow, Some("OpenLiterature")),
         KeyBinding::new("cmd-n", NewItem, Some("OpenLiterature")),
+        KeyBinding::new("cmd-o", OpenFileDialog, Some("OpenLiterature")),
         KeyBinding::new("cmd-e", OpenNote, Some("OpenLiterature")),
         KeyBinding::new("cmd-s", SaveNote, Some("OpenLiterature")),
         KeyBinding::new("cmd-shift-c", CopyCitation, Some("OpenLiterature")),
@@ -394,6 +400,7 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-t", OpenHome, Some("OpenLiterature")),
         KeyBinding::new("ctrl-w", CloseTab, Some("OpenLiterature")),
         KeyBinding::new("ctrl-n", NewItem, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-o", OpenFileDialog, Some("OpenLiterature")),
         KeyBinding::new("enter", NewItemConfirm, Some("NewItem")),
         KeyBinding::new("escape", NewItemDismiss, Some("NewItem")),
         KeyBinding::new("enter", FsConfirm, Some("FsDialog")),
@@ -432,6 +439,7 @@ fn install_macos_menu(cx: &mut App) {
         Menu::new(tr!("文件", "File")).items([
             MenuItem::action(tr!("新建条目…", "New Entry…"), NewItem),
             MenuItem::action(tr!("导入文献…", "Import…"), OpenImport),
+            MenuItem::action(tr!("打开文件…", "Open File…"), OpenFileDialog),
             MenuItem::separator(),
             MenuItem::action(tr!("打开笔记", "Open Notes"), OpenNote),
             MenuItem::action(tr!("保存笔记", "Save Notes"), SaveNote),
@@ -850,7 +858,7 @@ impl TopMenu {
             // Online libraries render from the user's enabled catalog entries
             // plus a fixed edit row instead of a static action list.
             Self::Online => &[],
-            Self::Open => &[TopMenuAction::Browser],
+            Self::Open => &[TopMenuAction::Browser, TopMenuAction::OpenFile],
             // Bookmarks renders from the live bookmark tree instead of a
             // static action list.
             Self::Bookmarks => &[],
@@ -884,6 +892,8 @@ enum TopMenuAction {
     Skills,
     Mcp,
     Models,
+    /// Pick a local file with the platform file dialog and open it in a tab.
+    OpenFile,
     /// A library from the configurable online-source catalog. The menu is
     /// built from the enabled entries instead of a static action list.
     OnlineSource(&'static online_sources::OnlineSource),
@@ -912,6 +922,7 @@ impl TopMenuAction {
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
             Self::Models => tr!("模型", "Models"),
+            Self::OpenFile => tr!("打开文件", "Open file"),
             Self::OnlineSource(source) => source.name,
             Self::OnlineSources => tr!("编辑", "Edit"),
         }
@@ -1928,6 +1939,9 @@ struct OpenLiterature {
     bookmark_busy: bool,
     /// URL a bookmark page asked to open; the render pass owns the window.
     pending_browser_url: Option<String>,
+    /// File chosen in the native dialog; the render pass owns the window and
+    /// opens it in a tab.
+    pending_file_open: Option<PathBuf>,
     search_menu_open: bool,
     search_docs: Vec<SearchDoc>,
     search_result_index: usize,
@@ -2728,6 +2742,7 @@ impl OpenLiterature {
             bookmark_popup_focus: false,
             bookmark_busy: false,
             pending_browser_url: None,
+            pending_file_open: None,
             search_menu_open: false,
             search_docs: Vec::new(),
             search_result_index: 0,
@@ -4259,6 +4274,85 @@ impl OpenLiterature {
             .map(|item| item.id)
     }
 
+    /// Ask the platform for a file (Finder on macOS, Explorer on Windows) and
+    /// queue it for the render pass, which owns the window.
+    fn choose_file_to_open(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr!("选择要打开的文件", "Choose a file to open").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.pending_file_open = Some(path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Open a file chosen in the system dialog. Files that belong to a library
+    /// entry reuse the sidebar routing; standalone files get path-only pages.
+    fn open_selected_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            self.set_status(tr!("无法打开该路径", "That path is not a file"), cx);
+            return;
+        }
+        if self.item_id_for_path(&path).is_some() {
+            self.open_workspace_file(path, window, cx);
+            return;
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "pdf" => self.open_standalone_pdf(path, window, cx),
+            "md" | "markdown" => self.open_template(path, window, cx),
+            _ if is_image_path(&path) => self.open_image(path, cx),
+            _ if is_office_path(&path) => self.open_office_view(path, cx),
+            _ => self.set_status(
+                tr!(
+                    "该文件类型暂不支持在标签页中打开",
+                    "This file type cannot be opened in a tab"
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn open_standalone_pdf(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.kind,
+                PageKind::Pdf { item_id, path: open }
+                    if *item_id == STANDALONE_FILE_ID && open == &path
+            )
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let folder = external_document_folder(&path);
+        let _ = fs::create_dir_all(&folder);
+        let mut item = Item::default();
+        item.id = STANDALONE_FILE_ID;
+        item.title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("PDF")
+            .to_string();
+        item.folder = folder;
+        self.push_pdf_tab(&item, STANDALONE_FILE_ID, path, false, window, cx);
+    }
+
     /// Open a file from the sidebar in the main workspace. Returns false when
     /// the file type has no in-app viewer and was handed to the system.
     fn open_workspace_file(
@@ -4434,14 +4528,31 @@ impl OpenLiterature {
         else {
             return;
         };
-        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), window, cx));
+        self.push_pdf_tab(&item, item_id, pdf_path, true, window, cx);
+    }
+
+    /// Create the PDF workspace and its tab. Standalone PDFs pass
+    /// `allow_reading_mode = false` because the split page needs a library
+    /// entry and its note.
+    fn push_pdf_tab(
+        &mut self,
+        item: &Item,
+        item_id: i64,
+        pdf_path: PathBuf,
+        allow_reading_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.new(|cx| PdfWorkspace::new(item, pdf_path.clone(), window, cx));
         let subscription = cx.subscribe(
             &workspace,
             move |this, workspace, event: &PdfEvent, cx| match event {
                 PdfEvent::Closed => this.close_tab_for_pdf_entity(workspace.entity_id(), cx),
                 PdfEvent::OpenReadingMode => {
-                    this.pending_reading_mode = Some(item_id);
-                    cx.notify();
+                    if allow_reading_mode {
+                        this.pending_reading_mode = Some(item_id);
+                        cx.notify();
+                    }
                 }
                 PdfEvent::SelectionChanged {
                     text,
@@ -9978,6 +10089,15 @@ impl OpenLiterature {
         }
     }
 
+    fn open_file_dialog_action(
+        &mut self,
+        _: &OpenFileDialog,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_file_to_open(cx);
+    }
+
     fn open_import_action(&mut self, _: &OpenImport, window: &mut Window, cx: &mut Context<Self>) {
         self.open_import(window, cx);
     }
@@ -10470,6 +10590,7 @@ impl OpenLiterature {
             TopMenuAction::Browser => {
                 self.open_browser_tab(None, window, cx);
             }
+            TopMenuAction::OpenFile => self.choose_file_to_open(cx),
             TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
@@ -10716,6 +10837,7 @@ impl Render for OpenLiterature {
             .on_action(cx.listener(Self::fs_confirm_action))
             .on_action(cx.listener(Self::fs_dismiss_action))
             .on_action(cx.listener(Self::open_import_action))
+            .on_action(cx.listener(Self::open_file_dialog_action))
             .on_action(cx.listener(Self::import_confirm_action))
             .on_action(cx.listener(Self::import_dismiss_action))
             .on_action(cx.listener(Self::open_note_action))
@@ -13392,6 +13514,9 @@ impl OpenLiterature {
         }
         if let Some(url) = self.pending_browser_url.take() {
             self.open_browser_url(&url, window, cx);
+        }
+        if let Some(path) = self.pending_file_open.take() {
+            self.open_selected_file(path, window, cx);
         }
         let stats_entity = self.active_tab.and_then(|id| {
             self.tabs
@@ -22437,6 +22562,20 @@ fn is_office_path(path: &Path) -> bool {
         })
 }
 
+/// App-data folder for annotations of a PDF opened from outside the library.
+/// The stable hash keeps each file's annotations separate without writing into
+/// the user's own folder.
+fn external_document_folder(path: &Path) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    crate::config::app_config_dir()
+        .join("external_documents")
+        .join(format!("{hash:016x}"))
+}
+
 /// Resolve where a sidebar drop lands. Rows inside the dragged item's current
 /// folder keep their normal target; the blank part of a row outside that folder
 /// means the library root, so users do not have to scroll to the empty space
@@ -22644,6 +22783,32 @@ mod shortcut_tests {
                 TopMenuAction::ExportBib,
             ]
         );
+    }
+
+    #[test]
+    fn open_menu_has_browser_then_open_file() {
+        assert_eq!(
+            TopMenu::Open.actions(),
+            &[TopMenuAction::Browser, TopMenuAction::OpenFile]
+        );
+        assert_eq!(
+            TopMenuAction::OpenFile.label(),
+            tr!("打开文件", "Open file")
+        );
+    }
+
+    #[test]
+    fn external_documents_get_a_stable_per_path_folder() {
+        let first = external_document_folder(Path::new("/tmp/example/paper.pdf"));
+        assert_eq!(
+            first,
+            external_document_folder(Path::new("/tmp/example/paper.pdf"))
+        );
+        assert_ne!(
+            first,
+            external_document_folder(Path::new("/tmp/example/other.pdf"))
+        );
+        assert!(first.starts_with(crate::config::app_config_dir()));
     }
 
     #[test]
