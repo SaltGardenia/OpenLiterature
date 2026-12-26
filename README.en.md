@@ -30,6 +30,7 @@ Thanks to the excellent open-source projects below. We referenced their features
 | [zotero](https://github.com/zotero/zotero) | Item management |
 | [obsidian-releases](https://github.com/obsidianmd/obsidian-releases) | Markdown rendering, bidirectional link graph |
 | [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | Agent architecture |
+| [zcode](https://github.com/zai-org/ZCode) | UI design |
 | [zed](https://github.com/zed-industries/zed) | UI design |
 | [zotero-cocotranslate](https://github.com/iftechio/zotero-cocotranslate) | Selection translation |
 | [zotero-cita](https://github.com/zotero-cita/zotero-cita) | Citation graph |

@@ -30,6 +30,7 @@
 | [zotero](https://github.com/zotero/zotero)                                  | 条目管理             |
 | [obsidian-releases](https://github.com/obsidianmd/obsidian-releases)        | Markdown渲染，双链关系图 |
 | [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)         | Agent 架构         |
+| [zcode](https://github.com/zai-org/ZCode)                                   | UI设计             |
 | [zed](https://github.com/zed-industries/zed)                                | UI设计             |
 | [zotero-cocotranslate](https://github.com/iftechio/zotero-cocotranslate)    | 划词翻译             |
 | [zotero-cita](https://github.com/zotero-cita/zotero-cita)                   | 引用关系图            |
