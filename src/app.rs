@@ -781,6 +781,7 @@ enum TopMenu {
     Online,
     Open,
     Bookmarks,
+    Settings,
 }
 
 impl TopMenu {
@@ -792,6 +793,7 @@ impl TopMenu {
             Self::Online => tr!("在线文献库", "Online libraries"),
             Self::Open => tr!("打开", "Open"),
             Self::Bookmarks => tr!("书签", "Bookmarks"),
+            Self::Settings => tr!("设置", "Settings"),
         }
     }
 
@@ -802,13 +804,7 @@ impl TopMenu {
                 TopMenuAction::Graph,
                 TopMenuAction::CitationGraph,
             ],
-            Self::Tools => &[
-                TopMenuAction::Templates,
-                TopMenuAction::Ccfddl,
-                TopMenuAction::ExportBib,
-                TopMenuAction::Translate,
-                TopMenuAction::FullTranslate,
-            ],
+            Self::Tools => &[TopMenuAction::Ccfddl, TopMenuAction::ExportBib],
             Self::Agent => &[
                 TopMenuAction::AgentConfig,
                 TopMenuAction::Automations,
@@ -830,12 +826,19 @@ impl TopMenu {
             // Bookmarks renders from the live bookmark tree instead of a
             // static action list.
             Self::Bookmarks => &[],
+            Self::Settings => &[
+                TopMenuAction::Settings,
+                TopMenuAction::Templates,
+                TopMenuAction::Translate,
+                TopMenuAction::FullTranslate,
+            ],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopMenuAction {
+    Settings,
     Browser,
     AgentConfig,
     LibraryStats,
@@ -863,16 +866,17 @@ enum TopMenuAction {
 impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
+            Self::Settings => tr!("OpenLiterature 设置", "OpenLiterature Settings"),
             Self::Browser => tr!("浏览器", "Browser"),
             Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
             Self::AgentConfig => tr!("配置", "Agent setup"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
-            Self::Templates => tr!("笔记模板", "Note templates"),
+            Self::Templates => tr!("笔记模板设置", "Note template settings"),
             Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
-            Self::Translate => tr!("划词翻译", "Selection translation"),
-            Self::FullTranslate => tr!("全文翻译", "Full translation"),
+            Self::Translate => tr!("划词翻译设置", "Selection translation settings"),
+            Self::FullTranslate => tr!("全文翻译设置", "Full translation settings"),
             Self::Automations => tr!("自动化任务", "Scheduled automations"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
@@ -10190,6 +10194,7 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         match action {
+            TopMenuAction::Settings => self.open_settings(window, cx),
             TopMenuAction::Browser => {
                 self.open_browser_tab(None, window, cx);
             }
@@ -10582,7 +10587,6 @@ impl OpenLiterature {
         let idle_menu = self.open_top_menu.is_none();
         let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
         let overview_active = page_is(&PageKind::Library);
-        let settings_active = page_is(&PageKind::Settings);
         let menu_bar = div()
             .flex()
             .items_center()
@@ -10604,15 +10608,7 @@ impl OpenLiterature {
             .child(self.top_menu_button(TopMenu::Online, cx))
             .child(self.top_menu_button(TopMenu::Open, cx))
             .child(self.top_menu_button(TopMenu::Bookmarks, cx))
-            .child(self.menu_bar_button(
-                "open-settings",
-                tr!("设置", "Settings"),
-                settings_active,
-                cx,
-                |this, _, window, cx| {
-                    this.open_settings(window, cx);
-                },
-            ));
+            .child(self.top_menu_button(TopMenu::Settings, cx));
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -21951,13 +21947,20 @@ mod shortcut_tests {
     }
 
     #[test]
-    fn tools_menu_contains_templates_and_ccfddl() {
+    fn tools_menu_keeps_ccfddl_and_bib_export() {
         assert_eq!(
             TopMenu::Tools.actions(),
+            &[TopMenuAction::Ccfddl, TopMenuAction::ExportBib]
+        );
+    }
+
+    #[test]
+    fn settings_menu_starts_with_settings_and_holds_page_settings() {
+        assert_eq!(
+            TopMenu::Settings.actions(),
             &[
+                TopMenuAction::Settings,
                 TopMenuAction::Templates,
-                TopMenuAction::Ccfddl,
-                TopMenuAction::ExportBib,
                 TopMenuAction::Translate,
                 TopMenuAction::FullTranslate,
             ]
