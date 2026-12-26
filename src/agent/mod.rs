@@ -3,8 +3,11 @@
 pub mod automation;
 pub mod automation_cron;
 pub mod config;
+pub mod external;
+pub mod host;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_server;
 pub mod page_bridge;
 pub mod panel;
 pub mod permissions;

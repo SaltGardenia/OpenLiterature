@@ -56,6 +56,7 @@ use crate::{
     net, pdf, pdf_full_translate, pdf_translate, theme,
     ui::{
         self,
+        agent_config_page::AgentConfigPage,
         automation_page::AutomationPage,
         bib_export::{BibExportEvent, BibExportPage},
         citation_graph::{CitationGraphEvent, CitationGraphPage},
@@ -128,6 +129,18 @@ actions!(
 pub fn run() {
     let startup = StartupOptions::parse();
     let startup_root = resolve_library_root(&startup);
+    if startup.mcp_serve {
+        let Some(root) = startup_root else {
+            eprintln!("--mcp-serve requires --library <path>");
+            std::process::exit(2);
+        };
+        let permission = startup
+            .mcp_permission
+            .as_deref()
+            .map(crate::agent::permissions::PermissionMode::from_key)
+            .unwrap_or_default();
+        std::process::exit(crate::agent::mcp_server::serve(root, permission));
+    }
     if let Some(identifier) = startup.add.clone() {
         let root = startup_root
             .clone()
@@ -466,6 +479,8 @@ struct StartupOptions {
     tool_args: String,
     list_tools: bool,
     sync: bool,
+    mcp_serve: bool,
+    mcp_permission: Option<String>,
 }
 
 impl StartupOptions {
@@ -478,10 +493,18 @@ impl StartupOptions {
             tool_args: "{}".to_string(),
             list_tools: false,
             sync: false,
+            mcp_serve: false,
+            mcp_permission: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--mcp-serve" => options.mcp_serve = true,
+                "--permission" => {
+                    if let Some(permission) = args.next() {
+                        options.mcp_permission = Some(permission);
+                    }
+                }
                 "--dump" => options.dump = true,
                 "--list-tools" => options.list_tools = true,
                 "--sync" => options.sync = true,
@@ -595,6 +618,7 @@ enum PageKind {
     BibExport,
     Translate,
     FullTranslate,
+    AgentConfig,
     Automations,
     Templates,
     Prompts,
@@ -798,6 +822,7 @@ impl TopMenu {
                 TopMenuAction::FullTranslate,
             ],
             Self::Agent => &[
+                TopMenuAction::AgentConfig,
                 TopMenuAction::Automations,
                 TopMenuAction::Prompts,
                 TopMenuAction::Skills,
@@ -819,6 +844,7 @@ impl TopMenu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopMenuAction {
+    AgentConfig,
     LibraryStats,
     Graph,
     CitationGraph,
@@ -845,6 +871,7 @@ impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
             Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
+            Self::AgentConfig => tr!("配置", "Agent setup"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
             Self::Templates => tr!("笔记模板", "Note templates"),
@@ -1426,6 +1453,9 @@ enum TabContent {
     },
     Automations {
         entity: Entity<AutomationPage>,
+    },
+    AgentConfig {
+        entity: Entity<AgentConfigPage>,
     },
 }
 
@@ -2402,6 +2432,9 @@ impl OpenLiterature {
             AgentEvent::OpenMcp => {
                 this.open_agent_tool_page(AgentToolPage::Mcp, cx);
             }
+            AgentEvent::OpenAgentConfig => {
+                this.open_agent_config_tab(cx);
+            }
             AgentEvent::CloseSidebar => {
                 this.show_details = false;
                 cx.notify();
@@ -3007,6 +3040,32 @@ impl OpenLiterature {
                 entity,
                 _subscription: subscription,
             }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_agent_config_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::AgentConfig)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let root = self.library_root.clone();
+        let panel = self.agent.downgrade();
+        let entity = cx.new(|cx| AgentConfigPage::new(root, panel, cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::AgentConfig,
+            content: Some(TabContent::AgentConfig { entity }),
         });
         self.active_tab = Some(id);
         self.search_menu_open = false;
@@ -4080,6 +4139,7 @@ impl OpenLiterature {
             | Some(TabContent::Translate { .. })
             | Some(TabContent::FullTranslate { .. })
             | Some(TabContent::Automations { .. })
+            | Some(TabContent::AgentConfig { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -4207,6 +4267,7 @@ impl OpenLiterature {
             PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
             PageKind::FullTranslate => tr!("全文翻译", "Full translation").to_string(),
             PageKind::Automations => tr!("自动化任务", "Scheduled automations").to_string(),
+            PageKind::AgentConfig => tr!("Agent 配置", "Agent setup").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -4282,6 +4343,7 @@ impl OpenLiterature {
             PageKind::Translate => "globe",
             PageKind::FullTranslate => "book-open",
             PageKind::Automations => "clock",
+            PageKind::AgentConfig => "plug",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -9741,6 +9803,7 @@ impl OpenLiterature {
             TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
             TopMenuAction::Translate => self.open_translate_tab(cx),
             TopMenuAction::FullTranslate => self.open_full_translate_tab(cx),
+            TopMenuAction::AgentConfig => self.open_agent_config_tab(cx),
             TopMenuAction::Automations => self.open_automations_tab(window, cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
@@ -12122,6 +12185,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let agent_config_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::AgentConfig { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -12266,6 +12338,17 @@ impl OpenLiterature {
                 None => div().into_any_element(),
             },
             Some((PageKind::Automations, _, _, _, _)) => match automations_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::AgentConfig, _, _, _, _)) => match agent_config_entity {
                 Some(page) => div()
                     .flex()
                     .flex_col()

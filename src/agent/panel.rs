@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{
-        ChatMessage, TodoItem, TodoStatus, Usage, automation, config, llm, mcp, permissions,
-        platform_import, skills, tools,
+        ChatMessage, TodoItem, TodoStatus, Usage, automation, config, external, host, llm, mcp,
+        permissions, platform_import, skills, tools,
     },
     i18n::tr,
     theme,
@@ -48,6 +48,8 @@ pub enum AgentEvent {
     OpenModels,
     OpenSkills,
     OpenMcp,
+    /// Open the Agent configuration page where the runtime is picked.
+    OpenAgentConfig,
     CloseSidebar,
     /// A scheduled or manual automation turn reached a terminal state. The app
     /// writes the outcome back to the automation store.
@@ -61,6 +63,14 @@ pub enum AgentEvent {
 }
 
 impl EventEmitter<AgentEvent> for AgentPanel {}
+
+impl Drop for AgentPanel {
+    fn drop(&mut self) {
+        // Best effort: an external host process polls this flag and kills its
+        // process group, so closing the workspace does not leave it running.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolStatus {
@@ -250,6 +260,12 @@ struct StoredConversation {
     title: String,
     updated_at: u64,
     messages: Vec<ChatMessage>,
+    /// Host CLI session used by external engines, so reopening a conversation
+    /// can resume it in the same agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -368,6 +384,18 @@ pub struct AgentPanel {
     loaded_tool_groups: Vec<String>,
     permission_menu: bool,
     permission_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Cached detection result for the selected host engine. `None` until the
+    /// background probe finishes.
+    host_info: Option<host::HostAgentInfo>,
+    host_probe_running: bool,
+    /// Session id reported by the host CLI; the next turn resumes it.
+    host_session_id: Option<String>,
+    /// Assistant text accumulated for the current external turn. The host CLI
+    /// streams complete assistant messages rather than token deltas.
+    external_text: String,
+    external_reasoning: String,
+    /// Tool entry index and start time keyed by the host's tool call id.
+    external_tools: HashMap<String, (usize, Instant)>,
     /// Full access needs an explicit risk acknowledgement before it applies.
     permission_confirm: bool,
     permission_acknowledged: bool,
@@ -483,7 +511,15 @@ impl AgentPanel {
             Some((id, title)) => (Some(id), Some(title)),
             None => (None, None),
         };
-        let status = if config.active_route().is_some() {
+        let host_engine = config.engine.is_host();
+        let cached_host_info = host_engine.then(|| host::cached(config.engine)).flatten();
+        let status = if host_engine {
+            tr!(
+                format!("{} 已选择", config.engine.label()),
+                format!("{} selected", config.engine.label())
+            )
+            .to_string()
+        } else if config.active_route().is_some() {
             tr!("就绪", "Ready").to_string()
         } else {
             tr!("尚未配置模型", "No model configured").to_string()
@@ -545,6 +581,12 @@ impl AgentPanel {
             permission_button_bounds: Rc::new(Cell::new(None)),
             permission_confirm: false,
             permission_acknowledged: false,
+            host_info: cached_host_info,
+            host_probe_running: false,
+            host_session_id: None,
+            external_text: String::new(),
+            external_reasoning: String::new(),
+            external_tools: HashMap::new(),
             references: Vec::new(),
             composer_bounds: Rc::new(Cell::new(None)),
             slash_menu: None,
@@ -589,7 +631,72 @@ impl AgentPanel {
             pending_conversation_title: None,
         };
         panel.slash_interceptor = Some(panel.install_slash_interceptor(cx));
+        if host_engine {
+            panel.probe_host(cx);
+        }
         panel
+    }
+
+    /// Refresh the detected host CLI after the Agent configuration page saves.
+    pub fn reload_agent_config(&mut self, cx: &mut Context<Self>) {
+        let previous = self.config.engine;
+        self.config = config::load_agent();
+        self.model_menu = false;
+        if self.config.engine != previous {
+            // The running turn belongs to the previous runtime; let it cancel
+            // instead of mixing its events with the newly selected engine.
+            self.stop(cx);
+            self.host_session_id = None;
+            self.host_info = host::cached(self.config.engine);
+            self.status = if self.config.engine.is_host() {
+                tr!(
+                    format!("{} 已选择", self.config.engine.label()),
+                    format!("{} selected", self.config.engine.label())
+                )
+                .to_string()
+            } else if self.config.active_route().is_some() {
+                tr!("就绪", "Ready").to_string()
+            } else {
+                tr!("尚未配置模型", "No model configured").to_string()
+            };
+        }
+        if self.config.engine.is_host() {
+            self.probe_host(cx);
+        }
+        cx.notify();
+    }
+
+    fn probe_host(&mut self, cx: &mut Context<Self>) {
+        if !self.config.engine.is_host() || self.host_probe_running {
+            return;
+        }
+        let engine = self.config.engine;
+        self.host_probe_running = true;
+        cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move { host::detect(engine, false) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.host_probe_running = false;
+                let available = info.available();
+                let message = info
+                    .version
+                    .as_deref()
+                    .map(|version| format!("{} v{version}", info.label()))
+                    .unwrap_or_else(|| info.label().to_string());
+                this.host_info = Some(info);
+                if !this.running {
+                    this.status = if available {
+                        tr!(format!("{message} 就绪"), format!("{message} ready"))
+                    } else {
+                        tr!("主机 Agent 不可用", "Host agent unavailable").to_string()
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Key bindings such as `down` run before `capture_key_down`, so a focused
@@ -1170,6 +1277,10 @@ impl AgentPanel {
         self.permission_menu = false;
         self.permission_confirm = false;
         self.permission_acknowledged = false;
+        self.host_session_id = None;
+        self.external_text.clear();
+        self.external_reasoning.clear();
+        self.external_tools.clear();
         self.entries.clear();
         self.expanded_reasoning.clear();
         self.expanded_tools.clear();
@@ -1225,6 +1336,12 @@ impl AgentPanel {
             title,
             updated_at: now_secs(),
             messages: self.messages.clone(),
+            host_session_id: self.host_session_id.clone(),
+            engine: self
+                .config
+                .engine
+                .is_host()
+                .then(|| self.config.engine.key().to_string()),
         };
         self.history.retain(|conversation| conversation.id != id);
         self.history.insert(0, record);
@@ -1243,7 +1360,7 @@ impl AgentPanel {
         };
         self.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
         self.apply_conversation_record(record);
-        self.status = if self.config.active_route().is_some() {
+        self.status = if self.config.engine.is_host() || self.config.active_route().is_some() {
             tr!("已载入历史对话", "History loaded").to_string()
         } else {
             tr!("尚未配置模型", "No model configured").to_string()
@@ -1262,6 +1379,11 @@ impl AgentPanel {
         self.running = false;
         self.conversation_id = Some(record.id);
         self.messages = record.messages;
+        self.host_session_id = record
+            .engine
+            .as_deref()
+            .filter(|engine| *engine == self.config.engine.key())
+            .and(record.host_session_id);
         self.ephemeral_system = None;
         self.loaded_tool_groups.clear();
         self.slash_menu = None;
@@ -1519,12 +1641,18 @@ impl AgentPanel {
         if self.running {
             return;
         }
+        let previous_engine = self.config.engine;
+        self.config = config::load_agent();
+        if self.config.engine != previous_engine {
+            self.host_session_id = None;
+            self.host_info = host::cached(self.config.engine);
+        }
         let text = self.input.read(cx).value().to_string();
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        if self.effective_route().is_none() {
+        if !self.host_engine_active() && self.effective_route().is_none() {
             let message = tr!(
                 "尚未配置供应商和模型。请先在设置页添加，或从其他 Agent 平台导入。",
                 "No provider/model configured. Add one in Settings or import from another agent app."
@@ -1556,7 +1684,7 @@ impl AgentPanel {
             text: text.clone(),
             created_at: Some(now),
         });
-        let mut user_message = ChatMessage::user(text);
+        let mut user_message = ChatMessage::user(text.clone());
         user_message.created_at = Some(now);
         self.messages.push(user_message);
         self.persist_conversation();
@@ -1568,10 +1696,22 @@ impl AgentPanel {
         self.turn_started = Some(Instant::now());
         self.turn_started_at = Some(now);
         self.stop.store(false, Ordering::Relaxed);
-        self.status = tr!("正在连接模型…", "Connecting to model…").to_string();
+        self.status = if self.host_engine_active() {
+            tr!(
+                format!("正在启动 {}…", self.config.engine.label()),
+                format!("Starting {}…", self.config.engine.label())
+            )
+            .to_string()
+        } else {
+            tr!("正在连接模型…", "Connecting to model…").to_string()
+        };
         self.scroll_to_bottom();
         self.start_turn_ticker(cx);
-        self.start_loop(cx);
+        if self.host_engine_active() {
+            self.start_external_turn(text, cx);
+        } else {
+            self.start_loop(cx);
+        }
         cx.notify();
     }
 
@@ -1585,6 +1725,9 @@ impl AgentPanel {
         if message_index <= self.messages.len() {
             self.messages.truncate(message_index);
         }
+        // The host CLI keeps the old tail in its own session, so edits cannot
+        // resume it anymore.
+        self.host_session_id = None;
         self.todos.clear();
         self.todo_entry = None;
         self.usage = Usage::default();
@@ -1614,6 +1757,367 @@ impl AgentPanel {
             }
         })
         .detach();
+    }
+
+    fn engine_ready(&self) -> bool {
+        if self.host_engine_active() {
+            return true;
+        }
+        self.config.active_route().is_some()
+    }
+
+    /// Automation runs keep their configured model route; only interactive
+    /// chats follow the selected host engine.
+    fn host_engine_active(&self) -> bool {
+        self.config.engine.is_host() && self.automation_run.is_none()
+    }
+
+    fn external_system_prompt(&self) -> String {
+        let selected = match (self.selected, self.selected_title.as_ref()) {
+            (Some(id), Some(title)) => format!("当前打开的条目：{title}（item_id={id}）。"),
+            _ => "当前没有打开条目。".to_string(),
+        };
+        let tools = if self.config.host_agent.include_library_tools {
+            "使用 openliterature MCP 工具检索、读取、导入和修改书库；它们与内置 Agent 使用同一套权限。"
+        } else {
+            "本次未注入文献库 MCP 工具；只能通过你自己的文件工具访问书库目录。"
+        };
+        let mut prompt = format!(
+            "你是 OpenLiterature 文献库中的助手。书库根目录：{}。条目位于 items/ 下，笔记是 Markdown（notes.md）。{}{} 回答使用用户的语言。",
+            self.root.display(),
+            selected,
+            tools
+        );
+        if let Some(extra) = &self.ephemeral_system {
+            prompt.push_str("\n\n");
+            prompt.push_str(extra.trim());
+        }
+        prompt
+    }
+
+    /// A fresh host session has no memory of the messages already visible in the
+    /// panel, which happens when the engine changed or a failed turn dropped the
+    /// session. Carry the recent transcript inside the prompt so the host agent
+    /// still answers in context. A resumed session already owns that history.
+    fn external_prompt(&self, prompt: &str, has_session: bool) -> String {
+        if has_session || self.messages.len() <= 1 {
+            return prompt.to_string();
+        }
+        const BUDGET: usize = 24_000;
+        let mut blocks: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for message in self.messages[..self.messages.len() - 1].iter().rev() {
+            if message.role == "tool" {
+                continue;
+            }
+            let content = message.content.trim();
+            if content.is_empty() {
+                continue;
+            }
+            let label = if message.role == "assistant" {
+                "助手"
+            } else {
+                "用户"
+            };
+            let block = format!("{label}：{content}");
+            let chars = block.chars().count();
+            if used + chars > BUDGET {
+                break;
+            }
+            used += chars;
+            blocks.push(block);
+        }
+        if blocks.is_empty() {
+            return prompt.to_string();
+        }
+        blocks.reverse();
+        format!(
+            "以下是本对话已有的内容，供你延续上下文：\n\n{}\n\n【当前用户请求】\n{}",
+            blocks.join("\n\n"),
+            prompt
+        )
+    }
+
+    fn start_external_turn(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let engine = self.config.engine;
+        let include_library_tools = self.config.host_agent.include_library_tools;
+        let detected = self.host_info.clone().filter(|info| info.available());
+        let root = self.root.clone();
+        let config_dir = crate::config::app_config_dir();
+        let system_prompt = self.external_system_prompt();
+        let session_id = self.host_session_id.clone();
+        let prompt = self.external_prompt(&prompt, session_id.is_some());
+        let permission = self.permission;
+        let cancel = self.stop.clone();
+        let generation = self.generation;
+        self.external_text.clear();
+        self.external_reasoning.clear();
+        self.external_tools.clear();
+        self.status = tr!(
+            format!("正在启动 {}…", engine.label()),
+            format!("Starting {}…", engine.label())
+        )
+        .to_string();
+        self.push_assistant_step(cx);
+        let assistant_index = self.entries.len().saturating_sub(1);
+        self.scroll_to_bottom();
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded::<Result<external::ExternalEvent, String>>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(message) = rx.recv().await {
+                match message {
+                    Ok(event) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_external_event(generation, assistant_index, event, cx);
+                        });
+                    }
+                    Err(error) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.finish_external_turn(generation, error, cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+
+        cx.background_executor()
+            .spawn(async move {
+                let info = match detected {
+                    Some(info) => info,
+                    None => host::detect(engine, true),
+                };
+                if !info.available() {
+                    let error = info
+                        .error
+                        .unwrap_or_else(|| "主机 Agent 不可用".to_string());
+                    let _ = tx.send_blocking(Err(format!(
+                        "{}。请在 Agent 菜单 → 配置中检测并完成配置。",
+                        error
+                    )));
+                    return;
+                }
+                let plan = host::plan_turn(&host::TurnSpec {
+                    info: &info,
+                    library_root: &root,
+                    config_dir: &config_dir,
+                    prompt: &prompt,
+                    system_prompt: &system_prompt,
+                    session_id: session_id.as_deref(),
+                    permission,
+                    include_library_tools,
+                });
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        let _ = tx.send_blocking(Err(error));
+                        return;
+                    }
+                };
+                if let Some(id) = plan.session_id.clone() {
+                    let _ = tx.send_blocking(Ok(external::ExternalEvent::Session(id)));
+                }
+                let result = external::run(&plan, cancel, |event| {
+                    let _ = tx.send_blocking(Ok(event));
+                });
+                if let Err(error) = result {
+                    let _ = tx.send_blocking(Err(error));
+                }
+            })
+            .detach();
+    }
+
+    fn apply_external_event(
+        &mut self,
+        generation: u64,
+        assistant_index: usize,
+        event: external::ExternalEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        match event {
+            external::ExternalEvent::Session(id) => {
+                if !id.trim().is_empty() {
+                    self.host_session_id = Some(id);
+                }
+            }
+            external::ExternalEvent::Text(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    if !self.external_text.is_empty() {
+                        self.external_text.push_str("\n\n");
+                    }
+                    self.external_text.push_str(text);
+                    self.set_external_text(assistant_index);
+                    self.status = tr!("正在回答…", "Responding…").to_string();
+                    if self.last_scroll.elapsed() > Duration::from_millis(90) {
+                        self.scroll_to_bottom();
+                    }
+                }
+            }
+            external::ExternalEvent::Reasoning(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    if !self.external_reasoning.is_empty() {
+                        self.external_reasoning.push('\n');
+                    }
+                    self.external_reasoning.push_str(text);
+                    if let Some(Entry::Assistant { reasoning, .. }) =
+                        self.entries.get_mut(assistant_index)
+                    {
+                        *reasoning = self.external_reasoning.clone();
+                    }
+                }
+            }
+            external::ExternalEvent::ToolStart {
+                id,
+                name,
+                label,
+                input,
+            } => {
+                let bare = name.strip_prefix("mcp__openliterature__").unwrap_or(&name);
+                let preview = tools::argument_preview(bare, &input);
+                let summary = if preview.trim().is_empty() {
+                    label
+                } else {
+                    format!("{} · {}", label, preview)
+                };
+                let entry_id = self.next_id();
+                self.entries.push(Entry::Tool {
+                    id: entry_id,
+                    name,
+                    arguments: input,
+                    status: ToolStatus::Running,
+                    result: String::new(),
+                    summary,
+                    duration_ms: 0,
+                });
+                let index = self.entries.len() - 1;
+                self.external_tools.insert(id, (index, Instant::now()));
+                self.status = tr!("正在执行工具…", "Running tool…").to_string();
+                self.scroll_to_bottom();
+            }
+            external::ExternalEvent::ToolEnd {
+                id,
+                output,
+                is_error,
+            } => {
+                if let Some((index, started)) = self.external_tools.remove(&id) {
+                    let duration_ms = started.elapsed().as_millis();
+                    let mut text: String = output.chars().take(24_000).collect();
+                    if output.chars().count() > 24_000 {
+                        text.push_str("\n…[truncated]");
+                    }
+                    if let Some(Entry::Tool {
+                        status,
+                        result,
+                        duration_ms: duration,
+                        ..
+                    }) = self.entries.get_mut(index)
+                    {
+                        *status = if is_error {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Ok
+                        };
+                        *result = text;
+                        *duration = duration_ms;
+                    }
+                    self.status = tr!("正在回答…", "Responding…").to_string();
+                }
+            }
+            external::ExternalEvent::Usage { input, output } => {
+                self.usage.add(Usage {
+                    prompt_tokens: input,
+                    completion_tokens: output,
+                    total_tokens: input.saturating_add(output),
+                });
+            }
+            external::ExternalEvent::Finished { fallback_text } => {
+                if self.external_text.trim().is_empty()
+                    && let Some(text) = fallback_text
+                {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        self.external_text = text.to_string();
+                        self.set_external_text(assistant_index);
+                    }
+                }
+                self.finish_external_success(generation, assistant_index, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_external_text(&mut self, assistant_index: usize) {
+        let text = self.external_text.clone();
+        if let Some(Entry::Assistant {
+            text: entry_text,
+            streaming,
+            ..
+        }) = self.entries.get_mut(assistant_index)
+        {
+            *entry_text = text;
+            *streaming = true;
+        }
+    }
+
+    fn finish_external_success(
+        &mut self,
+        generation: u64,
+        assistant_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation || !self.running {
+            return;
+        }
+        self.finish_assistant_entry(assistant_index);
+        for (_, (index, _)) in self.external_tools.drain() {
+            if let Some(Entry::Tool {
+                status: status @ ToolStatus::Running,
+                ..
+            }) = self.entries.get_mut(index)
+            {
+                *status = ToolStatus::Ok;
+            }
+        }
+        let completed_at = now_secs();
+        let mut message = ChatMessage::assistant(self.external_text.clone(), Vec::new());
+        message.created_at = self.turn_started_at;
+        message.completed_at = Some(completed_at);
+        self.messages.push(message);
+        self.persist_conversation();
+        self.context_tokens = estimate_messages_tokens(&self.messages);
+        self.finish_turn();
+        self.running = false;
+        self.finish_automation_run(automation::RunOutcome::Succeeded, None, cx);
+        self.status = tr!("完成", "Done").to_string();
+        self.scroll_to_bottom();
+        cx.emit(AgentEvent::LibraryChanged);
+        cx.notify();
+    }
+
+    fn finish_external_turn(&mut self, generation: u64, error: String, cx: &mut Context<Self>) {
+        if generation != self.generation || !self.running {
+            return;
+        }
+        // A failed or interrupted CLI turn may leave a half-written host
+        // session; resuming it is unreliable, so the next prompt starts fresh.
+        self.host_session_id = None;
+        if error == external::CANCELLED || self.stop.load(Ordering::Relaxed) {
+            self.finish_turn();
+            self.running = false;
+            self.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
+            self.status = tr!("已停止", "Stopped").to_string();
+            self.push_notice(tr!("已停止本轮任务。", "This turn was stopped."), false);
+            cx.notify();
+            return;
+        }
+        let message = format!("{}：{error}", self.config.engine.label());
+        self.finish_error(message, cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -3195,7 +3699,9 @@ impl AgentPanel {
     // Sidebar rendering
 
     fn provider_label(&self) -> String {
-        if let Some((provider, model)) = self.config.active_route() {
+        if self.config.engine.is_host() {
+            self.config.engine.label().to_string()
+        } else if let Some((provider, model)) = self.config.active_route() {
             format!("{} · {}", provider.name, model)
         } else {
             tr!("未配置模型", "No model").to_string()
@@ -4422,7 +4928,12 @@ impl AgentPanel {
         let running = self.running;
         let editing = self.editing_entry.is_some();
         let has_text = !self.input.read(cx).value().trim().is_empty();
-        let configured = self.config.active_route().is_some();
+        let configured = if self.config.engine.is_host() {
+            self.host_info.as_ref().is_some_and(|info| info.available())
+        } else {
+            self.config.active_route().is_some()
+        };
+        let host_engine = self.config.engine.is_host();
         let mut card = div()
             .mx(px(10.))
             .mb(px(10.))
@@ -4548,7 +5059,9 @@ impl AgentPanel {
                             ),
                     )
                     .child(div().flex_1())
-                    .child({
+                    .child(if host_engine {
+                        div().into_any_element()
+                    } else {
                         let ctx = self.context_tokens;
                         let limit = context_limit(&self.config);
                         let trigger = compact_trigger(limit);
@@ -4598,6 +5111,7 @@ impl AgentPanel {
                             } else {
                                 String::new()
                             })
+                            .into_any_element()
                     })
                     .child(
                         div()
@@ -4621,8 +5135,16 @@ impl AgentPanel {
                                     .rounded(px(5.))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .tooltip(ui::tooltip(tr!("切换模型", "Switch model")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .tooltip(ui::tooltip(if host_engine {
+                                        tr!("打开 Agent 配置", "Open agent settings")
+                                    } else {
+                                        tr!("切换模型", "Switch model")
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if host_engine {
+                                            cx.emit(AgentEvent::OpenAgentConfig);
+                                            return;
+                                        }
                                         this.model_menu = !this.model_menu;
                                         this.permission_menu = false;
                                         this.history_menu = false;
@@ -4630,7 +5152,7 @@ impl AgentPanel {
                                         cx.notify();
                                     }))
                                     .child(ui::icon(
-                                        "sparkles",
+                                        if host_engine { "plug" } else { "sparkles" },
                                         9.,
                                         if configured {
                                             theme::colors().accent
@@ -4651,7 +5173,13 @@ impl AgentPanel {
                                             }))
                                             .child(self.provider_label()),
                                     )
-                                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+                                    .when(!host_engine, |pill| {
+                                        pill.child(ui::icon(
+                                            "chevron-down",
+                                            8.,
+                                            theme::colors().faint,
+                                        ))
+                                    }),
                             ),
                     )
                     .child(
@@ -4682,7 +5210,7 @@ impl AgentPanel {
                                 if this.running {
                                     this.stop(cx);
                                 } else if !this.input.read(cx).value().trim().is_empty()
-                                    && this.config.active_route().is_some()
+                                    && this.engine_ready()
                                 {
                                     this.submit(window, cx);
                                 }
