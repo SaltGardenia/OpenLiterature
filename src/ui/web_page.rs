@@ -21,6 +21,10 @@ pub enum PageMessage {
     Import {
         id: String,
         branch: String,
+        /// Catalog id of the page that produced the row, when known. The app
+        /// uses it to pick the metadata resolver.
+        #[serde(default)]
+        source: String,
         #[serde(default)]
         url: String,
         #[serde(default)]
@@ -781,6 +785,7 @@ mod tests {
             Some(PageMessage::Import {
                 id: "2612.37726".to_string(),
                 branch: "arxiv".to_string(),
+                source: String::new(),
                 url: "https://arxiv.org/abs/2612.37726".to_string(),
                 title: Some("A paper".to_string()),
                 pdf_url: String::new(),
@@ -802,6 +807,7 @@ mod tests {
             Some(PageMessage::Import {
                 id: "1@AAAI".to_string(),
                 branch: "venue".to_string(),
+                source: String::new(),
                 url: String::new(),
                 title: None,
                 pdf_url: String::new(),

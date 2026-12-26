@@ -55,7 +55,7 @@ use crate::{
         trash,
     },
     i18n::{self, item_type_label, tr},
-    net, pdf, pdf_full_translate, pdf_translate, theme,
+    net, online_sources, pdf, pdf_full_translate, pdf_translate, theme,
     ui::{
         self,
         agent_config_page::AgentConfigPage,
@@ -638,6 +638,9 @@ enum PageKind {
     Scopus,
     CvfOpenAccess,
     Arxiv,
+    /// A library from the configurable online-source catalog.
+    OnlineSource(&'static online_sources::OnlineSource),
+    OnlineSources,
     Browser,
     BookmarkManager,
     Settings,
@@ -672,9 +675,27 @@ enum WebPageKind {
     Scopus,
     CvfOpenAccess,
     Arxiv,
+    /// A site from the configurable catalog that has no dedicated adapter.
+    Source(&'static online_sources::OnlineSource),
 }
 
 impl WebPageKind {
+    /// Map a catalog entry onto its dedicated page adapter. The original seven
+    /// keep their specialized injected scripts; everything else uses the
+    /// generic online-import adapter.
+    fn from_source(source: &'static online_sources::OnlineSource) -> Self {
+        match source.id {
+            "coolpaper" => Self::Coolpaper,
+            "huggingface" => Self::HuggingFace,
+            "paperswithcode" => Self::PapersWithCode,
+            "scholar" => Self::Scholar,
+            "scopus" => Self::Scopus,
+            "cvf" => Self::CvfOpenAccess,
+            "arxiv" => Self::Arxiv,
+            _ => Self::Source(source),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Ccfddl => "ccfddl",
@@ -682,9 +703,10 @@ impl WebPageKind {
             Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "paper with code",
             Self::Scholar => "Google Scholar",
-            Self::Scopus => "ScienceDirect",
+            Self::Scopus => "Scopus",
             Self::CvfOpenAccess => "CVF Open Access",
             Self::Arxiv => "arXiv",
+            Self::Source(source) => source.name,
         }
     }
 
@@ -695,9 +717,10 @@ impl WebPageKind {
             Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "Papers with Code",
             Self::Scholar => "Google Scholar",
-            Self::Scopus => "ScienceDirect",
+            Self::Scopus => "Scopus",
             Self::CvfOpenAccess => "CVF Open Access",
             Self::Arxiv => "arXiv",
+            Self::Source(source) => source.name,
         }
     }
 
@@ -711,6 +734,7 @@ impl WebPageKind {
             Self::Scopus => "scopus",
             Self::CvfOpenAccess => "cvf",
             Self::Arxiv => "arxiv",
+            Self::Source(source) => source.id,
         }
     }
 
@@ -729,7 +753,7 @@ impl WebPageKind {
             "scopus" => Some(Self::Scopus),
             "cvf" | "cvfopenaccess" | "openaccesscvf" => Some(Self::CvfOpenAccess),
             "arxiv" | "arxivorg" => Some(Self::Arxiv),
-            _ => None,
+            _ => online_sources::source(&normalized).map(Self::from_source),
         }
     }
 
@@ -743,6 +767,7 @@ impl WebPageKind {
             PageKind::Scopus => Some(Self::Scopus),
             PageKind::CvfOpenAccess => Some(Self::CvfOpenAccess),
             PageKind::Arxiv => Some(Self::Arxiv),
+            PageKind::OnlineSource(source) => Some(Self::Source(source)),
             _ => None,
         }
     }
@@ -757,6 +782,7 @@ impl WebPageKind {
             Self::Scopus => "globe",
             Self::CvfOpenAccess => "book-open",
             Self::Arxiv => "file-text",
+            Self::Source(source) => source.icon,
         }
     }
 
@@ -770,6 +796,7 @@ impl WebPageKind {
             Self::Scopus => ui::online_import::SCOPUS_URL,
             Self::CvfOpenAccess => ui::online_import::CVF_URL,
             Self::Arxiv => ui::online_import::ARXIV_URL,
+            Self::Source(source) => source.url,
         }
     }
 }
@@ -820,15 +847,9 @@ impl TopMenu {
                 TopMenuAction::Mcp,
                 TopMenuAction::Models,
             ],
-            Self::Online => &[
-                TopMenuAction::Arxiv,
-                TopMenuAction::CvfOpenAccess,
-                TopMenuAction::Scholar,
-                TopMenuAction::HuggingFace,
-                TopMenuAction::Coolpaper,
-                TopMenuAction::PapersWithCode,
-                TopMenuAction::Scopus,
-            ],
+            // Online libraries render from the user's enabled catalog entries
+            // plus a fixed edit row instead of a static action list.
+            Self::Online => &[],
             Self::Open => &[TopMenuAction::Browser],
             // Bookmarks renders from the live bookmark tree instead of a
             // static action list.
@@ -863,13 +884,11 @@ enum TopMenuAction {
     Skills,
     Mcp,
     Models,
-    Coolpaper,
-    HuggingFace,
-    PapersWithCode,
-    Scholar,
-    Scopus,
-    CvfOpenAccess,
-    Arxiv,
+    /// A library from the configurable online-source catalog. The menu is
+    /// built from the enabled entries instead of a static action list.
+    OnlineSource(&'static online_sources::OnlineSource),
+    /// Always the last row of the online-library menu.
+    OnlineSources,
 }
 
 impl TopMenuAction {
@@ -893,13 +912,8 @@ impl TopMenuAction {
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
             Self::Models => tr!("模型", "Models"),
-            Self::Coolpaper => "Papers.cool",
-            Self::HuggingFace => "Hugging Face Daily Papers",
-            Self::PapersWithCode => tr!("Papers with Code", "Papers with Code"),
-            Self::Scholar => "Google Scholar",
-            Self::Scopus => "ScienceDirect",
-            Self::CvfOpenAccess => "CVF Open Access",
-            Self::Arxiv => "arXiv",
+            Self::OnlineSource(source) => source.name,
+            Self::OnlineSources => tr!("编辑", "Edit"),
         }
     }
 }
@@ -1895,6 +1909,12 @@ struct OpenLiterature {
     cvf_error: Option<String>,
     arxiv_page: Option<WebPage>,
     arxiv_error: Option<String>,
+    /// Catalog of online literature libraries the user can show in the menu.
+    online_sources: Rc<RefCell<online_sources::OnlineSourceStore>>,
+    /// Embedded pages for catalog sources without a dedicated module, keyed by
+    /// catalog id so enabling/disabling does not invalidate the page.
+    online_pages: HashMap<&'static str, WebPage>,
+    online_errors: HashMap<&'static str, String>,
     /// Editable address-bar values, one per embedded site.
     web_url_inputs: HashMap<WebPageKind, Entity<TextInput>>,
     /// Page titles reported by the navigation bridge, used for the bookmark
@@ -2479,6 +2499,26 @@ impl OpenLiterature {
                 });
                 inputs.insert(kind, input);
             }
+            // Catalog entries without a dedicated module share the generic
+            // online-import adapter and still need an address bar.
+            for source in online_sources::SOURCES.iter() {
+                let kind = WebPageKind::from_source(source);
+                if inputs.contains_key(&kind) {
+                    continue;
+                }
+                let view = view.clone();
+                let url = kind.url().to_string();
+                let input = cx.new(|cx| {
+                    TextInput::with_content(tr!("输入网址", "Enter a URL"), url, cx).on_submit(
+                        move |_, app| {
+                            let _ = view.update(app, |this, cx| {
+                                this.navigate_web_page_url(kind, cx);
+                            });
+                        },
+                    )
+                });
+                inputs.insert(kind, input);
+            }
             inputs
         };
         let selected_meta = selected.and_then(|id| {
@@ -2676,6 +2716,9 @@ impl OpenLiterature {
             cvf_error: None,
             arxiv_page: None,
             arxiv_error: None,
+            online_sources: Rc::new(RefCell::new(online_sources::OnlineSourceStore::load())),
+            online_pages: HashMap::new(),
+            online_errors: HashMap::new(),
             web_url_inputs,
             web_page_titles: HashMap::new(),
             bookmarks: Rc::new(RefCell::new(BookmarkStore::load())),
@@ -3647,6 +3690,29 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_online_sources_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::OnlineSources)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::OnlineSources,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     fn open_prompts_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Prompts) {
             self.active_tab = Some(tab.id);
@@ -3716,8 +3782,8 @@ impl OpenLiterature {
         let Some(kind) = kind else {
             let message = if request.page.is_some() {
                 tr!(
-                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode、scholar、scopus、cvf",
-                    "Unknown external page; expected ccfddl, coolpaper, huggingface, paperswithcode, scholar, scopus or cvf"
+                    "未知的外部页面；可选 ccfddl 或在线文献库目录 id（如 arxiv、pubmed、openreview）",
+                    "Unknown external page; expected ccfddl or an online-library catalog id such as arxiv, pubmed or openreview"
                 )
                 .to_string()
             } else {
@@ -3755,6 +3821,7 @@ impl OpenLiterature {
             WebPageKind::Scopus => self.scopus_page.as_ref(),
             WebPageKind::CvfOpenAccess => self.cvf_page.as_ref(),
             WebPageKind::Arxiv => self.arxiv_page.as_ref(),
+            WebPageKind::Source(source) => self.online_pages.get(source.id),
         }
     }
 
@@ -3768,6 +3835,7 @@ impl OpenLiterature {
             WebPageKind::Scopus => self.scopus_error.as_ref(),
             WebPageKind::CvfOpenAccess => self.cvf_error.as_ref(),
             WebPageKind::Arxiv => self.arxiv_error.as_ref(),
+            WebPageKind::Source(source) => self.online_errors.get(source.id),
         }
     }
 
@@ -3791,6 +3859,7 @@ impl OpenLiterature {
             | WebPageKind::Scopus
             | WebPageKind::CvfOpenAccess
             | WebPageKind::Arxiv => Some(ui::online_import::SCRIPT),
+            WebPageKind::Source(_) => Some(ui::online_import::SCRIPT),
         };
         match WebPage::new(window, cx, kind.url(), script, net::web_proxy()) {
             Ok(page) => {
@@ -3828,6 +3897,10 @@ impl OpenLiterature {
                         self.arxiv_page = Some(page);
                         self.arxiv_error = None;
                     }
+                    WebPageKind::Source(source) => {
+                        self.online_pages.insert(source.id, page);
+                        self.online_errors.remove(source.id);
+                    }
                 }
                 self.listen_to_page(kind, messages, cx);
             }
@@ -3842,6 +3915,9 @@ impl OpenLiterature {
                 WebPageKind::Scopus => self.scopus_error = Some(error.to_string()),
                 WebPageKind::CvfOpenAccess => self.cvf_error = Some(error.to_string()),
                 WebPageKind::Arxiv => self.arxiv_error = Some(error.to_string()),
+                WebPageKind::Source(source) => {
+                    self.online_errors.insert(source.id, error.to_string());
+                }
             },
         }
     }
@@ -3895,6 +3971,7 @@ impl OpenLiterature {
             WebPageKind::Scopus => PageKind::Scopus,
             WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
             WebPageKind::Arxiv => PageKind::Arxiv,
+            WebPageKind::Source(source) => PageKind::OnlineSource(source),
         };
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
@@ -3950,6 +4027,7 @@ impl OpenLiterature {
                     ui::web_page::PageMessage::Import {
                         id,
                         branch,
+                        source,
                         url,
                         title,
                         pdf_url,
@@ -3962,6 +4040,7 @@ impl OpenLiterature {
                         project_url,
                     } => {
                         let request = data::import::WebImportRequest {
+                            source,
                             url,
                             pdf_url,
                             doi,
@@ -4818,9 +4897,11 @@ impl OpenLiterature {
             PageKind::HuggingFace => "Hugging Face Daily Papers".to_string(),
             PageKind::PapersWithCode => "paper with code".to_string(),
             PageKind::Scholar => "Google Scholar".to_string(),
-            PageKind::Scopus => "ScienceDirect".to_string(),
+            PageKind::Scopus => "Scopus".to_string(),
             PageKind::CvfOpenAccess => "CVF Open Access".to_string(),
             PageKind::Arxiv => "arXiv".to_string(),
+            PageKind::OnlineSource(source) => source.name.to_string(),
+            PageKind::OnlineSources => tr!("在线文献库", "Online libraries").to_string(),
             PageKind::Browser => self
                 .browser_titles
                 .get(&tab.id)
@@ -4909,6 +4990,8 @@ impl OpenLiterature {
             PageKind::Scopus => "globe",
             PageKind::CvfOpenAccess => "book-open",
             PageKind::Arxiv => "file-text",
+            PageKind::OnlineSource(source) => source.icon,
+            PageKind::OnlineSources => "globe",
             PageKind::Browser => "globe",
             PageKind::BookmarkManager => "star",
             PageKind::Settings => "settings",
@@ -5723,6 +5806,8 @@ impl OpenLiterature {
         self.cvf_error = None;
         self.arxiv_page = None;
         self.arxiv_error = None;
+        self.online_pages.clear();
+        self.online_errors.clear();
         for kind in [
             WebPageKind::Ccfddl,
             WebPageKind::Coolpaper,
@@ -5742,8 +5827,21 @@ impl OpenLiterature {
                 WebPageKind::Scopus => PageKind::Scopus,
                 WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
                 WebPageKind::Arxiv => PageKind::Arxiv,
+                WebPageKind::Source(_) => continue,
             };
             if self.tabs.iter().any(|tab| tab.kind == page_kind) {
+                self.create_web_page(kind, window, cx);
+            }
+        }
+        for source in online_sources::SOURCES.iter() {
+            let kind = WebPageKind::from_source(source);
+            if !matches!(kind, WebPageKind::Source(_)) {
+                continue;
+            }
+            let open = self.tabs.iter().any(
+                |tab| matches!(&tab.kind, PageKind::OnlineSource(open) if open.id == source.id),
+            );
+            if open {
                 self.create_web_page(kind, window, cx);
             }
         }
@@ -10386,27 +10484,10 @@ impl OpenLiterature {
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
             TopMenuAction::Models => self.open_agent_tool_page(AgentToolPage::Models, cx),
-            TopMenuAction::Coolpaper => {
-                self.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
+            TopMenuAction::OnlineSource(source) => {
+                self.open_web_page_tab(WebPageKind::from_source(source), window, cx);
             }
-            TopMenuAction::HuggingFace => {
-                self.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
-            }
-            TopMenuAction::PapersWithCode => {
-                self.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
-            }
-            TopMenuAction::Scholar => {
-                self.open_web_page_tab(WebPageKind::Scholar, window, cx);
-            }
-            TopMenuAction::Scopus => {
-                self.open_web_page_tab(WebPageKind::Scopus, window, cx);
-            }
-            TopMenuAction::CvfOpenAccess => {
-                self.open_web_page_tab(WebPageKind::CvfOpenAccess, window, cx);
-            }
-            TopMenuAction::Arxiv => {
-                self.open_web_page_tab(WebPageKind::Arxiv, window, cx);
-            }
+            TopMenuAction::OnlineSources => self.open_online_sources_tab(cx),
         }
     }
 
@@ -11180,6 +11261,9 @@ impl OpenLiterature {
             .get(&menu)
             .copied()
             .unwrap_or(px(300.));
+        if menu == TopMenu::Online {
+            return self.render_online_menu(anchor, cx).into_any_element();
+        }
         if menu == TopMenu::Bookmarks {
             return self.render_bookmarks_menu(anchor, cx).into_any_element();
         }
@@ -11226,6 +11310,106 @@ impl OpenLiterature {
             );
         }
         panel.into_any_element()
+    }
+
+    /// Enabled catalog entries in alphabetical order, then a separator and the
+    /// always-present edit row.
+    fn render_online_menu(&self, anchor: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let sources = self.online_sources.borrow().menu_sources();
+        let mut panel = div()
+            .id("online-menu")
+            .occlude()
+            .absolute()
+            .left(anchor)
+            .top(theme::TOP_BAR_H + px(2.))
+            .w(px(248.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_top_menu(cx);
+            }));
+        if sources.is_empty() {
+            panel = panel.child(
+                div()
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(theme::ui_text(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "尚未选择在线文献库，点下方「编辑」添加。",
+                        "No online libraries selected. Use Edit below to add some."
+                    )),
+            );
+        }
+        for &source in &sources {
+            panel = panel.child(
+                div()
+                    .id(ElementId::Name(format!("online-menu-{}", source.id).into()))
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_top_menu(cx);
+                        this.open_web_page_tab(WebPageKind::from_source(source), window, cx);
+                    }))
+                    .child(ui::icon(source.icon, 11., theme::colors().muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(theme::ui_text(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(source.name),
+                    ),
+            );
+        }
+        if !sources.is_empty() {
+            panel = panel.child(
+                div()
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .bg(rgb(theme::colors().border)),
+            );
+        }
+        panel.child(
+            div()
+                .id("online-menu-edit")
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_top_menu(cx);
+                    this.open_online_sources_tab(cx);
+                }))
+                .child(ui::icon("pencil", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(10.5))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("编辑", "Edit")),
+                ),
+        )
     }
 
     fn render_bookmarks_menu(&self, anchor: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -13340,6 +13524,10 @@ impl OpenLiterature {
             matches!(active.as_ref(), Some((PageKind::CvfOpenAccess, _, _, _, _))) && !overlays;
         let arxiv_visible =
             matches!(active.as_ref(), Some((PageKind::Arxiv, _, _, _, _))) && !overlays;
+        let active_online_source = active.as_ref().and_then(|(kind, _, _, _, _)| match kind {
+            PageKind::OnlineSource(source) => Some(source.id),
+            _ => None,
+        });
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
@@ -13363,6 +13551,9 @@ impl OpenLiterature {
         }
         if let Some(page) = &self.arxiv_page {
             page.set_visible(arxiv_visible);
+        }
+        for (id, page) in &self.online_pages {
+            page.set_visible(active_online_source == Some(*id) && !overlays);
         }
         let browser_tabs = self
             .tabs
@@ -13539,6 +13730,14 @@ impl OpenLiterature {
             Some((PageKind::Arxiv, _, _, _, _)) => self
                 .render_web_page(window, cx, arxiv_visible, WebPageKind::Arxiv)
                 .into_any_element(),
+            Some((PageKind::OnlineSource(source), _, _, _, _)) => {
+                let visible = active_online_source == Some(source.id) && !overlays;
+                self.render_web_page(window, cx, visible, WebPageKind::from_source(source))
+                    .into_any_element()
+            }
+            Some((PageKind::OnlineSources, _, _, _, _)) => {
+                self.render_online_sources_page(cx).into_any_element()
+            }
             Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
@@ -14483,6 +14682,213 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    /// Edit page behind the last row of the Online menu. Every catalog entry
+    /// gets a checkbox; checked entries appear in the menu in alphabetical
+    /// order. The menu itself always keeps this page one click away.
+    fn render_online_sources_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.online_sources.clone();
+        let enabled = store.borrow().enabled.clone();
+        let total = online_sources::SOURCES.len();
+        let count = enabled.len();
+        let mut body = div().flex().flex_col().gap_5().max_w(px(980.));
+        for field in online_sources::OnlineField::ALL {
+            let mut cards = div().flex().flex_wrap().items_start().gap_2();
+            for source in online_sources::SOURCES
+                .iter()
+                .filter(|source| source.field == field)
+            {
+                let checked = enabled.iter().any(|id| id == source.id);
+                let id = source.id;
+                let toggle_store = store.clone();
+                cards = cards.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("online-source-{}", source.id).into(),
+                        ))
+                        .w(px(300.))
+                        .min_h(theme::ui_metric(62.))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .p(px(10.))
+                        .rounded(px(7.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(if checked {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            {
+                                let mut store = toggle_store.borrow_mut();
+                                store.toggle(id);
+                                let _ = store.save();
+                            }
+                            this.close_top_menu(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(theme::ui_metric(15.))
+                                .mt(px(1.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .when(checked, |box_| box_.bg(rgb(theme::colors().accent)))
+                                .when(!checked, |box_| {
+                                    box_.border_1().border_color(rgb(theme::colors().muted))
+                                })
+                                .when(checked, |box_| {
+                                    box_.child(ui::icon("check", 9., theme::colors().bg))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(ui::icon(source.icon, 11., theme::colors().muted))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(theme::ui_text(11.))
+                                                .font_weight(theme::semibold())
+                                                .text_color(rgb(theme::colors().text_strong))
+                                                .child(source.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::ui_text(9.5))
+                                        .text_color(rgb(theme::colors().muted))
+                                        .child(source.description()),
+                                ),
+                        ),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon(field.icon(), 12., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(12.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(field.label()),
+                            ),
+                    )
+                    .child(cards),
+            );
+        }
+        let reset_store = store.clone();
+        div()
+            .id("online-sources-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(19.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("在线文献库", "Online libraries")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "勾选后显示在顶部菜单中，按名称排序；菜单末尾始终保留「编辑」。各站点页面内的「导入」按钮会把论文保存到当前书库。",
+                                        "Checked libraries appear in the menu sorted by name; Edit stays at the bottom. Use Import on a site to save papers into the current library."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(if i18n::is_zh() {
+                                        format!("已选 {count} / {total}")
+                                    } else {
+                                        format!("{count} of {total} selected")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("online-sources-reset")
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        {
+                                            let mut store = reset_store.borrow_mut();
+                                            *store = online_sources::OnlineSourceStore::default();
+                                            let _ = store.save();
+                                        }
+                                        this.close_top_menu(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(9.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("恢复默认", "Restore defaults")),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(div().h(px(16.)))
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_prompts_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let prompts_dir = self.library_root.join("prompts");
         let _ = fs::create_dir_all(&prompts_dir);
@@ -15060,6 +15466,11 @@ impl OpenLiterature {
                         WebPageKind::Arxiv => tr!(
                             "arXiv 页面正在加载；检索或列表页的每篇论文旁会显示「导入」按钮。",
                             "arXiv is loading; search and listing pages will get an Import button for each paper."
+                        )
+                        .to_string(),
+                        WebPageKind::Source(_) => tr!(
+                            "页面正在加载；检索或列表页的论文旁会显示「导入」按钮。",
+                            "The page is loading; papers in search and listing pages will get an Import button."
                         )
                         .to_string(),
                     },
@@ -22249,19 +22660,67 @@ mod shortcut_tests {
     }
 
     #[test]
-    fn online_menu_is_sorted_alphabetically() {
+    fn online_menu_is_built_from_enabled_catalog_entries() {
+        // The popover is built at render time from the store, so the static
+        // action list is intentionally empty.
+        assert!(TopMenu::Online.actions().is_empty());
+        let store = online_sources::OnlineSourceStore::default();
+        let names: Vec<&str> = store.menu_sources().iter().map(|s| s.name).collect();
         assert_eq!(
-            TopMenu::Online.actions(),
-            &[
-                TopMenuAction::Arxiv,
-                TopMenuAction::CvfOpenAccess,
-                TopMenuAction::Scholar,
-                TopMenuAction::HuggingFace,
-                TopMenuAction::Coolpaper,
-                TopMenuAction::PapersWithCode,
-                TopMenuAction::Scopus,
+            names,
+            vec![
+                "arXiv",
+                "CVF Open Access",
+                "Google Scholar",
+                "Hugging Face Daily Papers",
+                "Papers.cool",
+                "Papers with Code",
+                "Scopus",
             ]
         );
+        let mut store = store;
+        store.toggle("pubmed");
+        store.toggle("nber");
+        let names: Vec<&str> = store.menu_sources().iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "arXiv",
+                "CVF Open Access",
+                "Google Scholar",
+                "Hugging Face Daily Papers",
+                "NBER",
+                "Papers.cool",
+                "Papers with Code",
+                "PubMed",
+                "Scopus",
+            ]
+        );
+        // The edit row is not part of the catalog; it is appended last and
+        // always present.
+        assert_eq!(TopMenuAction::OnlineSources.label(), tr!("编辑", "Edit"));
+        assert!(
+            store
+                .menu_sources()
+                .iter()
+                .all(|source| source.name != TopMenuAction::OnlineSources.label())
+        );
+    }
+
+    #[test]
+    fn agent_page_ids_resolve_catalog_sources() {
+        let openreview = online_sources::source("openreview").unwrap();
+        assert_eq!(
+            WebPageKind::from_key("OpenReview"),
+            Some(WebPageKind::Source(openreview))
+        );
+        assert_eq!(
+            WebPageKind::from_key("PubMed"),
+            Some(WebPageKind::Source(
+                online_sources::source("pubmed").unwrap()
+            ))
+        );
+        assert!(WebPageKind::from_key("not-a-library").is_none());
     }
 
     #[test]

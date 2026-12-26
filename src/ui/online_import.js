@@ -3,13 +3,51 @@
 
   if (window.top !== window) return;
 
-  var host = location.hostname;
-  var site = "";
-  if (host.indexOf("scholar.google.") === 0) site = "scholar";
-  else if (host.indexOf("scopus.com") === 0 || host.slice(-11) === ".scopus.com") site = "scopus";
-  else if (host === "openaccess.thecvf.com") site = "cvf";
-  else if (host === "arxiv.org" || host === "www.arxiv.org") site = "arxiv";
-  if (!site) return;
+  var host = location.hostname.toLowerCase();
+  var matchHost = function (suffix) {
+    return host === suffix || host.slice(-(suffix.length + 1)) === "." + suffix;
+  };
+  // Catalog host -> online-source id. The four sites with dedicated adapters
+  // keep their row parsers; every other catalog entry uses the generic
+  // article/listing adapter below.
+  var source = "";
+  if (host.indexOf("scholar.google.") === 0) source = "scholar";
+  else if (matchHost("scopus.com")) source = "scopus";
+  else if (host === "openaccess.thecvf.com") source = "cvf";
+  else if (matchHost("arxiv.org")) source = "arxiv";
+  else if (matchHost("openreview.net")) source = "openreview";
+  else if (matchHost("dblp.org")) source = "dblp";
+  else if (matchHost("semanticscholar.org")) source = "semanticscholar";
+  else if (matchHost("paperswithcode.com")) source = "paperswithcode";
+  else if (matchHost("huggingface.co")) source = "huggingface";
+  else if (matchHost("papers.cool")) source = "coolpaper";
+  else if (matchHost("sciencedirect.com")) source = "sciencedirect";
+  else if (matchHost("dl.acm.org")) source = "acm";
+  else if (matchHost("ieeexplore.ieee.org")) source = "ieee";
+  else if (matchHost("link.springer.com")) source = "springer";
+  else if (matchHost("pubmed.ncbi.nlm.nih.gov")) source = "pubmed";
+  else if (matchHost("europepmc.org")) source = "europepmc";
+  else if (matchHost("biorxiv.org")) source = "biorxiv";
+  else if (matchHost("medrxiv.org")) source = "medrxiv";
+  else if (matchHost("inspirehep.net")) source = "inspirehep";
+  else if (matchHost("ui.adsabs.harvard.edu")) source = "ads";
+  else if (matchHost("zbmath.org")) source = "zbmath";
+  else if (matchHost("chemrxiv.org")) source = "chemrxiv";
+  else if (matchHost("papers.ssrn.com")) source = "ssrn";
+  else if (matchHost("ideas.repec.org")) source = "repec";
+  else if (matchHost("nber.org")) source = "nber";
+  else if (matchHost("psyarxiv.com")) source = "psyarxiv";
+  else if (matchHost("openalex.org")) source = "openalex";
+  else if (matchHost("search.crossref.org")) source = "crossref";
+  else if (matchHost("doaj.org")) source = "doaj";
+  if (!source) return;
+  var site =
+    source === "scholar" ||
+    source === "scopus" ||
+    source === "cvf" ||
+    source === "arxiv"
+      ? source
+      : "generic";
 
   var post = function (message) {
     try {
@@ -101,7 +139,9 @@
       ".openlit-web-import:hover{background:#e7effc;}" +
       '.openlit-web-import[data-state="pending"]{border-color:#9ca3af;color:#6b7280;background:transparent;cursor:default;}' +
       '.openlit-web-import[data-state="done"]{border-color:#86efac;color:#15803d;background:transparent;cursor:default;}' +
-      "@media (prefers-color-scheme: dark){.openlit-web-import{border-color:#6ea8fe;color:#6ea8fe;}.openlit-web-import:hover{background:#1c2c42;}.openlit-web-import[data-state=done]{color:#4ade80;border-color:#166534;}}";
+      ".openlit-web-floating{position:fixed;right:18px;bottom:18px;z-index:2147483000;margin:0;}" +
+      ".openlit-web-floating .openlit-web-import{background:#ffffff;box-shadow:0 2px 10px rgba(15,23,42,.18);padding:4px 10px;}" +
+      "@media (prefers-color-scheme: dark){.openlit-web-import{border-color:#6ea8fe;color:#6ea8fe;}.openlit-web-import:hover{background:#1c2c42;}.openlit-web-import[data-state=done]{color:#4ade80;border-color:#166534;}.openlit-web-floating .openlit-web-import{background:#111827;}}";
     root.appendChild(style);
   };
 
@@ -111,7 +151,7 @@
     if (next && next.classList && next.classList.contains("openlit-web-actions")) {
       return;
     }
-    var id = meta.id || uniqueId(site, meta.url || meta.title);
+    var id = meta.id || uniqueId(site || source, meta.url || meta.title);
     meta.id = id;
     entries[id] = meta;
 
@@ -125,6 +165,25 @@
     button.setAttribute("data-paper-id", id);
     actions.appendChild(button);
     anchor.insertAdjacentElement("afterend", actions);
+  };
+
+  /// Article pages without a heading get a small fixed import control instead
+  /// of a button floating mid-layout.
+  var addFloating = function (meta) {
+    if (!document.body || document.querySelector(".openlit-web-floating")) return;
+    var id = meta.id || uniqueId(source, meta.url || meta.title);
+    meta.id = id;
+    entries[id] = meta;
+    var actions = document.createElement("div");
+    actions.className = "openlit-web-actions openlit-web-floating notranslate";
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "openlit-web-import notranslate";
+    button.textContent = "[导入OpenLiterature]";
+    button.title = "导入到 OpenLiterature";
+    button.setAttribute("data-paper-id", id);
+    actions.appendChild(button);
+    document.body.appendChild(actions);
   };
 
   var stripTitlePrefix = function (value) {
@@ -380,12 +439,181 @@
     }
   };
 
+  var metaContent = function (name) {
+    var nodes = document.querySelectorAll(
+      'meta[name="' + name + '"], meta[property="' + name + '"]',
+    );
+    for (var i = 0; i < nodes.length; i++) {
+      var value = clean(nodes[i].getAttribute("content"));
+      if (value) return value;
+    }
+    return "";
+  };
+
+  var metaContents = function (names) {
+    var values = [];
+    for (var n = 0; n < names.length; n++) {
+      var nodes = document.querySelectorAll(
+        'meta[name="' + names[n] + '"], meta[property="' + names[n] + '"]',
+      );
+      for (var i = 0; i < nodes.length; i++) {
+        var value = clean(nodes[i].getAttribute("content"));
+        if (!value) continue;
+        var parts = value.split(/[;|]/);
+        for (var p = 0; p < parts.length; p++) {
+          var name = clean(parts[p]);
+          if (name && values.indexOf(name) === -1) values.push(name);
+        }
+      }
+    }
+    return values;
+  };
+
+  var doiFromUrl = function (value) {
+    var text = "";
+    try {
+      text = decodeURIComponent(String(value || ""));
+    } catch (e) {
+      text = String(value || "");
+    }
+    var match = text.match(/10\.\d{4,9}\/[^\s"<>?#&]+/);
+    return match ? match[0].replace(/[.,;)\]}'"]+$/, "") : "";
+  };
+
+  var yearFrom = function (value) {
+    var match = clean(value).match(/\b(?:19|20)\d{2}\b/);
+    return match ? match[0] : "";
+  };
+
+  /// Metadata shared by repository and publisher article pages.
+  var articleMeta = function () {
+    var title =
+      metaContent("citation_title") ||
+      metaContent("dc.title") ||
+      metaContent("og:title") ||
+      metaContent("twitter:title");
+    var heading = document.querySelector("h1");
+    if (!title && heading) title = clean(heading.textContent);
+    title = stripTitlePrefix(title || "");
+    if (!title || title.length < 4) return null;
+    var doi =
+      doiFrom(metaContent("citation_doi")) ||
+      doiFrom(metaContent("dc.identifier")) ||
+      doiFrom(metaContent("dc.identifier.doi")) ||
+      doiFromUrl(location.href);
+    var hasCitation = !!metaContent("citation_title");
+    var isForum = source === "openreview" && /[?&]id=/.test(location.search);
+    if (!hasCitation && !doi && !(isForum && heading)) {
+      return null;
+    }
+    var authors = metaContents([
+      "citation_author",
+      "citation_authors",
+      "dc.creator",
+      "dc.contributor",
+    ]);
+    var publication =
+      metaContent("citation_journal_title") ||
+      metaContent("citation_conference_title") ||
+      metaContent("citation_inbook_title") ||
+      metaContent("citation_book_title");
+    var pdfUrl = metaContent("citation_pdf_url").split("||")[0];
+    return {
+      id: uniqueId(source, doi || location.href),
+      branch: "web",
+      source: source,
+      url: location.href,
+      pdfUrl: absolute(pdfUrl),
+      doi: doi,
+      title: title,
+      authors: authors,
+      publication: publication,
+      year: yearFrom(
+        metaContent("citation_publication_date") ||
+          metaContent("citation_date") ||
+          metaContent("citation_year") ||
+          metaContent("citation_online_date") ||
+          metaContent("dc.date"),
+      ),
+      abstract:
+        metaContent("citation_abstract") ||
+        metaContent("dc.description") ||
+        metaContent("description") ||
+        metaContent("og:description"),
+    };
+  };
+
+  var paperLikeLink = function (href) {
+    var url;
+    try {
+      url = new URL(href, location.href);
+    } catch (e) {
+      return false;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (source === "openreview") {
+      // Forums are the paper pages; group/profile links share the `id` query.
+      return /^\/(?:forum|pdf)\/?$/i.test(url.pathname) && /[?&]id=/.test(url.search);
+    }
+    var path = decodeURIComponent(url.pathname + url.search);
+    if (/10\.\d{4,9}\//.test(path)) return true;
+    if (
+      /[?&](?:id|paperid|paper_id|documentid|arnumber|pii|eid|abstract_id|abstractid)=/i.test(
+        path,
+      )
+    ) {
+      return true;
+    }
+    if (matchHost("ideas.repec.org") && /^\/(?:a|p|h|c)\//.test(url.pathname)) return true;
+    if (matchHost("psyarxiv.com") && /^\/[a-z0-9]{5}\/?$/i.test(url.pathname)) return true;
+    if (/^\/\d{5,12}\/?$/.test(url.pathname)) return true;
+    return /\/(?:abs|abstract|pdf|paper|papers|publication|publications|article|articles|record|records|rec|document|documents|doi|fulltext|full|content|download|doc|works|literature)\//i.test(
+      path,
+    );
+  };
+
+  var generic = function () {
+    var article = articleMeta();
+    if (article) {
+      var heading = document.querySelector("h1");
+      if (heading && heading.parentNode) addButton(heading, article);
+      else addFloating(article);
+      return;
+    }
+    var links = document.querySelectorAll("a[href]");
+    var seen = {};
+    var added = 0;
+    for (var i = 0; i < links.length && added < 80; i++) {
+      var link = links[i];
+      var title = stripTitlePrefix(link.textContent);
+      if (title.length < 12 || title.length > 400) continue;
+      var href = absolute(link.getAttribute("href"));
+      if (!href || seen[href] || !paperLikeLink(href)) continue;
+      seen[href] = true;
+      addButton(link, {
+        id: uniqueId(source, href),
+        branch: "web",
+        source: source,
+        url: href,
+        pdfUrl: /\.pdf(?:[?#]|$)/i.test(href) ? href : "",
+        doi: doiFromUrl(href),
+        title: title,
+        authors: [],
+        publication: "",
+        year: yearFrom(href),
+        abstract: "",
+      });
+      added += 1;
+    }
+  };
+
   var decorate = function () {
     if (!document.body) return;
     if (site === "scholar") scholar();
     else if (site === "scopus") scopus();
     else if (site === "cvf") cvf();
     else if (site === "arxiv") arxiv();
+    else if (site === "generic") generic();
   };
 
   var scheduled = false;
@@ -446,6 +674,7 @@
         type: "import",
         id: id,
         branch: entry.branch || "web",
+        source: entry.source || source,
         url: entry.url,
         pdfUrl: entry.pdfUrl,
         doi: entry.doi,

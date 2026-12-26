@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::{
     data::{library_db, model::strip_html},
+    online_sources::{self, OnlineResolver},
     pdf,
 };
 
@@ -97,6 +98,9 @@ pub enum PageImport {
 /// challenge or an institutional login, so these values are the fallback.
 #[derive(Default)]
 pub struct WebImportRequest {
+    /// Catalog id of the page the row came from (empty for pages imported
+    /// before the catalog existed).
+    pub source: String,
     pub url: String,
     pub pdf_url: String,
     pub doi: String,
@@ -167,20 +171,36 @@ pub fn import_web_page(root: &Path, request: &WebImportRequest) -> Result<PageIm
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let agent = http_agent();
     let mut paper = paper_from_web_request(request);
-    let mut fetched = if paper.doi.is_empty() {
-        None
-    } else {
-        fetch_crossref(&agent, &paper.doi).ok()
-    };
-    let mut from_doi = fetched.is_some();
+    let resolver = online_sources::source(request.source.trim())
+        .map(|source| source.resolver)
+        .unwrap_or(OnlineResolver::Generic);
+    // A resolver-specific API usually knows the venue's own metadata better
+    // than a generic Crossref record; fall back to DOI, the page itself and
+    // finally a Crossref title search so list-only rows still import.
+    let mut fetched = fetch_by_resolver(&agent, resolver, &paper);
+    let mut prefer_authors = fetched.is_some();
+    // A resolver API knows the paper's own title; the page may only expose the
+    // site name (OpenReview forum pages do not carry citation tags).
+    let prefer_title = fetched.is_some();
+    if fetched.is_none() && !paper.doi.is_empty() {
+        fetched = fetch_crossref(&agent, &paper.doi).ok();
+        prefer_authors = fetched.is_some();
+    }
     if fetched.is_none() && is_http_url(&paper.url) && !looks_like_pdf(&paper.url) {
         fetched = fetch_text(&agent, &paper.url)
             .ok()
             .and_then(|html| parse_web_metadata(&html, &paper.url));
-        from_doi = false;
+        prefer_authors = false;
+    }
+    if fetched.is_none() && paper.title.trim().len() >= 12 {
+        fetched = fetch_crossref_search(&agent, &paper.title).ok();
+        prefer_authors = fetched.is_some();
     }
     if let Some(fetched) = fetched {
-        merge_web_metadata(&mut paper, fetched, from_doi);
+        if prefer_title && !fetched.title.trim().is_empty() {
+            paper.title = fetched.title.clone();
+        }
+        merge_web_metadata(&mut paper, fetched, prefer_authors);
     }
     if paper.title.trim().is_empty() {
         bail!("未能从该页面读取文献标题");
@@ -194,8 +214,12 @@ pub fn import_web_page(root: &Path, request: &WebImportRequest) -> Result<PageIm
     if is_http_url(&request.project_url) {
         paper.project_url = request.project_url.trim().to_string();
     }
-    if paper.pdf_url.is_empty() && looks_like_pdf(&paper.url) {
-        paper.pdf_url = paper.url.clone();
+    if paper.pdf_url.is_empty() {
+        if looks_like_pdf(&paper.url) {
+            paper.pdf_url = paper.url.clone();
+        } else {
+            paper.pdf_url = known_pdf_url(&paper.url);
+        }
     }
     if let Some(title) = existing_title(root, &paper)? {
         return Ok(PageImport::AlreadyInLibrary { title });
@@ -215,7 +239,10 @@ fn valid_page_import_id(branch: &str, id: &str) -> bool {
 }
 
 fn paper_from_web_request(request: &WebImportRequest) -> Paper {
-    let doi = normalize_doi(&request.doi);
+    let mut doi = normalize_doi(&request.doi);
+    if doi.is_empty() {
+        doi = doi_from_url(&request.url);
+    }
     let year = request.year.trim().to_string();
     Paper {
         arxiv_id: None,
@@ -440,6 +467,24 @@ fn split_web_author(name: &str) -> (String, String) {
         return (first.trim().to_string(), last.trim().to_string());
     }
     split_name(&name)
+}
+
+/// PubMed/Europe PMC often write names as "Zhang Y". Treat a short trailing
+/// token as initials so creators stay first-last.
+fn split_author_name(name: &str) -> (String, String) {
+    let name = clean_meta_text(name);
+    if !name.contains(',')
+        && let Some((head, tail)) = name.rsplit_once(' ')
+        && tail.len() <= 3
+        && tail.chars().any(|ch| ch.is_ascii_uppercase())
+        && tail.chars().all(|ch| ch.is_ascii_uppercase() || ch == '.')
+    {
+        return (
+            tail.trim_end_matches('.').to_string(),
+            head.trim().to_string(),
+        );
+    }
+    split_web_author(&name)
 }
 
 fn normalize_doi(raw: &str) -> String {
@@ -1183,7 +1228,12 @@ fn fetch_crossref(agent: &ureq::Agent, doi: &str) -> Result<Paper> {
     let message = json
         .get("message")
         .ok_or_else(|| anyhow!("Crossref 未返回这篇文献的元数据"))?;
+    Ok(crossref_paper(message, doi))
+}
 
+/// Crossref returns the same work shape for DOI lookups and title searches,
+/// so both paths share one parser.
+fn crossref_paper(message: &Value, doi: &str) -> Paper {
     let title = string_at(message, &["title", "0"]).unwrap_or_else(|| doi.to_string());
     let authors: Vec<(String, String)> = message
         .get("author")
@@ -1280,7 +1330,7 @@ fn fetch_crossref(agent: &ureq::Agent, doi: &str) -> Result<Paper> {
     }
     .to_string();
 
-    Ok(Paper {
+    Paper {
         arxiv_id: None,
         title: normalize_ws(&title),
         authors,
@@ -1298,9 +1348,894 @@ fn fetch_crossref(agent: &ureq::Agent, doi: &str) -> Result<Paper> {
         pdf_url,
         code_url: String::new(),
         project_url: String::new(),
+    }
+}
+
+/// Percent-decodes a URL fragment just enough to recover identifiers such as
+/// DOIs that Crossref-style links escape (`10.1000%2Fxyz`).
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else if byte == b' ' {
+            encoded.push('+');
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split(['?', '#']).nth(1)?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.eq_ignore_ascii_case(name) && !value.is_empty() {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+/// Extract a DOI from a landing-page URL, including publisher paths such as
+/// `/doi/10.1145/...` and query strings such as `?doi=10.1000%2Fxyz`.
+fn doi_from_url(url: &str) -> String {
+    let decoded = percent_decode(url);
+    let Some(pos) = decoded.find("10.") else {
+        return String::new();
+    };
+    let candidate = &decoded[pos..];
+    let end = candidate
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '<' | '>' | '?' | '#' | '&'))
+        .unwrap_or(candidate.len());
+    let doi = candidate[..end].trim_end_matches(['.', ',', ';', ')', ']', '}']);
+    if doi.contains('/') && doi.len() > 4 {
+        doi.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn pubmed_ids(url: &str) -> (String, String) {
+    let decoded = percent_decode(url);
+    let mut pmid = String::new();
+    if let Some(rest) = decoded.split("pubmed.ncbi.nlm.nih.gov/").nth(1) {
+        pmid = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+    }
+    if pmid.is_empty() {
+        for marker in ["/article/MED/", "/abstract/MED/", "/MED/"] {
+            if let Some(rest) = decoded.split(marker).nth(1) {
+                let id: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                if !id.is_empty() {
+                    pmid = id;
+                    break;
+                }
+            }
+        }
+    }
+    let mut pmcid = String::new();
+    let lower = decoded.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("pmc") {
+        let start = offset + pos;
+        let digits: String = decoded[start + 3..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            pmcid = format!("PMC{digits}");
+            break;
+        }
+        offset = start + 3;
+    }
+    (pmid, pmcid)
+}
+
+fn openreview_id(url: &str) -> Option<String> {
+    if !url.to_ascii_lowercase().contains("openreview.net") {
+        return None;
+    }
+    query_param(url, "id").or_else(|| {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        path.rsplit('/')
+            .next()
+            .filter(|segment| segment.len() >= 6 && !segment.contains('.'))
+            .map(ToOwned::to_owned)
     })
 }
 
+fn arxiv_id_from_doi(doi: &str) -> Option<String> {
+    let lower = doi.to_ascii_lowercase();
+    let rest = lower.strip_prefix("10.48550/arxiv.")?;
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+fn arxiv_id_from_url(url: &str) -> Option<String> {
+    if let Ok((Identifier::Arxiv, id)) = parse_identifier(url) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn resolver_identifier(doi: &str, url: &str) -> Option<String> {
+    arxiv_id_from_doi(doi).or_else(|| arxiv_id_from_url(url))
+}
+
+fn first_item(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Array(items) => items.first(),
+        Value::Object(_) => Some(value),
+        _ => None,
+    }
+}
+
+fn text_or_array(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(items) => items
+            .iter()
+            .flat_map(|item| match item {
+                Value::String(text) => vec![text.clone()],
+                Value::Object(_) => item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| vec![text.to_string()])
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        Value::Object(_) => value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| vec![text.to_string()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn fetch_by_resolver(
+    agent: &ureq::Agent,
+    resolver: OnlineResolver,
+    paper: &Paper,
+) -> Option<Paper> {
+    match resolver {
+        OnlineResolver::Arxiv => {
+            resolver_identifier(&paper.doi, &paper.url).and_then(|id| fetch_arxiv(agent, &id).ok())
+        }
+        OnlineResolver::EuropePmc => {
+            let (pmid, pmcid) = pubmed_ids(&paper.url);
+            let query = if !paper.doi.is_empty() {
+                format!("DOI:\"{}\"", paper.doi)
+            } else if !pmcid.is_empty() {
+                format!("PMCID:{pmcid}")
+            } else if !pmid.is_empty() {
+                format!("EXT_ID:{pmid} AND SRC:MED")
+            } else if !paper.title.trim().is_empty() {
+                format!("TITLE:\"{}\"", paper.title.trim())
+            } else {
+                return None;
+            };
+            fetch_europe_pmc(agent, &query).ok()
+        }
+        OnlineResolver::OpenReview => {
+            openreview_id(&paper.url).and_then(|id| fetch_openreview(agent, &id).ok())
+        }
+        OnlineResolver::Dblp => {
+            let title = paper.title.trim();
+            (!title.is_empty())
+                .then(|| fetch_dblp(agent, title).ok())
+                .flatten()
+        }
+        OnlineResolver::SemanticScholar => fetch_semantic_scholar(agent, paper).ok(),
+        OnlineResolver::OpenAlex => fetch_openalex(agent, paper).ok(),
+        OnlineResolver::Inspire => fetch_inspire(agent, paper).ok(),
+        OnlineResolver::Doi | OnlineResolver::Generic => None,
+    }
+}
+
+fn fetch_europe_pmc(agent: &ureq::Agent, query: &str) -> Result<Paper> {
+    let url = format!(
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={}&format=json&resultType=core&pageSize=1",
+        encode_query(query)
+    );
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing Europe PMC metadata")?;
+    let result = json
+        .get("resultList")
+        .and_then(|value| value.get("result"))
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| anyhow!("Europe PMC 未返回这篇文献的元数据"))?;
+    europe_pmc_paper(result).ok_or_else(|| anyhow!("Europe PMC 元数据缺少标题"))
+}
+
+fn europe_pmc_paper(value: &Value) -> Option<Paper> {
+    let title = string_at(value, &["title"])?;
+    let title = clean_meta_text(&title);
+    if title.is_empty() {
+        return None;
+    }
+    let authors = value
+        .get("authorList")
+        .and_then(|list| list.get("author"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|author| {
+                    if let Some(name) = string_at(author, &["collectiveName"]) {
+                        return Some((String::new(), name));
+                    }
+                    let full = string_at(author, &["fullName"])
+                        .or_else(|| string_at(author, &["lastName"]))
+                        .map(|name| split_author_name(&name));
+                    let given = string_at(author, &["firstName"]).unwrap_or_default();
+                    let last = string_at(author, &["lastName"]).unwrap_or_default();
+                    if !last.is_empty() {
+                        Some((given, last))
+                    } else {
+                        full
+                    }
+                })
+                .filter(|(first, last)| !first.is_empty() || !last.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let pmid = string_at(value, &["pmid"]).unwrap_or_default();
+    let pmcid = string_at(value, &["pmcid"]).unwrap_or_default();
+    let source = string_at(value, &["source"]).unwrap_or_else(|| "MED".to_string());
+    let url = if !pmid.is_empty() {
+        format!("https://europepmc.org/article/{source}/{pmid}")
+    } else {
+        String::new()
+    };
+    // Unpaywall PDF entries often point at a repository landing page. The
+    // Europe PMC render endpoint is the reliable direct PDF for a PMCID.
+    let pdf_url = if !pmcid.is_empty() {
+        format!("https://europepmc.org/articles/{pmcid}?pdf=render")
+    } else {
+        value
+            .get("fullTextUrlList")
+            .and_then(|list| list.get("fullTextUrl"))
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    let style = string_at(item, &["documentStyle"])
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if style != "pdf" {
+                        return None;
+                    }
+                    string_at(item, &["url"]).filter(|url| is_http_url(url) && looks_like_pdf(url))
+                })
+            })
+            .unwrap_or_default()
+    };
+    Some(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date: string_at(value, &["pubYear"])
+            .or_else(|| string_at(value, &["journalInfo", "yearOfPublication"]))
+            .unwrap_or_default(),
+        publication: string_at(value, &["journalTitle"])
+            .or_else(|| string_at(value, &["journalInfo", "journal", "title"]))
+            .or_else(|| string_at(value, &["journalInfo", "journal", "medlineAbbreviation"]))
+            .unwrap_or_default(),
+        volume: string_at(value, &["journalVolume"])
+            .or_else(|| string_at(value, &["journalInfo", "volume"]))
+            .unwrap_or_default(),
+        issue: string_at(value, &["issue"])
+            .or_else(|| string_at(value, &["journalInfo", "issue"]))
+            .unwrap_or_default(),
+        pages: string_at(value, &["pageInfo"]).unwrap_or_default(),
+        doi: normalize_doi(&string_at(value, &["doi"]).unwrap_or_default()),
+        url,
+        publisher: String::new(),
+        abstract_note: clean_meta_text(&string_at(value, &["abstractText"]).unwrap_or_default()),
+        item_type: "journalArticle".to_string(),
+        tags: Vec::new(),
+        pdf_url,
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn fetch_openreview(agent: &ureq::Agent, id: &str) -> Result<Paper> {
+    let url = format!(
+        "https://api2.openreview.net/notes?forum={}",
+        encode_query(id)
+    );
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing OpenReview metadata")?;
+    let note = json
+        .get("notes")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| anyhow!("OpenReview 未返回这篇文献的元数据"))?;
+    openreview_paper(note, id).ok_or_else(|| anyhow!("OpenReview 元数据缺少标题"))
+}
+
+fn openreview_field(content: &Value, key: &str) -> Option<String> {
+    let value = content.get(key)?;
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(items) = value.as_array() {
+        let text = items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return (!text.is_empty()).then_some(text);
+    }
+    let inner = value.get("value")?;
+    if let Some(text) = inner.as_str() {
+        return Some(text.to_string());
+    }
+    let text = inner
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!text.is_empty()).then_some(text)
+}
+
+fn openreview_paper(note: &Value, id: &str) -> Option<Paper> {
+    let content = note.get("content")?;
+    let title = clean_meta_text(&openreview_field(content, "title")?);
+    if title.is_empty() {
+        return None;
+    }
+    let authors = openreview_field(content, "authors")
+        .map(|raw| {
+            raw.split([';', ','])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(split_web_author)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let date = note
+        .get("pdate")
+        .or_else(|| note.get("cdate"))
+        .and_then(Value::as_i64)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|time| time.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    Some(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date,
+        publication: openreview_field(content, "venue")
+            .map(|venue| clean_meta_text(&venue))
+            .unwrap_or_else(|| "OpenReview".to_string()),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi: String::new(),
+        url: format!("https://openreview.net/forum?id={id}"),
+        publisher: "OpenReview".to_string(),
+        abstract_note: openreview_field(content, "abstract")
+            .map(|text| clean_meta_text(&text))
+            .unwrap_or_default(),
+        item_type: "conferencePaper".to_string(),
+        tags: Vec::new(),
+        pdf_url: format!("https://openreview.net/pdf?id={id}"),
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn fetch_dblp(agent: &ureq::Agent, title: &str) -> Result<Paper> {
+    let url = format!(
+        "https://dblp.org/search/publ/api?q={}&format=json&h=1",
+        encode_query(title)
+    );
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing DBLP metadata")?;
+    let hit = json
+        .get("result")
+        .and_then(|value| value.get("hits"))
+        .and_then(|value| value.get("hit"))
+        .and_then(first_item)
+        .ok_or_else(|| anyhow!("DBLP 未返回这篇文献的元数据"))?;
+    dblp_paper(hit).ok_or_else(|| anyhow!("DBLP 元数据缺少标题"))
+}
+
+fn dblp_paper(hit: &Value) -> Option<Paper> {
+    let info = hit.get("info")?;
+    let title = clean_meta_text(&string_at(info, &["title"])?);
+    if title.is_empty() {
+        return None;
+    }
+    let authors = info
+        .get("authors")
+        .and_then(|value| value.get("author"))
+        .map(|value| {
+            text_or_array(value)
+                .into_iter()
+                .map(|name| split_web_author(&clean_meta_text(&name)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let kind = string_at(info, &["type"]).unwrap_or_default();
+    let item_type = if kind.to_ascii_lowercase().contains("conference") {
+        "conferencePaper"
+    } else if kind.to_ascii_lowercase().contains("thesis") {
+        "thesis"
+    } else if kind.to_ascii_lowercase().contains("book") {
+        "book"
+    } else {
+        "journalArticle"
+    }
+    .to_string();
+    let doi = normalize_doi(&string_at(info, &["doi"]).unwrap_or_default());
+    let url = string_at(info, &["url"])
+        .or_else(|| string_at(info, &["ee"]))
+        .unwrap_or_default();
+    let pdf_url = string_at(info, &["ee"])
+        .filter(|url| looks_like_pdf(url))
+        .unwrap_or_default();
+    Some(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date: string_at(info, &["year"]).unwrap_or_default(),
+        publication: string_at(info, &["venue"]).unwrap_or_default(),
+        volume: string_at(info, &["volume"]).unwrap_or_default(),
+        issue: string_at(info, &["number"]).unwrap_or_default(),
+        pages: string_at(info, &["pages"]).unwrap_or_default(),
+        doi,
+        url,
+        publisher: String::new(),
+        abstract_note: String::new(),
+        item_type,
+        tags: Vec::new(),
+        pdf_url,
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn semantic_scholar_paper(value: &Value) -> Option<Paper> {
+    let title = clean_meta_text(&string_at(value, &["title"])?);
+    if title.is_empty() {
+        return None;
+    }
+    let authors = value
+        .get("authors")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|author| string_at(author, &["name"]))
+                .map(|name| split_web_author(&name))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let publication_types = value
+        .get("publicationTypes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    let item_type = if publication_types.contains("conference") {
+        "conferencePaper"
+    } else if publication_types.contains("book") {
+        "book"
+    } else {
+        "journalArticle"
+    }
+    .to_string();
+    Some(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date: string_at(value, &["year"]).unwrap_or_default(),
+        publication: string_at(value, &["venue"]).unwrap_or_default(),
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi: normalize_doi(
+            &value
+                .get("externalIds")
+                .and_then(|ids| string_at(ids, &["DOI"]))
+                .unwrap_or_default(),
+        ),
+        url: string_at(value, &["url"]).unwrap_or_default(),
+        publisher: String::new(),
+        abstract_note: string_at(value, &["abstract"])
+            .map(|text| clean_meta_text(&text))
+            .unwrap_or_default(),
+        item_type,
+        tags: Vec::new(),
+        pdf_url: value
+            .get("openAccessPdf")
+            .and_then(|pdf| string_at(pdf, &["url"]))
+            .unwrap_or_default(),
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn fetch_semantic_scholar(agent: &ureq::Agent, paper: &Paper) -> Result<Paper> {
+    let fields = "title,authors,year,venue,abstract,openAccessPdf,externalIds,publicationTypes,url";
+    let url = if !paper.doi.is_empty() {
+        format!(
+            "https://api.semanticscholar.org/graph/v1/paper/DOI:{}?fields={fields}",
+            encode_query(&paper.doi)
+        )
+    } else if !paper.title.trim().is_empty() {
+        format!(
+            "https://api.semanticscholar.org/graph/v1/paper/search?query={}&limit=1&fields={fields}",
+            encode_query(paper.title.trim())
+        )
+    } else {
+        bail!("Semantic Scholar 导入缺少标题或 DOI");
+    };
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing Semantic Scholar metadata")?;
+    let value = json
+        .get("data")
+        .and_then(|data| data.as_array())
+        .and_then(|items| items.first())
+        .or_else(|| json.get("title").map(|_| &json))
+        .ok_or_else(|| anyhow!("Semantic Scholar 未返回这篇文献的元数据"))?;
+    semantic_scholar_paper(value).ok_or_else(|| anyhow!("Semantic Scholar 元数据缺少标题"))
+}
+
+fn openalex_abstract(value: &Value) -> String {
+    let Some(index) = value.as_object() else {
+        return String::new();
+    };
+    let mut words: Vec<(u64, String)> = Vec::new();
+    for (word, positions) in index {
+        let Some(positions) = positions.as_array() else {
+            continue;
+        };
+        for position in positions.iter().filter_map(Value::as_u64) {
+            words.push((position, word.clone()));
+        }
+    }
+    words.sort_by_key(|(position, _)| *position);
+    words
+        .into_iter()
+        .map(|(_, word)| word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn openalex_paper(value: &Value) -> Option<Paper> {
+    let title = clean_meta_text(&string_at(value, &["title"])?);
+    if title.is_empty() {
+        return None;
+    }
+    let authors = value
+        .get("authorships")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|authorship| {
+                    authorship
+                        .get("author")
+                        .and_then(|author| string_at(author, &["display_name"]))
+                })
+                .map(|name| split_web_author(&name))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let location = value.get("primary_location");
+    let publication = location
+        .and_then(|location| location.get("source"))
+        .and_then(|source| string_at(source, &["display_name"]))
+        .unwrap_or_default();
+    let publisher = location
+        .and_then(|location| location.get("source"))
+        .and_then(|source| string_at(source, &["host_organization_name"]))
+        .unwrap_or_default();
+    let kind = string_at(value, &["type"]).unwrap_or_default();
+    let item_type = if kind.contains("conference") || kind.contains("proceedings") {
+        "conferencePaper"
+    } else if kind == "book" || kind == "book-chapter" {
+        "book"
+    } else if kind == "dissertation" {
+        "thesis"
+    } else {
+        "journalArticle"
+    }
+    .to_string();
+    Some(Paper {
+        arxiv_id: None,
+        title,
+        authors,
+        date: string_at(value, &["publication_year"]).unwrap_or_default(),
+        publication,
+        volume: String::new(),
+        issue: String::new(),
+        pages: String::new(),
+        doi: normalize_doi(&string_at(value, &["doi"]).unwrap_or_default()),
+        url: string_at(value, &["id"]).unwrap_or_default(),
+        publisher,
+        abstract_note: openalex_abstract(
+            &value
+                .get("abstract_inverted_index")
+                .cloned()
+                .unwrap_or(Value::Null),
+        ),
+        item_type,
+        tags: Vec::new(),
+        pdf_url: value
+            .get("open_access")
+            .and_then(|access| string_at(access, &["oa_url"]))
+            .unwrap_or_default(),
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn fetch_openalex(agent: &ureq::Agent, paper: &Paper) -> Result<Paper> {
+    let url = if !paper.doi.is_empty() {
+        format!(
+            "https://api.openalex.org/works/doi:{}",
+            encode_query(&paper.doi)
+        )
+    } else if !paper.title.trim().is_empty() {
+        format!(
+            "https://api.openalex.org/works?search={}&per-page=1",
+            encode_query(paper.title.trim())
+        )
+    } else {
+        bail!("OpenAlex 导入缺少标题或 DOI");
+    };
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing OpenAlex metadata")?;
+    let value = json
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .or_else(|| json.get("title").map(|_| &json))
+        .ok_or_else(|| anyhow!("OpenAlex 未返回这篇文献的元数据"))?;
+    openalex_paper(value).ok_or_else(|| anyhow!("OpenAlex 元数据缺少标题"))
+}
+
+fn inspire_paper(metadata: &Value) -> Option<Paper> {
+    let title = clean_meta_text(
+        &metadata
+            .get("titles")
+            .and_then(Value::as_array)
+            .and_then(|titles| titles.first())
+            .and_then(|title| string_at(title, &["title"]))?,
+    );
+    if title.is_empty() {
+        return None;
+    }
+    let authors = metadata
+        .get("authors")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|author| string_at(author, &["full_name"]))
+                .map(|name| split_web_author(&name))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let publication = metadata
+        .get("publication_info")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first());
+    let date = publication
+        .and_then(|info| string_at(info, &["pubyear"]))
+        .unwrap_or_default();
+    let venue = publication
+        .and_then(|info| string_at(info, &["journal_title"]))
+        .unwrap_or_default();
+    let arxiv_id = metadata
+        .get("arxiv_eprints")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|entry| string_at(entry, &["value"]));
+    let doi = metadata
+        .get("dois")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|entry| string_at(entry, &["value"]))
+        .unwrap_or_default();
+    let control = string_at(metadata, &["control_number"]).unwrap_or_default();
+    Some(Paper {
+        arxiv_id: arxiv_id.clone(),
+        title,
+        authors,
+        date,
+        publication: venue,
+        volume: publication
+            .and_then(|info| string_at(info, &["journal_volume"]))
+            .unwrap_or_default(),
+        issue: publication
+            .and_then(|info| string_at(info, &["journal_issue"]))
+            .unwrap_or_default(),
+        pages: publication
+            .and_then(|info| string_at(info, &["page_start"]))
+            .unwrap_or_default(),
+        doi: normalize_doi(&doi),
+        url: if control.is_empty() {
+            String::new()
+        } else {
+            format!("https://inspirehep.net/literature/{control}")
+        },
+        publisher: String::new(),
+        abstract_note: metadata
+            .get("abstracts")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|entry| string_at(entry, &["value"]))
+            .map(|text| clean_meta_text(&text))
+            .unwrap_or_default(),
+        item_type: "journalArticle".to_string(),
+        tags: Vec::new(),
+        pdf_url: arxiv_id
+            .map(|id| format!("https://arxiv.org/pdf/{id}"))
+            .unwrap_or_default(),
+        code_url: String::new(),
+        project_url: String::new(),
+    })
+}
+
+fn fetch_inspire(agent: &ureq::Agent, paper: &Paper) -> Result<Paper> {
+    let query = if !paper.doi.is_empty() {
+        format!("doi:\"{}\"", paper.doi)
+    } else if let Some(id) = resolver_identifier(&paper.doi, &paper.url) {
+        format!("arxiv:{id}")
+    } else if !paper.title.trim().is_empty() {
+        format!("title:\"{}\"", paper.title.trim())
+    } else {
+        bail!("INSPIRE 导入缺少标题、DOI 或 arXiv 标识");
+    };
+    let url = format!(
+        "https://inspirehep.net/api/literature?q={}&size=1&fields=titles,authors.full_name,publication_info,dois,arxiv_eprints,abstracts,control_number",
+        encode_query(&query)
+    );
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing INSPIRE metadata")?;
+    let metadata = json
+        .get("hits")
+        .and_then(|hits| hits.get("hits"))
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|hit| hit.get("metadata"))
+        .ok_or_else(|| anyhow!("INSPIRE 未返回这篇文献的元数据"))?;
+    inspire_paper(metadata).ok_or_else(|| anyhow!("INSPIRE 元数据缺少标题"))
+}
+
+fn fetch_crossref_search(agent: &ureq::Agent, title: &str) -> Result<Paper> {
+    let url = format!(
+        "https://api.crossref.org/works?query.bibliographic={}&rows=1",
+        encode_query(title)
+    );
+    let text = fetch_text(agent, &url)?;
+    let json: Value = serde_json::from_str(&text).context("parsing Crossref search")?;
+    let item = json
+        .get("message")
+        .and_then(|message| message.get("items"))
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| anyhow!("Crossref 未找到这篇文献"))?;
+    let doi = string_at(item, &["DOI"]).unwrap_or_default();
+    if doi.is_empty() {
+        bail!("Crossref 搜索结果缺少 DOI");
+    }
+    Ok(crossref_paper(item, &doi))
+}
+
+/// Common landing-page URL shapes that expose a downloadable PDF next to the
+/// HTML page. Only used when the page metadata did not provide a PDF link.
+fn known_pdf_url(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    if let Some(id) = arxiv_id_from_url(url) {
+        return format!("https://arxiv.org/pdf/{id}");
+    }
+    if lower.contains("openreview.net/")
+        && let Some(id) = openreview_id(url)
+    {
+        return format!("https://openreview.net/pdf?id={id}");
+    }
+    if lower.contains("biorxiv.org/content/") || lower.contains("medrxiv.org/content/") {
+        let trimmed = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .trim_end_matches('/');
+        if !trimmed.to_ascii_lowercase().ends_with(".pdf")
+            && !trimmed.to_ascii_lowercase().ends_with(".full")
+        {
+            return format!("{trimmed}.full.pdf");
+        }
+    }
+    if lower.contains("nber.org/papers/")
+        && let Some(id) = url.rsplit('/').next()
+        && id.starts_with('w')
+        && id[1..].chars().all(|ch| ch.is_ascii_digit())
+    {
+        return format!("https://www.nber.org/system/files/working_papers/{id}/{id}.pdf");
+    }
+    if lower.contains("dl.acm.org/doi/")
+        && let Some(pos) = lower.find("/doi/")
+    {
+        let rest = &url[pos + 5..];
+        let rest = rest
+            .strip_prefix("abs/")
+            .or_else(|| rest.strip_prefix("full/"))
+            .or_else(|| rest.strip_prefix("pdf/"))
+            .unwrap_or(rest);
+        if !rest.is_empty() {
+            return format!("https://dl.acm.org/doi/pdf/{rest}");
+        }
+    }
+    if lower.contains("link.springer.com/") {
+        for marker in ["/article/", "/chapter/"] {
+            if let Some(pos) = lower.find(marker) {
+                let doi = &url[pos + marker.len()..];
+                let doi = doi.split(['?', '#']).next().unwrap_or(doi);
+                if !doi.is_empty() {
+                    return format!("https://link.springer.com/content/pdf/{doi}.pdf");
+                }
+            }
+        }
+    }
+    if lower.contains("sciencedirect.com/science/article/pii/")
+        && let Some(pos) = lower.find("/pii/")
+    {
+        let pii = &url[pos + 5..];
+        let pii = pii.split(['?', '#', '/']).next().unwrap_or(pii);
+        if !pii.is_empty() {
+            return format!(
+                "https://www.sciencedirect.com/science/article/pii/{pii}/pdfft?isDTMRedir=true&download=true"
+            );
+        }
+    }
+    if lower.contains("europepmc.org/") {
+        let (_, pmcid) = pubmed_ids(url);
+        if !pmcid.is_empty() {
+            return format!("https://europepmc.org/articles/{pmcid}?pdf=render");
+        }
+    }
+    String::new()
+}
 fn string_at(value: &Value, path: &[&str]) -> Option<String> {
     let mut current = value;
     for segment in path {
@@ -1685,5 +2620,266 @@ mod tests {
             item.metadata.get("projectUrl").map(String::as_str),
             Some("https://example.org/project")
         );
+    }
+    #[test]
+    fn extracts_identifiers_from_catalog_urls() {
+        assert_eq!(
+            doi_from_url("https://dl.acm.org/doi/10.1145/3292500.3330701"),
+            "10.1145/3292500.3330701"
+        );
+        assert_eq!(
+            doi_from_url("https://example.org/x?doi=10.1000%2Fabc"),
+            "10.1000/abc"
+        );
+        assert_eq!(doi_from_url("https://example.org/no-doi"), "");
+        assert_eq!(
+            pubmed_ids("https://pubmed.ncbi.nlm.nih.gov/26544944/"),
+            ("26544944".to_string(), String::new())
+        );
+        assert_eq!(
+            pubmed_ids("https://europepmc.org/article/PMC/PMC3353536"),
+            (String::new(), "PMC3353536".to_string())
+        );
+        assert_eq!(
+            openreview_id("https://openreview.net/forum?id=abcDEF123").as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(
+            arxiv_id_from_url("https://arxiv.org/abs/2501.12345"),
+            Some("2501.12345".to_string())
+        );
+    }
+
+    const EUROPE_PMC_RESULT: &str = r#"{
+      "resultList": {"result": [{
+        "id": "26544944", "source": "MED", "pmid": "26544944",
+        "pmcid": "PMC4591471", "doi": "10.1038/nature14956",
+        "title": "A biomedical paper",
+        "authorString": "Doe J",
+        "authorList": {"author": [
+          {"fullName": "Jane Doe", "firstName": "Jane", "lastName": "Doe"},
+          {"fullName": "Alan Turing", "firstName": "Alan", "lastName": "Turing"},
+          {"fullName": "Zhang Y", "firstName": "Y", "lastName": "Zhang"}
+        ]},
+        "journalTitle": "Nature", "pubYear": "2015",
+        "journalVolume": "526", "issue": "7571", "pageInfo": "112-117",
+        "abstractText": "An abstract.",
+        "fullTextUrlList": {"fullTextUrl": [
+          {"availability": "Open access", "documentStyle": "pdf",
+           "url": "https://europepmc.org/articles/PMC4591471?pdf=render"}
+        ]}
+      }]}
+    }"#;
+
+    #[test]
+    fn parses_europe_pmc_metadata() {
+        let json: Value = serde_json::from_str(EUROPE_PMC_RESULT).unwrap();
+        let result = &json["resultList"]["result"][0];
+        let paper = europe_pmc_paper(result).unwrap();
+        assert_eq!(paper.title, "A biomedical paper");
+        assert_eq!(
+            paper.authors,
+            vec![
+                ("Jane".to_string(), "Doe".to_string()),
+                ("Alan".to_string(), "Turing".to_string()),
+                ("Y".to_string(), "Zhang".to_string()),
+            ]
+        );
+        assert_eq!(paper.date, "2015");
+        assert_eq!(paper.publication, "Nature");
+        assert_eq!(paper.doi, "10.1038/nature14956");
+        assert_eq!(paper.pages, "112-117");
+        assert_eq!(
+            paper.pdf_url,
+            "https://europepmc.org/articles/PMC4591471?pdf=render"
+        );
+        assert_eq!(paper.url, "https://europepmc.org/article/MED/26544944");
+    }
+
+    #[test]
+    fn europe_pmc_falls_back_to_journal_info() {
+        let value = serde_json::json!({
+            "pmid": "38189543",
+            "pmcid": "PMC10772984",
+            "source": "MED",
+            "title": "A nested journal record.",
+            "pubYear": "2023",
+            "journalInfo": {
+                "volume": "25",
+                "issue": "1",
+                "journal": {"title": "Briefings in bioinformatics"}
+            },
+            "pageInfo": "bbad467"
+        });
+        let paper = europe_pmc_paper(&value).unwrap();
+        assert_eq!(paper.publication, "Briefings in bioinformatics");
+        assert_eq!(paper.volume, "25");
+        assert_eq!(paper.issue, "1");
+        assert_eq!(
+            paper.pdf_url,
+            "https://europepmc.org/articles/PMC10772984?pdf=render"
+        );
+    }
+
+    const OPENREVIEW_NOTE: &str = r#"{"notes": [{
+      "id": "abc", "forum": "abc",
+      "content": {
+        "title": {"value": "An OpenReview paper"},
+        "authors": {"value": ["Ada Lovelace", "Alan Turing"]},
+        "abstract": {"value": "Review abstract."},
+        "venue": {"value": "ICLR 2025"}
+      },
+      "pdate": 1735689600000
+    }]}"#;
+
+    #[test]
+    fn parses_openreview_metadata() {
+        let json: Value = serde_json::from_str(OPENREVIEW_NOTE).unwrap();
+        let paper = openreview_paper(&json["notes"][0], "abc").unwrap();
+        assert_eq!(paper.title, "An OpenReview paper");
+        assert_eq!(paper.publication, "ICLR 2025");
+        assert_eq!(paper.item_type, "conferencePaper");
+        assert_eq!(paper.pdf_url, "https://openreview.net/pdf?id=abc");
+        assert!(paper.date.starts_with("2025"), "{}", paper.date);
+    }
+
+    const DBLP_HIT: &str = r#"{"result": {"hits": {"hit": [{"info": {
+      "title": "A DBLP paper.",
+      "authors": {"author": [
+        {"@pid": "1", "text": "Ada Lovelace"},
+        {"text": "Alan Turing"}
+      ]},
+      "venue": "ICML", "year": "2024",
+      "type": "Conference and Workshop Papers",
+      "doi": "10.1000/xyz", "ee": "https://doi.org/10.1000/xyz",
+      "url": "https://dblp.org/rec/conf/icml/xyz"
+    }}]}}}"#;
+
+    #[test]
+    fn parses_dblp_metadata() {
+        let json: Value = serde_json::from_str(DBLP_HIT).unwrap();
+        let paper = dblp_paper(&json["result"]["hits"]["hit"][0]).unwrap();
+        assert_eq!(paper.title, "A DBLP paper.");
+        assert_eq!(
+            paper.authors,
+            vec![
+                ("Ada".to_string(), "Lovelace".to_string()),
+                ("Alan".to_string(), "Turing".to_string()),
+            ]
+        );
+        assert_eq!(paper.date, "2024");
+        assert_eq!(paper.item_type, "conferencePaper");
+        assert_eq!(paper.doi, "10.1000/xyz");
+    }
+
+    const SEMANTIC_SCHOLAR_PAPER: &str = r#"{"data": [{
+      "title": "A Semantic Scholar paper",
+      "authors": [{"name": "Ada Lovelace"}, {"name": "Alan Turing"}],
+      "year": 2024, "venue": "NeurIPS", "abstract": "Semantic abstract.",
+      "openAccessPdf": {"url": "https://example.org/s2.pdf"},
+      "externalIds": {"DOI": "10.1000/s2"},
+      "publicationTypes": ["Conference"],
+      "url": "https://www.semanticscholar.org/paper/xyz"
+    }]}"#;
+
+    #[test]
+    fn parses_semantic_scholar_metadata() {
+        let json: Value = serde_json::from_str(SEMANTIC_SCHOLAR_PAPER).unwrap();
+        let paper = semantic_scholar_paper(&json["data"][0]).unwrap();
+        assert_eq!(paper.title, "A Semantic Scholar paper");
+        assert_eq!(paper.doi, "10.1000/s2");
+        assert_eq!(paper.item_type, "conferencePaper");
+        assert_eq!(paper.pdf_url, "https://example.org/s2.pdf");
+        assert_eq!(paper.abstract_note, "Semantic abstract.");
+    }
+
+    const OPENALEX_WORK: &str = r#"{"results": [{
+      "title": "An OpenAlex paper",
+      "publication_year": 2024,
+      "doi": "https://doi.org/10.1000/openalex",
+      "type": "article",
+      "authorships": [{"author": {"display_name": "Ada Lovelace"}}],
+      "primary_location": {"source": {
+        "display_name": "Journal of Tests",
+        "host_organization_name": "Test Press"
+      }},
+      "open_access": {"oa_url": "https://example.org/oa.pdf"},
+      "abstract_inverted_index": {"Hello": [0], "world": [1]}
+    }]}"#;
+
+    #[test]
+    fn parses_openalex_metadata_and_rebuilds_abstract() {
+        let json: Value = serde_json::from_str(OPENALEX_WORK).unwrap();
+        let paper = openalex_paper(&json["results"][0]).unwrap();
+        assert_eq!(paper.title, "An OpenAlex paper");
+        assert_eq!(paper.doi, "10.1000/openalex");
+        assert_eq!(paper.publication, "Journal of Tests");
+        assert_eq!(paper.publisher, "Test Press");
+        assert_eq!(paper.date, "2024");
+        assert_eq!(paper.abstract_note, "Hello world");
+        assert_eq!(paper.pdf_url, "https://example.org/oa.pdf");
+    }
+
+    const INSPIRE_HIT: &str = r#"{"hits": {"hits": [{"metadata": {
+      "titles": [{"title": "An INSPIRE paper"}],
+      "authors": [{"full_name": "Ada Lovelace"}],
+      "publication_info": [{
+        "journal_title": "JHEP", "pubyear": "2023",
+        "journal_volume": "1", "page_start": "1"
+      }],
+      "dois": [{"value": "10.1000/inspire"}],
+      "arxiv_eprints": [{"value": "2301.00001"}],
+      "abstracts": [{"value": "Inspire abstract."}],
+      "control_number": 123
+    }}]}}"#;
+
+    #[test]
+    fn parses_inspire_metadata() {
+        let json: Value = serde_json::from_str(INSPIRE_HIT).unwrap();
+        let paper = inspire_paper(&json["hits"]["hits"][0]["metadata"]).unwrap();
+        assert_eq!(paper.title, "An INSPIRE paper");
+        assert_eq!(paper.doi, "10.1000/inspire");
+        assert_eq!(paper.publication, "JHEP");
+        assert_eq!(paper.date, "2023");
+        assert_eq!(paper.url, "https://inspirehep.net/literature/123");
+        assert_eq!(paper.pdf_url, "https://arxiv.org/pdf/2301.00001");
+    }
+
+    #[test]
+    fn derives_pdf_links_for_catalog_landing_pages() {
+        assert_eq!(
+            known_pdf_url("https://arxiv.org/abs/2501.12345"),
+            "https://arxiv.org/pdf/2501.12345"
+        );
+        assert_eq!(
+            known_pdf_url("https://openreview.net/forum?id=abcDEF123"),
+            "https://openreview.net/pdf?id=abcDEF123"
+        );
+        assert_eq!(
+            known_pdf_url("https://www.biorxiv.org/content/10.1101/2024.01.01.123456v1"),
+            "https://www.biorxiv.org/content/10.1101/2024.01.01.123456v1.full.pdf"
+        );
+        assert_eq!(
+            known_pdf_url("https://www.nber.org/papers/w31415"),
+            "https://www.nber.org/system/files/working_papers/w31415/w31415.pdf"
+        );
+        assert_eq!(
+            known_pdf_url("https://dl.acm.org/doi/abs/10.1145/123"),
+            "https://dl.acm.org/doi/pdf/10.1145/123"
+        );
+        assert_eq!(
+            known_pdf_url("https://link.springer.com/article/10.1007/s00134-024-0001-2"),
+            "https://link.springer.com/content/pdf/10.1007/s00134-024-0001-2.pdf"
+        );
+        assert_eq!(known_pdf_url("https://example.org/plain"), "");
+    }
+
+    #[test]
+    fn web_request_uses_doi_embedded_in_the_page_url() {
+        let paper = paper_from_web_request(&WebImportRequest {
+            url: "https://link.springer.com/article/10.1007/s00134-024-0001-2".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(paper.doi, "10.1007/s00134-024-0001-2");
     }
 }
