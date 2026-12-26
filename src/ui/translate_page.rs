@@ -262,6 +262,16 @@ impl TranslatePage {
                         .to_string(),
                     ));
                 }
+                if !provider.model_enabled(&self.config.model) {
+                    return Some((
+                        false,
+                        tr!(
+                            "所选模型已停用，请重新选择或到模型设置中启用",
+                            "The selected model is disabled; choose another or enable it in Settings → Models"
+                        )
+                        .to_string(),
+                    ));
+                }
                 if provider.api_key.trim().is_empty() {
                     return Some((
                         true,
@@ -348,15 +358,15 @@ impl TranslatePage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(8.5))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().faint))
                             .child(detail),
                     ),
@@ -434,22 +444,22 @@ impl TranslatePage {
                     .min_w(px(380.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("PDF TRANSLATE"),
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
+                            .text_size(theme::ui_text(24.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("划词翻译", "Selection translation")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "在 PDF 中选中文字，点击浮动工具条上的「翻译」即可查看结果。默认不选择任何服务，也不会自动调用 Agent 的当前模型。",
@@ -482,7 +492,7 @@ impl TranslatePage {
                             .child(ui::icon("refresh", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!("刷新模型", "Refresh models")),
                             ),
@@ -523,8 +533,8 @@ impl TranslatePage {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().text))
                             .child(message),
                     ),
@@ -552,7 +562,7 @@ impl TranslatePage {
                     ))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(message.clone()),
                     ),
@@ -576,7 +586,7 @@ impl TranslatePage {
             .agent
             .providers
             .iter()
-            .filter(|provider| provider.enabled)
+            .filter(|provider| provider.enabled && provider.enabled_models().next().is_some())
             .collect::<Vec<_>>();
         if enabled.is_empty() {
             providers = providers.child(
@@ -596,14 +606,14 @@ impl TranslatePage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("还没有可用的 Agent 模型", "No agent models configured")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "先在 Agent → 模型 中添加供应商和模型，再回到这里选择。",
@@ -628,7 +638,7 @@ impl TranslatePage {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TranslatePageEvent::OpenModels)))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().accent))
                                     .child(tr!("打开模型设置", "Open model settings")),
                             ),
@@ -644,14 +654,14 @@ impl TranslatePage {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(theme::ui_text(10.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
                         .child(provider.name.clone()),
                 )
                 .child(
                     div()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(provider.base_url.clone()),
@@ -673,12 +683,12 @@ impl TranslatePage {
             if provider.models.is_empty() {
                 models = models.child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("该供应商还没有模型", "This provider has no models")),
                 );
             }
-            for model in &provider.models {
+            for model in provider.enabled_models() {
                 let active = selected_here && &self.config.model == model;
                 let provider_id = provider.id.clone();
                 let model_id = model.clone();
@@ -712,7 +722,7 @@ impl TranslatePage {
                         })
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .text_color(rgb(if active {
                                     theme::colors().accent
                                 } else {
@@ -779,14 +789,14 @@ impl TranslatePage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("Google 翻译 · 免费接口", "Google Translate · free endpoint")),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "无需 API Key，适合快速翻译；请求受网络与代理设置影响。",
@@ -811,8 +821,8 @@ impl TranslatePage {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(8.))
-                            .line_height(px(12.))
+                            .text_size(theme::ui_text(8.))
+                            .line_height(theme::ui_text(12.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "切换服务只影响后续翻译；已选内容不会在应用启动或打开 PDF 时自动发送。",
@@ -834,7 +844,7 @@ impl TranslatePage {
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_service(cx)))
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(theme::colors().muted))
                                         .child(tr!("清除选择", "Clear selection")),
                                 ),
@@ -873,7 +883,7 @@ impl TranslatePage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_target(code, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -937,7 +947,7 @@ impl TranslatePage {
                 })
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(if active {
                             theme::colors().accent
                         } else {
@@ -996,8 +1006,8 @@ impl TranslatePage {
             .child(toggles)
             .child(
                 div()
-                    .text_size(px(8.))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "自定义提示词仅用于 Agent 模型。翻译结果会保留公式、引用标记与专有名词，并显示在 PDF 选区旁的弹窗中。",
@@ -1012,7 +1022,7 @@ impl TranslatePage {
             TestState::Idle => {
                 result = result.child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
                             "测试会使用当前选择发起一次真实的翻译请求。",
@@ -1029,7 +1039,7 @@ impl TranslatePage {
                         .child(ui::icon("clock", 10., theme::colors().accent))
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(tr!("正在翻译…", "Translating…")),
                         ),
@@ -1044,7 +1054,7 @@ impl TranslatePage {
                         .child(ui::icon("check", 10., theme::colors().accent))
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(format!(
                                     "{} · {}",
@@ -1058,8 +1068,8 @@ impl TranslatePage {
                         .p(px(9.))
                         .rounded(px(5.))
                         .bg(rgb(theme::colors().panel_alt))
-                        .text_size(px(10.))
-                        .line_height(px(15.))
+                        .text_size(theme::ui_text(10.))
+                        .line_height(theme::ui_text(15.))
                         .text_color(rgb(theme::colors().text))
                         .child(text.clone()),
                 );
@@ -1079,8 +1089,8 @@ impl TranslatePage {
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(9.))
-                                .line_height(px(14.))
+                                .text_size(theme::ui_text(9.))
+                                .line_height(theme::ui_text(14.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(error.clone()),
                         ),
@@ -1134,7 +1144,7 @@ impl TranslatePage {
                             .child(ui::icon("globe", 10., theme::colors().accent))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().accent))
                                     .child(tr!("测试", "Test")),

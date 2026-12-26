@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -15,9 +15,9 @@ use std::{
 };
 
 use gpui::{
-    Anchor, AnyElement, Bounds, Context, Div, ElementId, EventEmitter, Focusable, IntoElement,
-    KeyDownEvent, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    Subscription, Window, anchored, div, point, prelude::*, px, rems, rgb, rgba,
+    Anchor, AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, EventEmitter, Focusable,
+    IntoElement, KeyDownEvent, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, Task, Window, anchored, div, point, prelude::*, px, rems, rgb, rgba,
 };
 use gpui_component::{
     highlighter::HighlightTheme,
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent::{
         ChatMessage, TodoItem, TodoStatus, Usage, automation, config, llm, mcp, permissions,
-        skills, tools,
+        platform_import, skills, tools,
     },
     i18n::tr,
     theme,
@@ -74,12 +74,16 @@ enum Entry {
     User {
         id: u64,
         text: String,
+        created_at: Option<u64>,
     },
     Assistant {
         id: u64,
         reasoning: String,
         text: String,
         streaming: bool,
+        created_at: Option<u64>,
+        completed_at: Option<u64>,
+        tool_calls: usize,
     },
     Tool {
         id: u64,
@@ -111,6 +115,12 @@ impl Entry {
             | Self::Notice { id, .. } => *id,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TurnRange {
+    start: usize,
+    end: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,8 +175,11 @@ struct ProviderForm {
     editing: Option<usize>,
     name: gpui::Entity<TextInput>,
     base_url: gpui::Entity<TextInput>,
+    api_format: config::ApiFormat,
     api_key: gpui::Entity<TextInput>,
     models: Vec<String>,
+    /// Draft model switches, saved alongside the model list.
+    disabled_models: Vec<String>,
     model_input: gpui::Entity<TextInput>,
     error: Option<String>,
 }
@@ -176,6 +189,25 @@ struct ContextLimitForm {
     model: String,
     input: gpui::Entity<TextInput>,
     error: Option<String>,
+}
+
+/// Transient connectivity feedback. ZCode keeps the outcome out of the model
+/// row and shows a dismissible, auto-expiring toast instead; we mirror that so
+/// stale successes or failures never linger in the settings page.
+#[derive(Clone, Debug)]
+enum ModelFeedbackKind {
+    Pending,
+    Success,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+struct ModelFeedback {
+    id: u64,
+    provider_id: String,
+    provider: String,
+    model: String,
+    kind: ModelFeedbackKind,
 }
 
 #[derive(Clone, Debug)]
@@ -190,7 +222,9 @@ struct CompactionSpec {
     provider_name: String,
     endpoint: String,
     api_key: String,
+    api_format: config::ApiFormat,
     model: String,
+    prompt: String,
     wire_messages: Vec<serde_json::Value>,
     plan: CompactionPlan,
 }
@@ -199,7 +233,10 @@ struct RequestSpec {
     provider_name: String,
     endpoint: String,
     api_key: String,
+    api_format: config::ApiFormat,
     model: String,
+    system: String,
+    history: Vec<ChatMessage>,
     messages: Vec<serde_json::Value>,
     tools: Vec<serde_json::Value>,
     max_steps: u32,
@@ -356,11 +393,37 @@ pub struct AgentPanel {
     mcp_path_input: gpui::Entity<TextInput>,
     expanded_reasoning: HashSet<u64>,
     expanded_tools: HashSet<u64>,
+    /// Failed tool cards open automatically so their error is visible; this
+    /// records an explicit user collapse so the click still works both ways.
+    collapsed_tools: HashSet<u64>,
+    /// Completed turns keep their intermediate reasoning and tool cards folded
+    /// unless the user explicitly opens them. The running turn is always open.
+    expanded_turns: HashSet<u64>,
+    /// User entry currently being edited. Sending the composer truncates that
+    /// message and everything after it, then starts a fresh turn.
+    editing_entry: Option<u64>,
+    /// Index of the edited user message in `messages`, computed at edit time
+    /// before any compaction can change the message list.
+    editing_message_index: Option<usize>,
+    /// Live clock for the current turn's "worked for" header.
+    turn_started: Option<Instant>,
+    turn_started_at: Option<u64>,
     provider_form: Option<ProviderForm>,
     context_limit_form: Option<ContextLimitForm>,
+    /// Provider/model pairs with a connectivity probe currently in flight.
+    model_test_running: HashSet<(String, String)>,
+    /// Kept alive while probes run; a dropped Task would cancel the request.
+    model_test_tasks: HashMap<(String, String), Task<()>>,
+    /// Transient toast shown after a probe. Replaced by the next probe and
+    /// cleared automatically after the same delay ZCode uses.
+    model_feedback: Option<ModelFeedback>,
+    /// Kept alive for the feedback expiry; a dropped Task would cancel it.
+    model_feedback_task: Option<Task<()>>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
     settings_page: Option<SettingsPage>,
+    platform_import_open: bool,
+    platform_scans: Vec<platform_import::PlatformScan>,
     next_entry_id: u64,
     last_scroll: Instant,
     pending_submit: bool,
@@ -498,11 +561,23 @@ impl AgentPanel {
             mcp_path_input,
             expanded_reasoning: HashSet::new(),
             expanded_tools: HashSet::new(),
+            collapsed_tools: HashSet::new(),
+            expanded_turns: HashSet::new(),
+            editing_entry: None,
+            editing_message_index: None,
+            turn_started: None,
+            turn_started_at: None,
             provider_form: None,
             context_limit_form: None,
+            model_test_running: HashSet::new(),
+            model_test_tasks: HashMap::new(),
+            model_feedback: None,
+            model_feedback_task: None,
             settings_error: None,
             settings_notice: None,
             settings_page: None,
+            platform_import_open: false,
+            platform_scans: Vec::new(),
             next_entry_id: 1,
             last_scroll: Instant::now(),
             pending_submit: false,
@@ -680,6 +755,7 @@ impl AgentPanel {
             && let Some(provider) = self.config.provider(provider_id)
             && provider.enabled
             && provider.models.iter().any(|model| model == model_id)
+            && provider.model_enabled(model_id)
         {
             return Some((provider, model_id.clone()));
         }
@@ -1095,6 +1171,14 @@ impl AgentPanel {
         self.permission_confirm = false;
         self.permission_acknowledged = false;
         self.entries.clear();
+        self.expanded_reasoning.clear();
+        self.expanded_tools.clear();
+        self.collapsed_tools.clear();
+        self.expanded_turns.clear();
+        self.editing_entry = None;
+        self.editing_message_index = None;
+        self.turn_started = None;
+        self.turn_started_at = None;
         self.todos.clear();
         self.todo_entry = None;
         self.usage = Usage::default();
@@ -1109,6 +1193,7 @@ impl AgentPanel {
         };
         self.expanded_reasoning.clear();
         self.expanded_tools.clear();
+        self.collapsed_tools.clear();
         cx.notify();
     }
 
@@ -1193,6 +1278,12 @@ impl AgentPanel {
         self.pending_conversation_title = None;
         self.expanded_reasoning.clear();
         self.expanded_tools.clear();
+        self.collapsed_tools.clear();
+        self.expanded_turns.clear();
+        self.editing_entry = None;
+        self.editing_message_index = None;
+        self.turn_started = None;
+        self.turn_started_at = None;
     }
 
     fn rebuild_transcript(&mut self) {
@@ -1202,10 +1293,15 @@ impl AgentPanel {
             .iter()
             .filter(|message| message.role == "tool")
             .filter_map(|message| {
-                message
-                    .tool_call_id
-                    .clone()
-                    .map(|id| (id, message.content.clone()))
+                message.tool_call_id.clone().map(|id| {
+                    (
+                        id,
+                        (
+                            message.content.clone(),
+                            message.duration_ms.unwrap_or_default() as u128,
+                        ),
+                    )
+                })
             })
             .collect::<std::collections::HashMap<_, _>>();
         for message in self.messages.clone() {
@@ -1215,6 +1311,7 @@ impl AgentPanel {
                     self.entries.push(Entry::User {
                         id,
                         text: message.content,
+                        created_at: message.created_at,
                     });
                 }
                 "assistant" => {
@@ -1225,19 +1322,32 @@ impl AgentPanel {
                             reasoning: String::new(),
                             text: message.content,
                             streaming: false,
+                            created_at: message.created_at,
+                            completed_at: message.completed_at,
+                            tool_calls: message.tool_calls.len(),
                         });
                     }
                     for call in message.tool_calls {
                         let id = self.next_id();
-                        let result = tool_results.get(&call.id).cloned().unwrap_or_default();
+                        let (result, duration_ms) =
+                            tool_results.get(&call.id).cloned().unwrap_or_default();
+                        let status = if serde_json::from_str::<serde_json::Value>(&result)
+                            .ok()
+                            .and_then(|value| value.get("ok").and_then(|ok| ok.as_bool()))
+                            == Some(false)
+                        {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Ok
+                        };
                         self.entries.push(Entry::Tool {
                             id,
                             summary: tools::argument_preview(&call.name, &call.arguments),
                             name: call.name,
                             arguments: call.arguments,
-                            status: ToolStatus::Ok,
+                            status,
                             result,
-                            duration_ms: 0,
+                            duration_ms,
                         });
                     }
                 }
@@ -1265,7 +1375,7 @@ impl AgentPanel {
                 div()
                     .px(px(9.))
                     .py(px(14.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!("还没有保存的对话", "No saved chats yet")),
             );
@@ -1299,14 +1409,14 @@ impl AgentPanel {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ui_text(10.5))
                                         .text_color(rgb(theme::colors().text))
                                         .child(conversation.title),
                                 )
                                 .child(
                                     div()
                                         .mt(px(2.))
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().faint))
                                         .child(format!(
@@ -1416,8 +1526,8 @@ impl AgentPanel {
         }
         if self.effective_route().is_none() {
             let message = tr!(
-                "尚未配置供应商和模型。请先在设置页添加，或从 ZCode 导入。",
-                "No provider/model configured. Add one in Settings or import from ZCode."
+                "尚未配置供应商和模型。请先在设置页添加，或从其他 Agent 平台导入。",
+                "No provider/model configured. Add one in Settings or import from another agent app."
             )
             .to_string();
             self.error = Some(message.clone());
@@ -1434,23 +1544,76 @@ impl AgentPanel {
         self.slash_menu = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        if let (Some(entry_id), Some(message_index)) =
+            (self.editing_entry.take(), self.editing_message_index.take())
+        {
+            self.discard_tail_for_edit(entry_id, message_index);
+        }
+        let now = now_secs();
         let id = self.next_id();
         self.entries.push(Entry::User {
             id,
             text: text.clone(),
+            created_at: Some(now),
         });
-        self.messages.push(ChatMessage::user(text));
+        let mut user_message = ChatMessage::user(text);
+        user_message.created_at = Some(now);
+        self.messages.push(user_message);
         self.persist_conversation();
         self.error = None;
         self.todos.clear();
         self.todo_entry = None;
         self.running = true;
         self.steps = 0;
+        self.turn_started = Some(Instant::now());
+        self.turn_started_at = Some(now);
         self.stop.store(false, Ordering::Relaxed);
         self.status = tr!("正在连接模型…", "Connecting to model…").to_string();
         self.scroll_to_bottom();
+        self.start_turn_ticker(cx);
         self.start_loop(cx);
         cx.notify();
+    }
+
+    /// Drop the edited user message and everything after it before resending.
+    /// The destructive part happens only after the user explicitly submits the
+    /// edited composer text.
+    fn discard_tail_for_edit(&mut self, entry_id: u64, message_index: usize) {
+        if let Some(position) = self.entries.iter().position(|entry| entry.id() == entry_id) {
+            self.entries.truncate(position);
+        }
+        if message_index <= self.messages.len() {
+            self.messages.truncate(message_index);
+        }
+        self.todos.clear();
+        self.todo_entry = None;
+        self.usage = Usage::default();
+        self.context_tokens = estimate_messages_tokens(&self.messages);
+        self.compaction_cooldown = 0;
+        self.error = None;
+        self.pending_conversation_title = None;
+    }
+
+    fn start_turn_ticker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_running = this
+                    .update(cx, |this, cx| {
+                        if this.running {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1470,12 +1633,13 @@ impl AgentPanel {
 
     fn begin_compaction(&mut self, cx: &mut Context<Self>) -> Option<CompactionSpec> {
         let plan = plan_compaction(&self.messages)?;
-        let (provider_name, endpoint, api_key, model) = {
+        let (provider_name, endpoint, api_key, api_format, model) = {
             let (provider, model) = self.effective_route()?;
             (
                 provider.name.clone(),
                 provider.endpoint(),
                 provider.api_key.clone(),
+                provider.api_format,
                 model,
             )
         };
@@ -1498,7 +1662,9 @@ impl AgentPanel {
             provider_name,
             endpoint,
             api_key,
+            api_format,
             model,
+            prompt: prompt.clone(),
             wire_messages: vec![serde_json::json!({
                 "role": "user",
                 "content": prompt,
@@ -1590,7 +1756,10 @@ impl AgentPanel {
             provider_name: provider.name.clone(),
             endpoint: provider.endpoint(),
             api_key: provider.api_key.clone(),
+            api_format: provider.api_format,
             model,
+            system,
+            history,
             messages,
             tools: if self.automation_run.is_some() {
                 tools::specs_for_automation_run(&self.loaded_tool_groups)
@@ -1708,22 +1877,40 @@ impl AgentPanel {
                     let provider_name = compact.provider_name.clone();
                     let endpoint = compact.endpoint.clone();
                     let api_key = compact.api_key.clone();
+                    let api_format = compact.api_format;
                     let model = compact.model.clone();
+                    let prompt = compact.prompt.clone();
                     let wire_messages = compact.wire_messages.clone();
                     let worker_cancel = cancel.clone();
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
-                            llm::stream_chat(
-                                &provider_name,
-                                &endpoint,
-                                &api_key,
-                                &model,
-                                &wire_messages,
-                                &[],
-                                &worker_cancel,
-                                |_| {},
-                            )
+                            match api_format {
+                                config::ApiFormat::Openai => llm::stream_chat(
+                                    &provider_name,
+                                    &endpoint,
+                                    &api_key,
+                                    &model,
+                                    &wire_messages,
+                                    &[],
+                                    &worker_cancel,
+                                    |_| {},
+                                ),
+                                config::ApiFormat::Anthropic => {
+                                    let history = vec![ChatMessage::user(prompt)];
+                                    llm::stream_chat_anthropic(
+                                        &provider_name,
+                                        &endpoint,
+                                        &api_key,
+                                        &model,
+                                        "",
+                                        &history,
+                                        &[],
+                                        &worker_cancel,
+                                        |_| {},
+                                    )
+                                }
+                            }
                         })
                         .await;
                     if cancel.load(Ordering::Relaxed) {
@@ -1731,6 +1918,7 @@ impl AgentPanel {
                             if generation != this.generation {
                                 return;
                             }
+                            this.finish_turn();
                             this.running = false;
                             this.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
                             this.status = tr!("已停止", "Stopped").to_string();
@@ -1835,7 +2023,10 @@ impl AgentPanel {
                     let provider_name = spec.provider_name.clone();
                     let endpoint = spec.endpoint.clone();
                     let api_key = spec.api_key.clone();
+                    let api_format = spec.api_format;
                     let model = spec.model.clone();
+                    let system = spec.system.clone();
+                    let history = spec.history.clone();
                     let messages = spec.messages.clone();
                     let tool_specs = spec.tools.clone();
                     let worker_cancel = cancel.clone();
@@ -1852,18 +2043,33 @@ impl AgentPanel {
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
-                            llm::stream_chat(
-                                &provider_name,
-                                &endpoint,
-                                &api_key,
-                                &model,
-                                &messages,
-                                &tool_specs,
-                                &worker_cancel,
-                                move |event| {
-                                    let _ = tx.send_blocking(event);
-                                },
-                            )
+                            match api_format {
+                                config::ApiFormat::Openai => llm::stream_chat(
+                                    &provider_name,
+                                    &endpoint,
+                                    &api_key,
+                                    &model,
+                                    &messages,
+                                    &tool_specs,
+                                    &worker_cancel,
+                                    move |event| {
+                                        let _ = tx.send_blocking(event);
+                                    },
+                                ),
+                                config::ApiFormat::Anthropic => llm::stream_chat_anthropic(
+                                    &provider_name,
+                                    &endpoint,
+                                    &api_key,
+                                    &model,
+                                    &system,
+                                    &history,
+                                    &tool_specs,
+                                    &worker_cancel,
+                                    move |event| {
+                                        let _ = tx.send_blocking(event);
+                                    },
+                                ),
+                            }
                         })
                         .await;
                     let _ = drain.await;
@@ -1919,6 +2125,7 @@ impl AgentPanel {
                                     tr!("已停止本轮任务。", "This turn was stopped."),
                                     false,
                                 );
+                                this.finish_turn();
                                 this.running = false;
                                 this.finish_automation_run(
                                     automation::RunOutcome::Stopped,
@@ -1936,18 +2143,20 @@ impl AgentPanel {
                 };
 
                 let tool_calls = result.tool_calls.clone();
+                let completed_at = now_secs();
                 let _ = this.update(cx, |this, cx| {
                     if generation != this.generation {
                         return;
                     }
                     this.usage.add(result.usage);
                     if let Some(index) = assistant_index {
-                        this.apply_assistant_result(index, &result);
+                        this.apply_assistant_result(index, &result, completed_at);
                     }
-                    this.messages.push(ChatMessage::assistant(
-                        result.content.clone(),
-                        tool_calls.clone(),
-                    ));
+                    let mut assistant_message =
+                        ChatMessage::assistant(result.content.clone(), tool_calls.clone());
+                    assistant_message.created_at = this.turn_started_at;
+                    assistant_message.completed_at = Some(completed_at);
+                    this.messages.push(assistant_message);
                     this.persist_conversation();
                     this.context_tokens = if result.usage.prompt_tokens > 0 {
                         result.usage.prompt_tokens + result.usage.completion_tokens
@@ -1971,6 +2180,7 @@ impl AgentPanel {
                         if generation != this.generation {
                             return;
                         }
+                        this.finish_turn();
                         this.running = false;
                         this.finish_automation_run(automation::RunOutcome::Succeeded, None, cx);
                         this.status = tr!("完成", "Done").to_string();
@@ -2097,7 +2307,9 @@ impl AgentPanel {
                                 *duration = duration_ms;
                             }
                         }
-                        this.messages.push(ChatMessage::tool(call_id, content));
+                        let mut tool_message = ChatMessage::tool(call_id, content);
+                        tool_message.duration_ms = Some(duration_ms as u64);
+                        this.messages.push(tool_message);
                         this.persist_conversation();
                         if let Some(todos) = todos {
                             this.todos = todos;
@@ -2125,6 +2337,7 @@ impl AgentPanel {
                             return;
                         }
                         this.push_notice(tr!("已停止本轮任务。", "This turn was stopped."), false);
+                        this.finish_turn();
                         this.running = false;
                         this.finish_automation_run(automation::RunOutcome::Stopped, None, cx);
                         this.status = tr!("已停止", "Stopped").to_string();
@@ -2151,6 +2364,9 @@ impl AgentPanel {
             reasoning: String::new(),
             text: String::new(),
             streaming: true,
+            created_at: self.turn_started_at.or_else(|| Some(now_secs())),
+            completed_at: None,
+            tool_calls: 0,
         });
     }
 
@@ -2159,19 +2375,61 @@ impl AgentPanel {
             reasoning,
             text,
             streaming,
+            completed_at,
+            tool_calls,
             ..
         }) = self.entries.get_mut(index)
         {
             reasoning.clear();
             text.clear();
             *streaming = true;
+            *completed_at = None;
+            *tool_calls = 0;
         }
     }
 
     fn finish_assistant_entry(&mut self, index: usize) {
-        if let Some(Entry::Assistant { streaming, .. }) = self.entries.get_mut(index) {
+        if let Some(Entry::Assistant {
+            streaming,
+            completed_at,
+            ..
+        }) = self.entries.get_mut(index)
+        {
             *streaming = false;
+            if completed_at.is_none() {
+                *completed_at = Some(now_secs());
+            }
         }
+    }
+
+    /// Close the live clock and stamp the last assistant step with the turn's
+    /// real end time. Tool execution after the final model response is part of
+    /// the turn, so this can be later than the response's own completion.
+    fn finish_turn(&mut self) {
+        let now = now_secs();
+        if let Some(Entry::Assistant {
+            streaming,
+            completed_at,
+            ..
+        }) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| matches!(entry, Entry::Assistant { .. }))
+        {
+            *streaming = false;
+            *completed_at = Some(now);
+        }
+        if let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == "assistant")
+        {
+            self.messages[index].completed_at = Some(now);
+        }
+        self.turn_started = None;
+        self.turn_started_at = None;
+        self.persist_conversation();
     }
 
     fn apply_stream_event(
@@ -2202,11 +2460,18 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn apply_assistant_result(&mut self, index: usize, result: &llm::ChatResult) {
+    fn apply_assistant_result(
+        &mut self,
+        index: usize,
+        result: &llm::ChatResult,
+        completed_at: u64,
+    ) {
         if let Some(Entry::Assistant {
             reasoning,
             text,
             streaming,
+            completed_at: entry_completed_at,
+            tool_calls,
             ..
         }) = self.entries.get_mut(index)
         {
@@ -2217,16 +2482,19 @@ impl AgentPanel {
                 *text = result.content.clone();
             }
             *streaming = false;
+            *entry_completed_at = Some(completed_at);
+            *tool_calls = result.tool_calls.len();
         }
     }
 
     fn finish_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         self.push_notice(message.clone(), true);
+        self.finish_turn();
         self.running = false;
-        self.finish_automation_run(automation::RunOutcome::Failed, Some(message.clone()), cx);
+        self.finish_automation_run(automation::RunOutcome::Failed, Some(message), cx);
         self.status = tr!("出错", "Error").to_string();
-        self.error = Some(message);
+        self.error = None;
         cx.notify();
     }
 
@@ -2255,12 +2523,14 @@ impl AgentPanel {
         self.context_limit_form = None;
         self.settings_error = None;
         let provider = index.and_then(|index| self.config.providers.get(index));
-        let (name, base_url, models) = provider
+        let (name, base_url, api_format, models, disabled_models) = provider
             .map(|provider| {
                 (
                     provider.name.clone(),
                     provider.base_url.clone(),
+                    provider.api_format,
                     provider.models.clone(),
+                    provider.disabled_models.clone(),
                 )
             })
             .unwrap_or_default();
@@ -2293,8 +2563,10 @@ impl AgentPanel {
             editing: index,
             name: name_input,
             base_url: base_input,
+            api_format,
             api_key: key_input,
             models,
+            disabled_models,
             model_input: models_input,
             error: None,
         });
@@ -2308,8 +2580,13 @@ impl AgentPanel {
         let editing = form.editing;
         let name = form.name.read(cx).content().trim().to_string();
         let base_url = form.base_url.read(cx).content().trim().to_string();
+        let api_format = form.api_format;
         let api_key = form.api_key.read(cx).content().trim().to_string();
         let models = config::normalize_model_ids(form.models.iter().cloned());
+        let disabled_models = config::normalize_model_ids(form.disabled_models.iter().cloned())
+            .into_iter()
+            .filter(|model| models.contains(model))
+            .collect::<Vec<_>>();
         if name.is_empty() {
             self.set_form_error(tr!("请填写供应商名称", "Provider name is required"), cx);
             return;
@@ -2335,14 +2612,13 @@ impl AgentPanel {
             if let Some(provider) = self.config.providers.get_mut(index) {
                 provider.name = name;
                 provider.base_url = base_url.trim_end_matches('/').to_string();
+                provider.api_format = api_format;
                 if !api_key.is_empty() {
                     provider.api_key = api_key;
                 }
                 provider.models = models;
-                provider
-                    .context_limits
-                    .retain(|model, _| provider.models.contains(model));
-                provider.enabled = true;
+                provider.disabled_models = disabled_models;
+                provider.prune_model_state();
             }
         } else {
             let id = self.config.new_provider_id(&name);
@@ -2350,8 +2626,10 @@ impl AgentPanel {
                 id,
                 name,
                 base_url: base_url.trim_end_matches('/').to_string(),
+                api_format,
                 api_key,
                 models,
+                disabled_models,
                 context_limits: Default::default(),
                 enabled: true,
             });
@@ -2360,6 +2638,7 @@ impl AgentPanel {
         match config::save_agent(&self.config) {
             Ok(()) => {
                 self.provider_form = None;
+                self.prune_model_tests();
                 self.settings_error = None;
                 self.settings_notice = Some(tr!("供应商已保存", "Provider saved").to_string());
                 self.status = tr!("就绪", "Ready").to_string();
@@ -2399,7 +2678,34 @@ impl AgentPanel {
     fn remove_provider_model(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.provider_form {
             if index < form.models.len() {
-                form.models.remove(index);
+                let model = form.models.remove(index);
+                form.disabled_models.retain(|current| current != &model);
+                form.error = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_provider_form_api_format(&mut self, format: config::ApiFormat, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            form.api_format = format;
+            form.error = None;
+        }
+        cx.notify();
+    }
+
+    fn toggle_provider_form_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.provider_form {
+            if let Some(model) = form.models.get(index).cloned() {
+                if let Some(position) = form
+                    .disabled_models
+                    .iter()
+                    .position(|current| current == &model)
+                {
+                    form.disabled_models.remove(position);
+                } else {
+                    form.disabled_models.push(model);
+                }
                 form.error = None;
             }
         }
@@ -2436,6 +2742,18 @@ impl AgentPanel {
         {
             self.context_limit_form = None;
         }
+        self.model_test_running
+            .retain(|(provider_id, _)| provider_id != &id);
+        self.model_test_tasks
+            .retain(|(provider_id, _), _| provider_id != &id);
+        if self
+            .model_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.provider_id == id)
+        {
+            self.model_feedback = None;
+            self.model_feedback_task = None;
+        }
         if let Err(error) = config::save_agent(&self.config) {
             self.settings_error = Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
         } else {
@@ -2444,33 +2762,92 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn import_zcode(&mut self, cx: &mut Context<Self>) {
-        match config::import_zcode_into(&mut self.config) {
-            Ok(count) => match config::save_agent(&self.config) {
-                Ok(()) => {
-                    self.settings_notice = Some(if count == 0 {
-                        tr!(
-                            "没有找到可导入的 OpenAI 兼容供应商",
-                            "No OpenAI-compatible providers found"
-                        )
-                        .to_string()
-                    } else {
-                        format!(
-                            "{} {count} {}",
-                            tr!("已从 ZCode 导入", "Imported"),
-                            tr!("个供应商", "providers from ZCode")
-                        )
-                    });
-                    self.settings_error = None;
-                    self.status = tr!("就绪", "Ready").to_string();
-                }
-                Err(error) => {
-                    self.settings_error =
-                        Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
-                }
-            },
-            Err(error) => self.settings_error = Some(error),
+    fn toggle_platform_import(&mut self, cx: &mut Context<Self>) {
+        self.platform_import_open = !self.platform_import_open;
+        if self.platform_import_open {
+            self.platform_scans = platform_import::scan_all();
+            self.settings_error = None;
         }
+        cx.notify();
+    }
+
+    fn import_platform(&mut self, platform: platform_import::Platform, cx: &mut Context<Self>) {
+        let scan = platform_import::scan(platform);
+        self.import_platform_scans(vec![scan], cx);
+    }
+
+    fn import_all_platforms(&mut self, cx: &mut Context<Self>) {
+        self.import_platform_scans(platform_import::scan_all(), cx);
+    }
+
+    fn import_platform_scans(
+        &mut self,
+        scans: Vec<platform_import::PlatformScan>,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.config.clone();
+        let mut added = 0;
+        let mut updated = 0;
+        let mut notes = Vec::new();
+        let mut errors = Vec::new();
+        let mut platforms = 0;
+        for scan in &scans {
+            if let Some(error) = &scan.error {
+                errors.push(error.clone());
+            }
+            if scan.providers.is_empty() {
+                continue;
+            }
+            let report = platform_import::import_scan_into(&mut self.config, scan);
+            if report.total() > 0 {
+                platforms += 1;
+            }
+            added += report.added;
+            updated += report.updated;
+            notes.extend(report.notes);
+        }
+        if added + updated == 0 {
+            self.platform_scans = scans;
+            self.settings_notice = None;
+            self.settings_error = Some(if errors.is_empty() {
+                tr!(
+                    "没有找到可导入的供应商配置",
+                    "No importable provider configuration found"
+                )
+                .to_string()
+            } else {
+                errors.join("；")
+            });
+            cx.notify();
+            return;
+        }
+        if !self.persist_agent_settings() {
+            self.config = previous;
+            cx.notify();
+            return;
+        }
+        self.prune_model_tests();
+        self.refresh_route_status();
+        self.platform_scans = platform_import::scan_all();
+        let mut message = format!(
+            "{} {} {}（{} {}，{} {}）",
+            tr!("已从", "Imported"),
+            platforms,
+            tr!("个平台导入", "platform(s)"),
+            tr!("新增", "new"),
+            added,
+            tr!("更新", "updated"),
+            updated
+        );
+        if !notes.is_empty() {
+            message.push_str(&format!("；{} {}", notes.len(), tr!("条提示", "note(s)")));
+        }
+        self.settings_notice = Some(message);
+        self.settings_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        };
         cx.notify();
     }
 
@@ -2613,6 +2990,208 @@ impl AgentPanel {
     }
 
     // -----------------------------------------------------------------------
+    // Provider state changes
+
+    fn refresh_route_status(&mut self) {
+        self.status = if self.config.active_route().is_some() {
+            tr!("就绪", "Ready").to_string()
+        } else {
+            tr!("尚未配置模型", "No model configured").to_string()
+        };
+    }
+
+    /// Drop in-flight probes and feedback that no longer belong to a provider
+    /// or model.
+    fn prune_model_tests(&mut self) {
+        let valid: Vec<(String, String)> = self
+            .config
+            .providers
+            .iter()
+            .flat_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .map(move |model| (provider.id.clone(), model.clone()))
+            })
+            .collect();
+        self.model_test_running.retain(|key| valid.contains(key));
+        self.model_test_tasks.retain(|key, _| valid.contains(key));
+        if self.model_feedback.as_ref().is_some_and(|feedback| {
+            !valid.contains(&(feedback.provider_id.clone(), feedback.model.clone()))
+        }) {
+            self.model_feedback = None;
+            self.model_feedback_task = None;
+        }
+    }
+
+    fn set_provider_enabled(&mut self, provider_id: &str, enabled: bool, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .config
+            .providers
+            .iter()
+            .position(|provider| provider.id == provider_id)
+        else {
+            return;
+        };
+        if self.config.providers[index].enabled == enabled {
+            return;
+        }
+        let name = self.config.providers[index].name.clone();
+        self.config.providers[index].enabled = enabled;
+        self.config.ensure_active();
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.settings_error = None;
+                self.settings_notice = Some(if enabled {
+                    format!("{} {name}", tr!("已启用供应商", "Provider enabled"))
+                } else {
+                    format!("{} {name}", tr!("已停用供应商", "Provider disabled"))
+                });
+                self.refresh_route_status();
+            }
+            Err(error) => {
+                self.config.providers[index].enabled = !enabled;
+                self.config.ensure_active();
+                self.settings_error =
+                    Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_model_enabled(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .config
+            .providers
+            .iter()
+            .position(|provider| provider.id == provider_id)
+        else {
+            return;
+        };
+        if self.config.providers[index].model_enabled(model) == enabled {
+            return;
+        }
+        self.config.providers[index].set_model_enabled(model, enabled);
+        self.config.ensure_active();
+        match config::save_agent(&self.config) {
+            Ok(()) => {
+                self.settings_error = None;
+                self.settings_notice = Some(if enabled {
+                    format!("{} {model}", tr!("已启用模型", "Model enabled"))
+                } else {
+                    format!("{} {model}", tr!("已停用模型", "Model disabled"))
+                });
+                self.refresh_route_status();
+            }
+            Err(error) => {
+                self.config.providers[index].set_model_enabled(model, !enabled);
+                self.config.ensure_active();
+                self.settings_error =
+                    Some(format!("{}: {error:#}", tr!("保存失败", "Save failed")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn test_model_connection(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
+        let key = (provider_id.to_string(), model.to_string());
+        if self.model_test_running.contains(&key) {
+            return;
+        }
+        let Some(provider) = self.config.provider(provider_id) else {
+            return;
+        };
+        if !provider.enabled || !provider.models.iter().any(|candidate| candidate == model) {
+            return;
+        }
+        let (provider_name, endpoint, api_key, api_format) = (
+            provider.name.clone(),
+            provider.endpoint(),
+            provider.api_key.clone(),
+            provider.api_format,
+        );
+        let model_id = model.to_string();
+        let feedback_provider_id = provider_id.to_string();
+        let feedback_id = self.next_id();
+        self.model_test_running.insert(key.clone());
+        self.model_feedback = Some(ModelFeedback {
+            id: feedback_id,
+            provider_id: feedback_provider_id.clone(),
+            provider: provider_name.clone(),
+            model: model_id.clone(),
+            kind: ModelFeedbackKind::Pending,
+        });
+        // Drop the previous expiry so an older toast cannot clear this one.
+        self.model_feedback_task = None;
+        self.settings_error = None;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let request_provider = provider_name.clone();
+            let request_model = model_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match api_format {
+                        config::ApiFormat::Openai => llm::test_connection(
+                            &request_provider,
+                            &endpoint,
+                            &api_key,
+                            &request_model,
+                        ),
+                        config::ApiFormat::Anthropic => llm::test_connection_anthropic(
+                            &request_provider,
+                            &endpoint,
+                            &api_key,
+                            &request_model,
+                        ),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.model_test_running.remove(&key);
+                let (kind, duration) = match result {
+                    // ZCode does not surface the round-trip latency: the row
+                    // returns to its normal state and the result expires.
+                    Ok(_) => (ModelFeedbackKind::Success, 3_500),
+                    Err(error) => (ModelFeedbackKind::Failed(format!("{error:#}")), 8_000),
+                };
+                this.model_feedback = Some(ModelFeedback {
+                    id: feedback_id,
+                    provider_id: feedback_provider_id,
+                    provider: provider_name,
+                    model: model_id,
+                    kind,
+                });
+                let timer = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(duration))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .model_feedback
+                            .as_ref()
+                            .is_some_and(|feedback| feedback.id == feedback_id)
+                        {
+                            this.model_feedback = None;
+                            cx.notify();
+                        }
+                    });
+                });
+                this.model_feedback_task = Some(timer);
+                cx.notify();
+            });
+        });
+        self.model_test_tasks
+            .insert((provider_id.to_string(), model.to_string()), task);
+    }
+
+    // -----------------------------------------------------------------------
     // Sidebar rendering
 
     fn provider_label(&self) -> String {
@@ -2634,7 +3213,7 @@ impl AgentPanel {
             .border_color(rgb(theme::colors().border))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(theme::ui_text(11.5))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(tr!("Agent", "Agent")),
@@ -2757,7 +3336,7 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(theme::ui_text(13.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(tr!("整理你的文献库", "Curate your library")),
@@ -2765,8 +3344,8 @@ impl AgentPanel {
             .child(
                 div()
                     .max_w(px(300.))
-                    .text_size(px(10.))
-                    .line_height(px(16.))
+                    .text_size(theme::ui_text(10.))
+                    .line_height(theme::ui_text(16.))
                     .text_color(rgb(theme::colors().muted))
                     .text_center()
                     .child(tr!(
@@ -2794,7 +3373,7 @@ impl AgentPanel {
                     .child(ui::icon("settings", 12., theme::colors().bg))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().bg))
                             .child(tr!("配置模型", "Configure models")),
@@ -2826,8 +3405,8 @@ impl AgentPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().text))
                             .child(title),
                     ),
@@ -2836,33 +3415,345 @@ impl AgentPanel {
         block
     }
 
-    fn render_entry(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_user_entry(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Entry::User { id, text, .. } = &self.entries[index] else {
+            return div().into_any_element();
+        };
+        let entry_id = *id;
+        let editing = self.editing_entry == Some(entry_id);
+        let copy_text = text.clone();
+        let edit_text = text.clone();
+        let mut bubble = div()
+            .max_w(px(310.))
+            .min_w(px(0.))
+            .px(px(11.))
+            .py(px(8.))
+            .rounded(px(11.))
+            .bg(rgb(theme::colors().selection))
+            .border_1()
+            .border_color(rgb(if editing {
+                theme::colors().accent
+            } else {
+                theme::colors().selection_hover
+            }))
+            .text_size(theme::ui_text(11.))
+            .line_height(theme::ui_text(17.))
+            .text_color(rgb(theme::colors().text_strong))
+            .overflow_hidden()
+            .child(wrap_long_lines(text, 44));
+        if editing {
+            bubble = bubble.opacity(0.82);
+        }
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pr(px(2.))
+            .child(copy_icon_button(
+                format!("agent-copy-user-{entry_id}"),
+                copy_text,
+                tr!("复制", "Copy"),
+                cx,
+            ));
+        if !self.running {
+            actions = actions.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("agent-edit-user-{entry_id}").into(),
+                    ))
+                    .size(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("编辑并重新发送", "Edit and resend")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_user_edit(entry_id, edit_text.clone(), window, cx);
+                    }))
+                    .child(ui::icon("pencil", 10., theme::colors().faint)),
+            );
+        }
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .child(bubble)
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn assistant_actions(
+        &self,
+        id: u64,
+        text: &str,
+        completed_at: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .pt(px(2.));
+        if let Some(time) = format_completion_time(completed_at) {
+            row = row.child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format!("{} {}", tr!("完成于", "Completed"), time)),
+            );
+        }
+        row.child(copy_icon_button(
+            format!("agent-copy-assistant-{id}"),
+            text.to_string(),
+            tr!("复制", "Copy"),
+            cx,
+        ))
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_entry = None;
+        self.editing_message_index = None;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn begin_user_edit(
+        &mut self,
+        entry_id: u64,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running {
+            return;
+        }
+        let message_index = self
+            .entries
+            .iter()
+            .take_while(|entry| entry.id() != entry_id)
+            .filter(|entry| matches!(entry, Entry::User { .. }))
+            .count();
+        self.editing_entry = Some(entry_id);
+        self.editing_message_index = Some(message_index);
+        self.input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            let end = input.value().len();
+            input.set_selected_range(end..end, cx);
+        });
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn turn_ranges(&self) -> Vec<TurnRange> {
+        let starts = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| matches!(entry, Entry::User { .. }).then_some(index))
+            .collect::<Vec<_>>();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(position, start)| TurnRange {
+                start: *start,
+                end: starts
+                    .get(position + 1)
+                    .copied()
+                    .unwrap_or(self.entries.len()),
+            })
+            .collect()
+    }
+
+    fn last_user_index(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
+    }
+
+    fn turn_duration_ms(&self, turn: TurnRange, running: bool) -> Option<u128> {
+        if running {
+            return self
+                .turn_started
+                .map(|started| started.elapsed().as_millis());
+        }
+        let Entry::User {
+            created_at: Some(started),
+            ..
+        } = &self.entries[turn.start]
+        else {
+            return None;
+        };
+        let completed = self.entries[turn.start + 1..turn.end]
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::Assistant { completed_at, .. } => *completed_at,
+                _ => None,
+            })?;
+        Some((completed.saturating_sub(*started) as u128) * 1_000)
+    }
+
+    fn final_assistant_index(&self, turn: TurnRange) -> Option<usize> {
+        let mut last_text = None;
+        let mut last_final = None;
+        for index in turn.start + 1..turn.end {
+            if let Entry::Assistant {
+                text, tool_calls, ..
+            } = &self.entries[index]
+                && !text.trim().is_empty()
+            {
+                last_text = Some(index);
+                if *tool_calls == 0 {
+                    last_final = Some(index);
+                }
+            }
+        }
+        last_final.or(last_text)
+    }
+
+    /// One user turn, modelled after ZCode's `ConversationSegment`:
+    /// `workStatus` becomes the "worked for" header, intermediate reasoning
+    /// and tool rows are the collapsible `assistantHistory`, and the final
+    /// assistant text stays outside that fold. User rows keep copy/edit; the
+    /// assistant row keeps copy and completion time.
+    fn render_turn(&self, turn: TurnRange, cx: &mut Context<Self>) -> Div {
+        let user_id = self.entries[turn.start].id();
+        let running = self.running && self.last_user_index() == Some(turn.start);
+        let final_assistant = self.final_assistant_index(turn);
+        let has_work = (turn.start + 1..turn.end).any(|index| match &self.entries[index] {
+            Entry::Tool { .. } | Entry::Todos { .. } => true,
+            Entry::Assistant {
+                reasoning, text, ..
+            } => {
+                Some(index) != final_assistant
+                    && (!reasoning.trim().is_empty() || !text.trim().is_empty())
+            }
+            _ => false,
+        });
+        // ZCode keeps the running turn, interrupted/failed turns, and turns
+        // that contain only work (no final answer) expanded. A completed turn
+        // with an answer starts folded.
+        let force_open = (turn.start + 1..turn.end)
+            .any(|index| matches!(self.entries[index], Entry::Notice { .. }));
+        let default_open = final_assistant.is_none() && has_work;
+        let expanded =
+            running || force_open || default_open || self.expanded_turns.contains(&user_id);
+        let can_toggle = !running && !force_open && !default_open;
+        let duration = self.turn_duration_ms(turn, running);
+        let mut container = div().w_full().min_w(px(0.)).flex().flex_col().gap_2();
+        container = container.child(self.render_entry(turn.start, false, cx));
+
+        let label = if running {
+            match duration {
+                Some(duration) => format!(
+                    "{} {}",
+                    tr!("工作中", "Working for"),
+                    format_work_duration(duration)
+                ),
+                None => tr!("工作中", "Working").to_string(),
+            }
+        } else if let Some(duration) = duration {
+            format!(
+                "{} {}",
+                tr!("已工作", "Worked for"),
+                format_work_duration(duration)
+            )
+        } else {
+            tr!("本轮对话", "This turn").to_string()
+        };
+        let mut header = div()
+            .id(ElementId::Name(format!("agent-turn-head-{user_id}").into()))
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .pb(px(5.))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border_soft));
+        if running {
+            header = header
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(theme::colors().accent)),
+                )
+                .child(
+                    div()
+                        .text_size(theme::ui_text(9.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().accent))
+                        .child(label),
+                );
+        } else {
+            if can_toggle {
+                header = header
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.78))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_turns.insert(user_id) {
+                            this.expanded_turns.remove(&user_id);
+                        }
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        9.,
+                        theme::colors().faint,
+                    ));
+            }
+            header = header.child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(theme::ui_text(9.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(label),
+            );
+        }
+        container = container.child(header);
+
+        for index in turn.start + 1..turn.end {
+            let is_final = Some(index) == final_assistant;
+            let show = expanded || is_final || matches!(self.entries[index], Entry::Notice { .. });
+            if show {
+                container = container.child(self.render_entry(index, is_final, cx));
+            }
+        }
+        container
+    }
+
+    fn render_entry(
+        &self,
+        index: usize,
+        final_assistant: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entry = &self.entries[index];
         let id = entry.id();
         match entry {
-            Entry::User { text, .. } => div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(px(310.))
-                        .px(px(11.))
-                        .py(px(8.))
-                        .rounded(px(11.))
-                        .bg(rgb(theme::colors().selection))
-                        .border_1()
-                        .border_color(rgb(theme::colors().selection_hover))
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .text_color(rgb(theme::colors().text_strong))
-                        .child(text.clone()),
-                )
-                .into_any_element(),
+            Entry::User { .. } => self.render_user_entry(index, cx),
             Entry::Assistant {
                 reasoning,
                 text,
                 streaming,
+                completed_at,
                 ..
             } => {
                 if reasoning.is_empty() && text.is_empty() && !*streaming {
@@ -2908,7 +3799,7 @@ impl AgentPanel {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(if *streaming {
@@ -2923,7 +3814,7 @@ impl AgentPanel {
                                         .flex_1()
                                         .min_w(px(0.))
                                         .truncate()
-                                        .text_size(px(9.))
+                                        .text_size(theme::ui_text(9.))
                                         .text_color(rgb(theme::colors().faint))
                                         .child(preview),
                                 )
@@ -2938,10 +3829,12 @@ impl AgentPanel {
                                 .bg(rgb(theme::colors().panel_alt))
                                 .border_1()
                                 .border_color(rgb(theme::colors().border_soft))
-                                .text_size(px(9.5))
-                                .line_height(px(15.))
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(15.))
                                 .text_color(rgb(theme::colors().muted))
-                                .child(reasoning.clone()),
+                                .child(wrap_long_lines(reasoning, 64)),
                         );
                     }
                 }
@@ -2949,7 +3842,7 @@ impl AgentPanel {
                     let dark = !theme::is_light_mode();
                     let style = TextViewStyle {
                         paragraph_gap: rems(0.45),
-                        heading_base_font_size: px(14.),
+                        heading_base_font_size: theme::ui_text(14.),
                         highlight_theme: if dark {
                             HighlightTheme::default_dark()
                         } else {
@@ -2961,8 +3854,10 @@ impl AgentPanel {
                     block = block.child(
                         div()
                             .w_full()
-                            .text_size(px(11.5))
-                            .line_height(px(18.))
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(11.5))
+                            .line_height(theme::ui_text(18.))
                             .child(
                                 TextView::markdown(
                                     ElementId::Name(format!("agent-md-{id}").into()),
@@ -2975,11 +3870,14 @@ impl AgentPanel {
                 } else if *streaming {
                     block = block.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child("…"),
                     );
+                }
+                if final_assistant && !text.is_empty() {
+                    block = block.child(self.assistant_actions(id, text, *completed_at, cx));
                 }
                 block.into_any_element()
             }
@@ -2992,9 +3890,10 @@ impl AgentPanel {
                 duration_ms,
                 ..
             } => {
-                let expanded = self.expanded_tools.contains(&id);
                 let running = *status == ToolStatus::Running;
                 let is_error = *status == ToolStatus::Error;
+                let expanded = !self.collapsed_tools.contains(&id)
+                    && (self.expanded_tools.contains(&id) || is_error);
                 let color = tools::status_color(is_error, running);
                 let status_label = match status {
                     ToolStatus::Running => tr!("运行中", "Running"),
@@ -3028,16 +3927,21 @@ impl AgentPanel {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_tools.insert(id) {
+                                if expanded {
+                                    this.collapsed_tools.insert(id);
                                     this.expanded_tools.remove(&id);
+                                } else {
+                                    this.collapsed_tools.remove(&id);
+                                    this.expanded_tools.insert(id);
                                 }
                                 cx.notify();
                             }))
                             .child(div().size(px(6.)).rounded(px(3.)).bg(rgb(color)))
-                            .child(ui::icon("settings", 10., color))
+                            .child(ui::icon(tool_icon(name), 10., color))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .flex_shrink_0()
+                                    .text_size(theme::ui_text(10.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text))
                                     .child(tools::tool_label(name)),
@@ -3047,21 +3951,21 @@ impl AgentPanel {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(summary.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(color))
                                     .child(if *duration_ms > 0 {
                                         format!(
-                                            "{} · {:.1}s",
+                                            "{} · {}",
                                             status_label,
-                                            *duration_ms as f64 / 1000.0
+                                            format_tool_duration(*duration_ms)
                                         )
                                     } else {
                                         status_label.to_string()
@@ -3097,11 +4001,14 @@ impl AgentPanel {
                                 .child(ui::section_label("ARGS"))
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
-                                        .line_height(px(13.))
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .text_size(theme::ui_text(8.5))
+                                        .line_height(theme::ui_text(13.))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().muted))
-                                        .child(wrap_long_lines(&truncate(&pretty_args, 1600), 92)),
+                                        .child(wrap_long_lines(&truncate(&pretty_args, 1600), 64)),
                                 ),
                         )
                         .when(!result.is_empty(), |card| {
@@ -3111,11 +4018,27 @@ impl AgentPanel {
                                     .flex_col()
                                     .gap_1()
                                     .p(px(8.))
-                                    .child(ui::section_label("RESULT"))
                                     .child(
                                         div()
-                                            .text_size(px(8.5))
-                                            .line_height(px(13.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(ui::section_label("RESULT"))
+                                            .child(div().flex_1())
+                                            .child(copy_icon_button(
+                                                format!("agent-tool-copy-{id}"),
+                                                result.clone(),
+                                                tr!("复制结果", "Copy result"),
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .text_size(theme::ui_text(8.5))
+                                            .line_height(theme::ui_text(13.))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(if is_error {
                                                 theme::colors().red
@@ -3124,7 +4047,7 @@ impl AgentPanel {
                                             }))
                                             .child(wrap_long_lines(
                                                 &truncate(&pretty_result, 2600),
-                                                92,
+                                                64,
                                             )),
                                     ),
                             )
@@ -3155,7 +4078,7 @@ impl AgentPanel {
                             .child(ui::icon("check", 10., theme::colors().green))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("任务清单", "Task list")),
@@ -3163,7 +4086,7 @@ impl AgentPanel {
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(format!("{completed}/{}", items.len())),
@@ -3189,8 +4112,8 @@ impl AgentPanel {
                         div().flex().items_start().gap_2().child(marker).child(
                             div()
                                 .flex_1()
-                                .text_size(px(9.5))
-                                .line_height(px(14.))
+                                .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(14.))
                                 .text_color(rgb(if todo.status == TodoStatus::Completed {
                                     theme::colors().faint
                                 } else {
@@ -3202,8 +4125,9 @@ impl AgentPanel {
                 }
                 card.into_any_element()
             }
-            Entry::Notice { text, is_error, .. } => div()
+            Entry::Notice { id, text, is_error } => div()
                 .w_full()
+                .min_w(px(0.))
                 .flex()
                 .items_start()
                 .gap_2()
@@ -3233,15 +4157,23 @@ impl AgentPanel {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(9.5))
-                        .line_height(px(14.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_size(theme::ui_text(9.5))
+                        .line_height(theme::ui_text(14.))
                         .text_color(rgb(if *is_error {
                             theme::colors().red
                         } else {
                             theme::colors().muted
                         }))
-                        .child(text.clone()),
+                        .child(wrap_long_lines(text, 64)),
                 )
+                .child(copy_icon_button(
+                    format!("agent-notice-copy-{id}"),
+                    text.clone(),
+                    tr!("复制", "Copy"),
+                    cx,
+                ))
                 .into_any_element(),
         }
     }
@@ -3261,34 +4193,51 @@ impl AgentPanel {
         if self.entries.is_empty() && !self.running {
             list = list.child(self.empty_state(cx));
         }
-        for index in 0..self.entries.len() {
-            list = list.child(self.render_entry(index, cx));
+        let ranges = self.turn_ranges();
+        let mut cursor = 0;
+        for turn in ranges {
+            while cursor < turn.start {
+                list = list.child(self.render_entry(cursor, false, cx));
+                cursor += 1;
+            }
+            list = list.child(self.render_turn(turn, cx));
+            cursor = turn.end;
+        }
+        while cursor < self.entries.len() {
+            list = list.child(self.render_entry(cursor, false, cx));
+            cursor += 1;
         }
         if self.running {
             list = list.child(
                 div()
                     .w_full()
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px(px(3.))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .size(px(6.))
                             .rounded(px(3.))
                             .bg(rgb(theme::colors().accent)),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(theme::ui_text(9.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(self.status.clone()),
                     )
                     .when(self.steps > 1, |row| {
-                        row.child(div().flex_1()).child(
+                        row.child(
                             div()
-                                .text_size(px(8.5))
+                                .flex_shrink_0()
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format!("step {}", self.steps)),
@@ -3300,10 +4249,33 @@ impl AgentPanel {
             list = list.child(
                 div()
                     .w_full()
-                    .text_size(px(9.5))
-                    .line_height(px(14.))
-                    .text_color(rgb(theme::colors().red))
-                    .child(error.clone()),
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 10., theme::colors().red))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(wrap_long_lines(error, 64)),
+                    )
+                    .child(copy_icon_button(
+                        "agent-error-copy".to_string(),
+                        error.clone(),
+                        tr!("复制错误", "Copy error"),
+                        cx,
+                    )),
             );
         }
         list
@@ -3348,7 +4320,7 @@ impl AgentPanel {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().text))
                     .child(format!(
                         "{}「{label}」",
@@ -3371,7 +4343,7 @@ impl AgentPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().bg))
                             .child(tr!("插入", "Insert")),
@@ -3395,8 +4367,60 @@ impl AgentPanel {
             )
     }
 
+    fn editing_banner(&self, cx: &mut Context<Self>) -> Div {
+        if self.editing_entry.is_none() {
+            return div();
+        }
+        div()
+            .mx(px(10.))
+            .mb(px(6.))
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().selection))
+            .border_1()
+            .border_color(rgb(theme::colors().accent))
+            .child(ui::icon("pencil", 11., theme::colors().accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(theme::ui_text(9.5))
+                    .text_color(rgb(theme::colors().text))
+                    .child(tr!(
+                        "正在编辑历史消息，发送后会删除其后的对话",
+                        "Editing an earlier message. Sending will remove the messages after it."
+                    )),
+            )
+            .child(
+                div()
+                    .id("agent-edit-cancel")
+                    .h(px(21.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_edit(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!("取消", "Cancel")),
+                    ),
+            )
+    }
+
     fn composer(&mut self, cx: &mut Context<Self>) -> Div {
         let running = self.running;
+        let editing = self.editing_entry.is_some();
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let configured = self.config.active_route().is_some();
         let mut card = div()
@@ -3407,7 +4431,7 @@ impl AgentPanel {
             .rounded(px(10.))
             .bg(rgb(theme::colors().elevated))
             .border_1()
-            .border_color(rgb(if self.running {
+            .border_color(rgb(if self.running || editing {
                 theme::colors().accent
             } else {
                 theme::colors().border
@@ -3430,7 +4454,7 @@ impl AgentPanel {
                             }
                         }
                     })
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key != "escape" {
                             return;
                         }
@@ -3441,6 +4465,9 @@ impl AgentPanel {
                         } else if this.running {
                             this.stop(cx);
                             cx.stop_propagation();
+                        } else if this.editing_entry.is_some() {
+                            this.cancel_edit(window, cx);
+                            cx.stop_propagation();
                         }
                     }))
                     .child(
@@ -3450,8 +4477,8 @@ impl AgentPanel {
                             .h_full()
                             .w_full()
                             .p(px(0.))
-                            .text_size(px(11.5))
-                            .line_height(px(18.))
+                            .text_size(theme::ui_text(11.5))
+                            .line_height(theme::ui_text(18.))
                             .token(|context, _, _| {
                                 div()
                                     .px(px(3.))
@@ -3554,7 +4581,7 @@ impl AgentPanel {
                         );
                         div()
                             .id("agent-context-meter")
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(if ctx >= trigger {
                                 theme::colors().yellow
@@ -3615,7 +4642,7 @@ impl AgentPanel {
                                         div()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(if configured {
                                                 theme::colors().muted
@@ -3751,8 +4778,8 @@ impl AgentPanel {
                     .p(px(12.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "没有匹配的技能或 MCP。可以在设置中导入，或继续输入普通消息。",
@@ -3850,7 +4877,7 @@ impl AgentPanel {
                                 .w(px(120.))
                                 .flex_shrink_0()
                                 .truncate()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(if active {
                                     theme::colors().accent
@@ -3864,7 +4891,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(if unavailable {
                                     theme::colors().faint
                                 } else {
@@ -3892,7 +4919,7 @@ impl AgentPanel {
                     .px(px(10.))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "↑↓ 选择 · Enter 插入 · Esc 关闭",
@@ -3954,7 +4981,7 @@ impl AgentPanel {
             .child(ui::icon(icon, 9., theme::colors().muted))
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(label),
             )
@@ -4002,7 +5029,13 @@ impl AgentPanel {
                             .child(ui::icon("x", 9., theme::colors().faint)),
                     ),
             );
-        if self.config.providers.is_empty() {
+        let enabled_providers = self
+            .config
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled && provider.enabled_models().next().is_some())
+            .collect::<Vec<_>>();
+        if enabled_providers.is_empty() {
             menu = menu.child(
                 div()
                     .p(px(12.))
@@ -4011,13 +5044,20 @@ impl AgentPanel {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
-                            .child(tr!(
-                                "还没有供应商。请到“设置 → 模型”添加，或从 ZCode 导入。",
-                                "No providers yet. Add one in Settings → Models, or import from ZCode."
-                            )),
+                            .child(if self.config.providers.is_empty() {
+                                tr!(
+                                    "还没有供应商。请到“设置 → 模型”添加，或从其他 Agent 平台导入。",
+                                    "No providers yet. Add one in Settings → Models, or import from another agent app."
+                                )
+                            } else {
+                                tr!(
+                                    "没有启用的供应商或模型。请到“设置 → 模型”里打开开关。",
+                                    "No provider or model is enabled. Turn one on in Settings → Models."
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -4036,16 +5076,19 @@ impl AgentPanel {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().bg))
                                     .child(tr!("打开设置", "Open Settings")),
                             ),
                     ),
             );
         }
-        let active_provider = self.config.active_provider.clone();
-        let active_model = self.config.active_model.clone();
-        for provider in &self.config.providers {
+        let active_route = self.config.active_route();
+        let active_provider = active_route
+            .as_ref()
+            .map(|(provider, _)| provider.id.clone());
+        let active_model = active_route.as_ref().map(|(_, model)| model.clone());
+        for provider in enabled_providers {
             let provider_id = provider.id.clone();
             let provider_active = active_provider.as_deref() == Some(provider.id.as_str());
             let mut section = div().flex().flex_col().gap_1().p(px(7.)).child(
@@ -4065,23 +5108,26 @@ impl AgentPanel {
                     ))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(provider.name.clone()),
                     )
-                    .child(div().flex_1())
                     .child(
                         div()
+                            .flex_shrink_0()
                             .truncate()
                             .max_w(px(140.))
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(provider.base_url.clone()),
                     ),
             );
-            for model in &provider.models {
+            for model in provider.enabled_models() {
                 let selected = provider_active && active_model.as_deref() == Some(model.as_str());
                 let provider_id = provider_id.clone();
                 let model_name = model.clone();
@@ -4108,7 +5154,10 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(theme::ui_text(9.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(if selected {
                                     theme::colors().accent
@@ -4117,7 +5166,6 @@ impl AgentPanel {
                                 }))
                                 .child(model.clone()),
                         )
-                        .child(div().flex_1())
                         .when(selected, |row| {
                             row.child(ui::icon("check", 10., theme::colors().accent))
                         }),
@@ -4142,7 +5190,7 @@ impl AgentPanel {
                 .child(ui::icon("settings", 10., theme::colors().muted))
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("管理模型…", "Manage models…")),
                 ),
@@ -4276,7 +5324,7 @@ impl AgentPanel {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(if selected {
                                         color
@@ -4287,8 +5335,8 @@ impl AgentPanel {
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.))
-                                    .line_height(px(12.))
+                                    .text_size(theme::ui_text(8.))
+                                    .line_height(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(mode.description()),
                             ),
@@ -4352,7 +5400,7 @@ impl AgentPanel {
                     .child(ui::icon("unlock", 15., theme::colors().yellow))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(theme::ui_text(12.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("确认启用完全权限？", "Enable Full access?")),
@@ -4360,8 +5408,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "启用完全权限后，智能体将减少确认步骤，并可直接执行更多操作，包括敏感操作、文件修改、外部命令与 MCP 工具。仅建议在你信任当前任务时使用。",
@@ -4403,7 +5451,7 @@ impl AgentPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "我已了解风险，并愿意继续",
@@ -4437,7 +5485,7 @@ impl AgentPanel {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("取消", "Cancel")),
                             ),
@@ -4465,7 +5513,7 @@ impl AgentPanel {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(if acknowledged {
                                         theme::colors().bg
@@ -4761,6 +5809,10 @@ impl AgentPanel {
             self.settings_page = Some(page);
             self.settings_notice = None;
             self.settings_error = None;
+            if page != SettingsPage::Models {
+                self.model_feedback = None;
+                self.model_feedback_task = None;
+            }
         }
     }
 
@@ -4794,27 +5846,46 @@ impl AgentPanel {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_zcode(cx);
+                                this.toggle_platform_import(cx);
                             }))
-                            .child(ui::icon("download", 10., theme::colors().muted))
+                            .child(ui::icon(
+                                "download",
+                                10.,
+                                if self.platform_import_open {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().muted
+                                },
+                            ))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(theme::colors().muted))
-                                    .child(tr!("从 ZCode 导入", "Import from ZCode")),
+                                    .text_size(theme::ui_text(9.5))
+                                    .text_color(rgb(if self.platform_import_open {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    }))
+                                    .child(if self.platform_import_open {
+                                        tr!("收起导入", "Hide import")
+                                    } else {
+                                        tr!("从其他平台导入", "Import from other apps")
+                                    }),
                             ),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
-                        "使用 OpenAI 兼容接口。添加供应商后，可在下方选择当前模型。",
-                        "OpenAI-compatible endpoints. Add a provider, then choose the active model below."
+                        "支持 OpenAI 兼容与 Anthropic Messages 接口。供应商和模型可以分别启用；停用的项不会用于对话。模型行的插头图标会发起一次真实连通测试。",
+                        "OpenAI-compatible and Anthropic Messages endpoints. Providers and models can be switched on or off independently; disabled entries are never used for chat. The plug icon on a model row sends one real connectivity probe."
                     )),
             );
+        if self.platform_import_open {
+            section = section.child(self.platform_import_panel(cx));
+        }
 
         let form = self.provider_form.as_ref();
         for (index, provider) in self.config.providers.iter().enumerate() {
@@ -4852,7 +5923,7 @@ impl AgentPanel {
                     .child(ui::icon("plus", 12., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("添加供应商", "Add provider")),
@@ -4869,8 +5940,8 @@ impl AgentPanel {
                 .child(ui::section_label(tr!("上下文管理", "CONTEXT MANAGEMENT")))
                 .child(
                     div()
-                        .text_size(px(9.5))
-                        .line_height(px(15.))
+                        .text_size(theme::ui_text(9.5))
+                        .line_height(theme::ui_text(15.))
                         .text_color(rgb(theme::colors().muted))
                         .child(format!(
                             "{} {} tokens{} {} tokens {}",
@@ -4888,17 +5959,61 @@ impl AgentPanel {
         if let Some(notice) = &self.settings_notice {
             section = section.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().green))
-                    .child(notice.clone()),
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::icon("check", 10., theme::colors().green))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().green))
+                            .child(wrap_long_lines(notice, 96)),
+                    ),
             );
         }
         if let Some(error) = &self.settings_error {
             section = section.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().red))
-                    .child(error.clone()),
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 10., theme::colors().red))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(wrap_long_lines(error, 96)),
+                    )
+                    .child(copy_icon_button(
+                        "agent-settings-error-copy".to_string(),
+                        error.clone(),
+                        tr!("复制错误", "Copy error"),
+                        cx,
+                    )),
             );
         }
         section.into_any_element()
@@ -4946,7 +6061,7 @@ impl AgentPanel {
             ))
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(if primary {
                         theme::colors().bg
                     } else {
@@ -4993,8 +6108,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "可添加多条路径。路径可以是 SKILL.md、单个技能文件夹，或包含多个技能的父目录；也支持仓库内的 .agents/skills、.claude/skills 等嵌套目录。内置的 <书库>/skills 与 config/skills 始终可用。",
@@ -5044,8 +6159,8 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "尚未添加额外路径。你仍可以使用书库自带的技能目录。",
@@ -5094,14 +6209,14 @@ impl AgentPanel {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().text))
                                         .child(path.display().to_string()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(if count == 0 {
                                             theme::colors().yellow
                                         } else {
@@ -5142,7 +6257,7 @@ impl AgentPanel {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("含内置目录", "Includes built-in folders")),
                 ),
@@ -5156,7 +6271,7 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "还没有发现技能。每个技能需要一个带 name 和 description 的 SKILL.md。",
@@ -5180,7 +6295,7 @@ impl AgentPanel {
                                 .w(px(150.))
                                 .flex_shrink_0()
                                 .truncate()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().text))
                                 .child(skill.name.clone()),
@@ -5190,7 +6305,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(skill.description.clone()),
                         )
@@ -5201,7 +6316,7 @@ impl AgentPanel {
                                 ))
                                 .max_w(px(140.))
                                 .truncate()
-                                .text_size(px(8.))
+                                .text_size(theme::ui_text(8.))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .tooltip(ui::tooltip(skill.path.display().to_string()))
@@ -5212,7 +6327,7 @@ impl AgentPanel {
             if skills.len() > 80 {
                 section = section.child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(format!("+{}", skills.len() - 80)),
                 );
@@ -5222,26 +6337,73 @@ impl AgentPanel {
         for error in errors {
             section = section.child(
                 div()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().red))
-                    .child(error),
+                    .child(wrap_long_lines(&error, 96)),
             );
         }
         if let Some(notice) = &self.settings_notice {
             section = section.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().green))
-                    .child(notice.clone()),
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::icon("check", 10., theme::colors().green))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().green))
+                            .child(wrap_long_lines(notice, 96)),
+                    ),
             );
         }
         if let Some(error) = &self.settings_error {
             section = section.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().red))
-                    .child(error.clone()),
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 10., theme::colors().red))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(wrap_long_lines(error, 96)),
+                    )
+                    .child(copy_icon_button(
+                        "agent-settings-error-copy".to_string(),
+                        error.clone(),
+                        tr!("复制错误", "Copy error"),
+                        cx,
+                    )),
             );
         }
         section.into_any_element()
@@ -5291,8 +6453,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "支持 Claude Desktop 的 mcpServers、VS Code 的 servers，以及通用的 name→command 映射。可添加多条路径；保存后会立即启动本地 stdio server，并连接带 url 的 streamable HTTP server。旧版 SSE transport 暂不支持。",
@@ -5342,8 +6504,8 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "尚未添加 MCP 配置路径。可以指向 mcp.json、.mcp.json、claude_desktop_config.json，或包含这些文件的文件夹。",
@@ -5392,14 +6554,14 @@ impl AgentPanel {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().text))
                                         .child(path.display().to_string()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(if count == 0 {
                                             theme::colors().yellow
                                         } else {
@@ -5443,7 +6605,7 @@ impl AgentPanel {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("含手动配置", "Includes manual config")),
                 ),
@@ -5457,7 +6619,7 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "还没有 MCP server。添加配置路径后会自动解析并启动。",
@@ -5496,7 +6658,10 @@ impl AgentPanel {
                                 .child(ui::icon("network", 11., color))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(theme::ui_text(10.5))
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(theme::colors().text))
                                         .child(server.name.clone()),
@@ -5505,7 +6670,7 @@ impl AgentPanel {
                                 .child(div().flex_1())
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .font_family(theme::MONO)
                                         .text_color(rgb(theme::colors().faint))
                                         .child(format!(
@@ -5519,7 +6684,7 @@ impl AgentPanel {
                             div()
                                 .id(ElementId::Name(format!("agent-mcp-target-{index}").into()))
                                 .truncate()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .tooltip(ui::tooltip(target.clone()))
@@ -5528,17 +6693,20 @@ impl AgentPanel {
                         .when_some(server.error.clone(), |card, error| {
                             card.child(
                                 div()
-                                    .text_size(px(8.5))
-                                    .line_height(px(13.))
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .text_size(theme::ui_text(8.5))
+                                    .line_height(theme::ui_text(13.))
                                     .text_color(rgb(theme::colors().red))
-                                    .child(error),
+                                    .child(wrap_long_lines(&error, 64)),
                             )
                         })
                         .when(!server.tools.is_empty(), |card| {
                             card.child(
                                 div()
                                     .truncate()
-                                    .text_size(px(8.))
+                                    .text_size(theme::ui_text(8.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().muted))
                                     .child(server.tools.join(" · ")),
@@ -5551,26 +6719,73 @@ impl AgentPanel {
         for error in errors {
             section = section.child(
                 div()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().red))
-                    .child(error),
+                    .child(wrap_long_lines(&error, 96)),
             );
         }
         if let Some(notice) = &self.settings_notice {
             section = section.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().green))
-                    .child(notice.clone()),
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(ui::icon("check", 10., theme::colors().green))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().green))
+                            .child(wrap_long_lines(notice, 96)),
+                    ),
             );
         }
         if let Some(error) = &self.settings_error {
             section = section.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(rgb(theme::colors().red))
-                    .child(error.clone()),
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::colors().warning_bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().warning_border))
+                    .child(ui::icon("info", 10., theme::colors().red))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(14.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(wrap_long_lines(error, 96)),
+                    )
+                    .child(copy_icon_button(
+                        "agent-settings-error-copy".to_string(),
+                        error.clone(),
+                        tr!("复制错误", "Copy error"),
+                        cx,
+                    )),
             );
         }
         section.into_any_element()
@@ -5582,19 +6797,59 @@ impl AgentPanel {
         provider: &config::ProviderConfig,
         cx: &mut Context<Self>,
     ) -> Div {
-        let provider_active = self.config.active_provider.as_deref() == Some(&provider.id);
-        let active_model = self.config.active_model.clone();
-        let model_count = format!("{} {}", provider.models.len(), tr!("个模型", "models"));
+        let active_route = self.config.active_route();
+        let provider_active = active_route
+            .as_ref()
+            .is_some_and(|(active, _)| active.id == provider.id);
+        let active_model = active_route.as_ref().map(|(_, model)| model.clone());
+        let enabled_models = provider.enabled_models().count();
+        let model_count = if provider.enabled {
+            format!(
+                "{} {} · {} {}",
+                provider.models.len(),
+                tr!("个模型", "models"),
+                enabled_models,
+                tr!("个已启用", "enabled")
+            )
+        } else {
+            format!("{} {}", provider.models.len(), tr!("个模型", "models"))
+        };
         let key_configured = !provider.api_key.trim().is_empty();
+        let enabled = provider.enabled;
+        let (status_text, status_color) = if !enabled {
+            (tr!("已停用", "Disabled").to_string(), theme::colors().faint)
+        } else if enabled_models == 0 {
+            (
+                tr!("没有启用的模型", "No enabled models").to_string(),
+                theme::colors().yellow,
+            )
+        } else {
+            (tr!("可用", "Ready").to_string(), theme::colors().green)
+        };
+
+        let switch_id = format!("agent-provider-enabled-{index}");
+        let switch_provider_id = provider.id.clone();
+        let switch_tooltip = if enabled {
+            tr!("停用供应商", "Disable provider")
+        } else {
+            tr!("启用供应商", "Enable provider")
+        };
+
         let mut card = div()
             .flex()
             .flex_col()
             .gap_3()
-            .p(px(12.))
-            .rounded(px(8.))
-            .bg(rgb(theme::colors().panel_alt))
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(rgb(if enabled {
+                theme::colors().panel_alt
+            } else {
+                theme::colors().panel
+            }))
             .border_1()
-            .border_color(rgb(if provider_active {
+            .border_color(rgb(if !enabled {
+                theme::colors().border_soft
+            } else if provider_active {
                 theme::colors().accent
             } else {
                 theme::colors().border
@@ -5604,6 +6859,31 @@ impl AgentPanel {
                     .flex()
                     .items_start()
                     .gap_3()
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(if enabled {
+                                theme::colors().elevated
+                            } else {
+                                theme::colors().bg
+                            }))
+                            .child(ui::icon(
+                                "sparkles",
+                                13.,
+                                if enabled {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().faint
+                                },
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -5616,11 +6896,19 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .min_w(px(0.))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(theme::ui_text(12.))
                                             .font_weight(theme::semibold())
-                                            .text_color(rgb(theme::colors().text_strong))
+                                            .text_color(rgb(if enabled {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().muted
+                                            }))
                                             .child(provider.name.clone()),
                                     )
                                     .when(provider_active, |row| {
@@ -5629,107 +6917,195 @@ impl AgentPanel {
                                             theme::colors().accent,
                                         ))
                                     })
-                                    .child(
-                                        div()
-                                            .text_size(px(8.5))
-                                            .text_color(rgb(theme::colors().faint))
-                                            .child(model_count),
-                                    ),
+                                    .when(!enabled, |row| {
+                                        row.child(ui::chip(
+                                            tr!("已停用", "DISABLED"),
+                                            theme::colors().faint,
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(ui::icon("network", 10., theme::colors().muted))
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(status_color)))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .text_size(px(8.5))
-                                            .font_family(theme::MONO)
-                                            .text_color(rgb(theme::colors().faint))
-                                            .child(provider.base_url.clone()),
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(if enabled {
+                                                theme::colors().muted
+                                            } else {
+                                                theme::colors().faint
+                                            }))
+                                            .child(status_text),
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(div().size(px(6.)).rounded_full().bg(rgb(
-                                                if key_configured {
-                                                    theme::colors().green
-                                                } else {
-                                                    theme::colors().faint
-                                                },
-                                            )))
-                                            .child(
-                                                div()
-                                                    .text_size(px(8.5))
-                                                    .text_color(rgb(theme::colors().faint))
-                                                    .child(if key_configured {
-                                                        tr!("密钥已保存", "Key saved")
-                                                    } else {
-                                                        tr!("未设置密钥", "No key")
-                                                    }),
-                                            ),
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(model_count),
                                     ),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(self.switch_toggle(
+                                switch_id,
+                                enabled,
+                                false,
+                                switch_tooltip,
+                                cx,
+                                move |this, cx| {
+                                    this.set_provider_enabled(&switch_provider_id, !enabled, cx);
+                                },
+                            ))
                             .child(
                                 div()
                                     .id(ElementId::Name(
                                         format!("agent-provider-edit-{index}").into(),
                                     ))
-                                    .h(px(26.))
-                                    .px(px(10.))
+                                    .size(px(26.))
                                     .flex()
                                     .items_center()
+                                    .justify_center()
                                     .rounded(px(5.))
                                     .border_1()
                                     .border_color(rgb(theme::colors().border))
                                     .bg(rgb(theme::colors().panel))
                                     .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("编辑供应商", "Edit provider")))
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_provider_form(Some(index), cx);
                                     }))
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(theme::colors().text))
-                                            .child(tr!("编辑", "Edit")),
-                                    ),
+                                    .child(ui::icon("pencil", 10., theme::colors().muted)),
                             )
                             .child(
                                 div()
                                     .id(ElementId::Name(
                                         format!("agent-provider-delete-{index}").into(),
                                     ))
-                                    .h(px(26.))
-                                    .px(px(8.))
+                                    .size(px(26.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(4.))
+                                    .justify_center()
+                                    .rounded(px(5.))
                                     .cursor_pointer()
+                                    .tooltip(ui::tooltip(tr!("删除供应商", "Delete provider")))
                                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_provider(index, cx);
                                     }))
+                                    .child(ui::icon("trash", 10., theme::colors().red)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::section_label(tr!("接口", "ENDPOINT")))
+                            .child(ui::chip(
+                                match provider.api_format {
+                                    config::ApiFormat::Openai => {
+                                        tr!("OPENAI 兼容", "OPENAI COMPATIBLE")
+                                    }
+                                    config::ApiFormat::Anthropic => {
+                                        tr!("ANTHROPIC MESSAGES", "ANTHROPIC MESSAGES")
+                                    }
+                                },
+                                theme::colors().faint,
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(
+                                        if key_configured {
+                                            theme::colors().green
+                                        } else {
+                                            theme::colors().faint
+                                        },
+                                    )))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(theme::colors().red))
-                                            .child(tr!("删除", "Delete")),
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(if key_configured {
+                                                tr!("密钥已保存", "Key saved")
+                                            } else {
+                                                tr!("未设置密钥", "No key")
+                                            }),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .child(ui::icon("network", 10., theme::colors().faint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(theme::ui_text(9.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(if enabled {
+                                        theme::colors().muted
+                                    } else {
+                                        theme::colors().faint
+                                    }))
+                                    .child(provider.base_url.clone()),
+                            ),
+                    ),
+            )
+            .child(ui::divider())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(tr!("模型", "MODELS")))
+                    .child(ui::chip(
+                        &provider.models.len().to_string(),
+                        theme::colors().faint,
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "开关控制可用性，插头图标测试连通",
+                                "Switch enables a model; plug tests connectivity"
+                            )),
                     ),
             );
 
@@ -5742,60 +7118,194 @@ impl AgentPanel {
                     .border_1()
                     .border_dashed()
                     .border_color(rgb(theme::colors().border))
-                    .text_size(px(9.))
+                    .text_size(theme::ui_text(9.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("未配置模型", "No models configured")),
             );
         } else {
-            let mut models = div().flex().flex_wrap().gap_1();
-            for model in &provider.models {
-                let selected = provider_active && active_model.as_deref() == Some(model.as_str());
-                let provider_id = provider.id.clone();
-                let model_name = model.clone();
-                models = models.child(
+            let mut models = div()
+                .flex()
+                .flex_col()
+                .rounded(px(8.))
+                .bg(rgb(theme::colors().bg))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .overflow_hidden();
+            for (position, model) in provider.models.iter().enumerate() {
+                let model_enabled = provider.model_enabled(model);
+                let selected = model_enabled
+                    && provider_active
+                    && active_model.as_deref() == Some(model.as_str());
+                let test_key = (provider.id.clone(), model.clone());
+                let test_running = self.model_test_running.contains(&test_key);
+
+                let select_provider_id = provider.id.clone();
+                let select_model_name = model.clone();
+                let test_provider_id = provider.id.clone();
+                let test_model_name = model.clone();
+                let toggle_provider_id = provider.id.clone();
+                let toggle_model_name = model.clone();
+                let toggle_tooltip = if model_enabled {
+                    tr!("停用模型", "Disable model")
+                } else {
+                    tr!("启用模型", "Enable model")
+                };
+
+                let selectable = enabled && model_enabled && !selected;
+                let mut row = div()
+                    .id(ElementId::Name(
+                        format!("agent-settings-model-{}-{model}", provider.id).into(),
+                    ))
+                    .h(px(38.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.))
+                    .when(position > 0, |row| {
+                        row.border_t_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                    })
+                    .when(selected, |row| row.bg(rgb(theme::colors().selection)));
+
+                // Only the name area selects the model. The switch and test
+                // button are separate controls, so a click there must not
+                // also change the active route.
+                let mut select_area = div()
+                    .id(ElementId::Name(
+                        format!("agent-select-model-{}-{model}", provider.id).into(),
+                    ))
+                    .h_full()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(selectable, |area| {
+                        area.cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_model(&select_provider_id, &select_model_name, cx);
+                            }))
+                    })
+                    .child(if selected {
+                        ui::icon("check", 10., theme::colors().accent).into_any_element()
+                    } else {
+                        div().w(px(10.)).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(theme::ui_text(9.5))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(if !model_enabled {
+                                theme::colors().faint
+                            } else if selected {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(model.clone()),
+                    );
+
+                if let Some(limit) = provider.context_limit_for(model) {
+                    select_area = select_area.child(
+                        div()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().elevated))
+                            .text_size(theme::ui_text(8.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(format!("{} tokens", format_tokens(limit))),
+                    );
+                }
+                row = row.child(select_area);
+
+                let (test_icon, test_color, test_tooltip) = if test_running {
+                    (
+                        "refresh",
+                        theme::colors().accent,
+                        tr!("正在测试连通性", "Testing connectivity"),
+                    )
+                } else {
+                    (
+                        "plug",
+                        theme::colors().muted,
+                        if enabled {
+                            tr!("测试连通性", "Test connectivity")
+                        } else {
+                            tr!("启用供应商后可测试", "Enable the provider to test")
+                        },
+                    )
+                };
+                let can_test = enabled && !test_running;
+                row = row.child(
                     div()
                         .id(ElementId::Name(
-                            format!("agent-settings-model-{}-{model}", provider.id).into(),
+                            format!("agent-test-model-{}-{model}", provider.id).into(),
                         ))
-                        .h(px(24.))
-                        .px(px(8.))
+                        .size(px(24.))
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .justify_center()
+                        .flex_shrink_0()
                         .rounded(px(5.))
-                        .bg(rgb(if selected {
-                            theme::colors().selection
-                        } else {
-                            theme::colors().elevated
-                        }))
-                        .border_1()
-                        .border_color(rgb(if selected {
-                            theme::colors().accent
-                        } else {
-                            theme::colors().border
-                        }))
-                        .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_model(&provider_id, &model_name, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(9.))
-                                .font_family(theme::MONO)
-                                .text_color(rgb(if selected {
-                                    theme::colors().accent
-                                } else {
-                                    theme::colors().text
+                        .tooltip(ui::tooltip(test_tooltip))
+                        .when(can_test, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.test_model_connection(
+                                        &test_provider_id,
+                                        &test_model_name,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
                                 }))
-                                .child(model.clone()),
-                        )
-                        .when(selected, |row| {
-                            row.child(ui::icon("check", 9., theme::colors().accent))
-                        }),
+                        })
+                        .when(!enabled, |button| button.opacity(0.45))
+                        .child(ui::icon(test_icon, 11., test_color)),
                 );
+
+                row = row.child(self.switch_toggle(
+                    format!("agent-model-enabled-{}-{model}", provider.id),
+                    model_enabled,
+                    true,
+                    toggle_tooltip,
+                    cx,
+                    move |this, cx| {
+                        this.set_model_enabled(
+                            &toggle_provider_id,
+                            &toggle_model_name,
+                            !model_enabled,
+                            cx,
+                        );
+                    },
+                ));
+                models = models.child(row);
             }
             card = card.child(models);
+        }
+        if !enabled {
+            card = card.child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        "停用的供应商不会出现在对话与翻译的模型选择中。",
+                        "Disabled providers are hidden from the chat and translation model pickers."
+                    )),
+            );
         }
         if provider_active {
             if let Some(model) = active_model.as_deref() {
@@ -5805,6 +7315,464 @@ impl AgentPanel {
             }
         }
         card
+    }
+
+    /// ZCode-style pill switch: a rounded track with a sliding knob. `small`
+    /// uses the 28×16 model-row size; the default is the 32×18 provider size.
+    fn switch_toggle(
+        &self,
+        id: String,
+        checked: bool,
+        small: bool,
+        tooltip_text: &'static str,
+        cx: &mut Context<Self>,
+        handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let (width, height, knob, travel) = if small {
+            (28., 16., 14., 12.)
+        } else {
+            (32., 18., 16., 14.)
+        };
+        let accent = theme::colors().accent;
+        let track = if checked {
+            rgba((accent << 8) | 0xff)
+        } else {
+            rgba((accent << 8) | 0x4d)
+        };
+        div()
+            .id(ElementId::Name(id.into()))
+            .w(px(width))
+            .h(px(height))
+            .p(px(1.))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(track)
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip_text))
+            .hover(|style| style.opacity(0.9))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                handler(this, cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .size(px(knob))
+                    .rounded_full()
+                    .bg(rgb(0xffffff))
+                    .shadow_sm()
+                    .when(checked, |knob| knob.ml(px(travel))),
+            )
+    }
+
+    fn platform_import_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut panel = div()
+            .id("agent-platform-import-panel")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("download", 12., theme::colors().accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(11.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("导入现有 Agent 平台", "Import existing agent apps")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.))
+                                    .line_height(theme::ui_text(14.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "读取本机已配置的接口与密钥；密钥仍只保存在本机，不写入工作区。导入后可随时停用或删除。",
+                                        "Reads endpoints and keys already configured on this machine. Keys stay machine-local and are never written to the workspace. Imported entries can be disabled or deleted at any time."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-platform-import-close")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.platform_import_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 9., theme::colors().faint)),
+                    ),
+            );
+        for scan in &self.platform_scans {
+            let name = tr!(scan.platform.name_zh(), scan.platform.name_en());
+            let importable = scan.providers.len();
+            let status = if scan.error.is_some() {
+                tr!("读取失败", "Read failed").to_string()
+            } else if scan.account_only {
+                tr!("账号登录", "Account login").to_string()
+            } else if importable > 0 {
+                format!("{} {}", importable, tr!("个供应商", "provider(s)"))
+            } else if scan.detected {
+                tr!("未找到可导入项", "Nothing importable").to_string()
+            } else {
+                tr!("未检测到", "Not detected").to_string()
+            };
+            let status_color = if scan.error.is_some() {
+                theme::colors().red
+            } else if importable > 0 {
+                theme::colors().green
+            } else if scan.account_only {
+                theme::colors().accent
+            } else {
+                theme::colors().faint
+            };
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py(px(6.))
+                .when(scan.detected, |row| {
+                    row.border_t_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                })
+                .child(
+                    div()
+                        .w(px(132.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(10.))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(if scan.detected {
+                                    theme::colors().text
+                                } else {
+                                    theme::colors().faint
+                                }))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(8.5))
+                                .text_color(rgb(status_color))
+                                .child(status),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(theme::ui_text(8.5))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(
+                                    scan.path
+                                        .as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| "-".to_string()),
+                                ),
+                        )
+                        .when(!scan.notes.is_empty(), |info| {
+                            info.child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .text_size(theme::ui_text(8.5))
+                                    .line_height(theme::ui_text(13.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(wrap_long_lines(
+                                        &scan
+                                            .notes
+                                            .iter()
+                                            .take(2)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join("；"),
+                                        48,
+                                    )),
+                            )
+                        }),
+                );
+            if scan.error.is_some() {
+                row = row.child(
+                    div()
+                        .max_w(px(160.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_size(theme::ui_text(8.5))
+                        .line_height(theme::ui_text(13.))
+                        .text_color(rgb(theme::colors().red))
+                        .child(wrap_long_lines(&scan.error.clone().unwrap_or_default(), 30)),
+                );
+            }
+            if !scan.account_only {
+                let platform = scan.platform;
+                let enabled = !scan.providers.is_empty();
+                row = row.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("agent-import-{}", platform.id()).into(),
+                        ))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(if enabled {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .bg(rgb(if enabled {
+                            theme::colors().panel
+                        } else {
+                            theme::colors().panel_alt
+                        }))
+                        .when(enabled, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.import_platform(platform, cx);
+                                }))
+                        })
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .text_color(rgb(if enabled {
+                                    theme::colors().accent
+                                } else {
+                                    theme::colors().faint
+                                }))
+                                .child(tr!("导入", "Import")),
+                        ),
+                );
+            }
+            panel = panel.child(row);
+        }
+        panel = panel.child(ui::divider()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(theme::ui_text(8.5))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(tr!(
+                            "支持 OpenAI 兼容与 Anthropic Messages；Responses、Gemini 原生与账号登录无法直接导入。",
+                            "OpenAI-compatible and Anthropic Messages are supported. Responses, Gemini-native and account-only apps cannot be imported directly."
+                        )),
+                )
+                .child(
+                    div()
+                        .id("agent-import-all")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(rgb(theme::colors().accent))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.import_all_platforms(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.5))
+                                .font_weight(theme::semibold())
+                                .text_color(rgb(theme::colors().bg))
+                                .child(tr!("导入全部已检测", "Import all detected")),
+                        ),
+                ),
+        );
+        panel
+    }
+
+    /// Floating, auto-expiring result of the last connectivity probe. It is
+    /// rendered by the Models page outside the scroll container so a probe on
+    /// a low row still reports its outcome without leaving stale text behind.
+    pub fn render_model_test_feedback(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(feedback) = &self.model_feedback else {
+            return div().into_any_element();
+        };
+        let (icon, color, message) = match &feedback.kind {
+            ModelFeedbackKind::Pending => (
+                "refresh",
+                theme::colors().accent,
+                tr!(
+                    format!(
+                        "正在测试 {} · {} 的连通性…",
+                        feedback.provider, feedback.model
+                    ),
+                    format!("Testing {} · {}…", feedback.provider, feedback.model)
+                ),
+            ),
+            ModelFeedbackKind::Success => (
+                "check",
+                theme::colors().green,
+                tr!(
+                    format!("{} · {} 连通正常", feedback.provider, feedback.model),
+                    format!("{} · {} is reachable", feedback.provider, feedback.model)
+                ),
+            ),
+            ModelFeedbackKind::Failed(error) => (
+                "info",
+                theme::colors().red,
+                tr!(
+                    format!(
+                        "{} · {} 连接失败：{}",
+                        feedback.provider,
+                        feedback.model,
+                        truncate(error, 220)
+                    ),
+                    format!(
+                        "{} · {} failed: {}",
+                        feedback.provider,
+                        feedback.model,
+                        truncate(error, 220)
+                    )
+                ),
+            ),
+        };
+        div()
+            .id("agent-model-test-feedback")
+            .absolute()
+            .right(px(18.))
+            .bottom(px(18.))
+            .w(px(420.))
+            .max_w(rems(42.))
+            .occlude()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(color))
+            .shadow_lg()
+            .child(ui::icon(icon, 12., color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(14.))
+                    .text_color(rgb(theme::colors().text_strong))
+                    .child(wrap_long_lines(&message, 72)),
+            )
+            .when(
+                !matches!(feedback.kind, ModelFeedbackKind::Pending),
+                |toast| {
+                    toast.child(
+                        div()
+                            .id("agent-model-test-feedback-close")
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_feedback = None;
+                                this.model_feedback_task = None;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 8., theme::colors().faint)),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    fn provider_format_button(
+        &self,
+        format: config::ApiFormat,
+        current: config::ApiFormat,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = format == current;
+        let (id, label) = match format {
+            config::ApiFormat::Openai => (
+                "agent-provider-format-openai",
+                tr!("OpenAI 兼容", "OpenAI compatible"),
+            ),
+            config::ApiFormat::Anthropic => (
+                "agent-provider-format-anthropic",
+                tr!("Anthropic Messages", "Anthropic Messages"),
+            ),
+        };
+        div()
+            .id(id)
+            .h(px(26.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::colors().accent
+            } else {
+                theme::colors().border
+            }))
+            .bg(rgb(if selected {
+                theme::colors().panel
+            } else {
+                theme::colors().panel_alt
+            }))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_provider_form_api_format(format, cx);
+            }))
+            .child(
+                div()
+                    .text_size(theme::ui_text(9.5))
+                    .text_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .child(label),
+            )
     }
 
     fn provider_form_card(&self, form: &ProviderForm, cx: &mut Context<Self>) -> Div {
@@ -5849,7 +7817,7 @@ impl AgentPanel {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(theme::ui_text(12.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(if editing {
@@ -5860,8 +7828,8 @@ impl AgentPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(if editing {
                                 tr!(
@@ -5870,8 +7838,8 @@ impl AgentPanel {
                                 )
                             } else {
                                 tr!(
-                                    "填写 OpenAI 兼容接口地址与密钥，再添加至少一个模型。",
-                                    "Enter an OpenAI-compatible endpoint and key, then add at least one model."
+                                    "填写接口地址与密钥，选择协议后添加至少一个模型。",
+                                    "Enter an endpoint and key, choose a protocol, then add at least one model."
                                 )
                             }),
                     ),
@@ -5893,11 +7861,34 @@ impl AgentPanel {
                         ),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("接口协议", "PROTOCOL")),
+                    )
+                    .child(self.provider_format_button(
+                        config::ApiFormat::Openai,
+                        form.api_format,
+                        cx,
+                    ))
+                    .child(self.provider_format_button(
+                        config::ApiFormat::Anthropic,
+                        form.api_format,
+                        cx,
+                    )),
+            )
             .child(self.provider_field(tr!("API Key", "API KEY"), form.api_key.clone()))
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().faint))
                     .child(if editing {
                         tr!(
@@ -5917,16 +7908,19 @@ impl AgentPanel {
         if let Some(error) = &form.error {
             panel = panel.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(5.))
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(theme::colors().red))
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().red))
-                    .child(error.clone()),
+                    .child(wrap_long_lines(error, 64)),
             );
         }
 
@@ -5939,7 +7933,7 @@ impl AgentPanel {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
                             "保存后可在供应商卡片中切换模型。",
@@ -5965,7 +7959,7 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("取消", "Cancel")),
                         ),
@@ -5986,7 +7980,7 @@ impl AgentPanel {
                         }))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(theme::colors().bg))
                                 .child(tr!("保存供应商", "Save provider")),
@@ -6018,7 +8012,7 @@ impl AgentPanel {
                 .pt(px(2.))
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("上下文长度（tokens）", "CONTEXT WINDOW (TOKENS)")),
@@ -6074,7 +8068,7 @@ impl AgentPanel {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(theme::colors().bg))
                                         .child(tr!("保存", "Save")),
@@ -6098,7 +8092,7 @@ impl AgentPanel {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .text_color(rgb(theme::colors().text))
                                         .child(tr!("取消", "Cancel")),
                                 ),
@@ -6123,7 +8117,7 @@ impl AgentPanel {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(theme::colors().faint))
                                             .child(tr!("恢复默认", "Reset")),
                                     ),
@@ -6133,9 +8127,13 @@ impl AgentPanel {
             if let Some(error) = &form.error {
                 editor = editor.child(
                     div()
-                        .text_size(px(9.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_size(theme::ui_text(9.))
+                        .line_height(theme::ui_text(14.))
                         .text_color(rgb(theme::colors().red))
-                        .child(error.clone()),
+                        .child(wrap_long_lines(error, 64)),
                 );
             }
             return editor;
@@ -6156,14 +8154,14 @@ impl AgentPanel {
                     .child(ui::icon("clock", 10., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("上下文长度", "CONTEXT WINDOW")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().text))
                             .child(format!("{} tokens", format_tokens(limit))),
@@ -6196,8 +8194,8 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(12.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(12.))
                     .text_color(rgb(theme::colors().faint))
                     .child(format!(
                         "{} {} tokens {}",
@@ -6223,7 +8221,7 @@ impl AgentPanel {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("至少添加一个", "At least one")),
                 ),
@@ -6241,8 +8239,8 @@ impl AgentPanel {
                     .border_color(rgb(theme::colors().border))
                     .child(
                         div()
-                            .text_size(px(9.))
-                            .line_height(px(14.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "还没有模型。在下方输入模型 ID 后点击添加。",
@@ -6252,9 +8250,10 @@ impl AgentPanel {
             );
         } else {
             for (index, model) in form.models.iter().enumerate() {
+                let model_enabled = !form.disabled_models.iter().any(|current| current == model);
                 section = section.child(
                     div()
-                        .h(px(32.))
+                        .h(px(34.))
                         .px(px(10.))
                         .flex()
                         .items_center()
@@ -6263,17 +8262,43 @@ impl AgentPanel {
                         .bg(rgb(theme::colors().bg))
                         .border_1()
                         .border_color(rgb(theme::colors().border_soft))
-                        .child(ui::icon("sparkles", 10., theme::colors().muted))
+                        .child(ui::icon(
+                            "sparkles",
+                            10.,
+                            if model_enabled {
+                                theme::colors().muted
+                            } else {
+                                theme::colors().faint
+                            },
+                        ))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_family(theme::MONO)
-                                .text_color(rgb(theme::colors().text))
+                                .text_color(rgb(if model_enabled {
+                                    theme::colors().text
+                                } else {
+                                    theme::colors().faint
+                                }))
                                 .child(model.clone()),
                         )
+                        .child(self.switch_toggle(
+                            format!("agent-form-model-enabled-{index}"),
+                            model_enabled,
+                            true,
+                            if model_enabled {
+                                tr!("停用该模型", "Disable this model")
+                            } else {
+                                tr!("启用该模型", "Enable this model")
+                            },
+                            cx,
+                            move |this, cx| {
+                                this.toggle_provider_form_model(index, cx);
+                            },
+                        ))
                         .child(
                             div()
                                 .id(ElementId::Name(
@@ -6335,7 +8360,7 @@ impl AgentPanel {
                         .child(ui::icon("plus", 10., theme::colors().muted))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("添加模型", "Add model")),
                         ),
@@ -6400,6 +8425,7 @@ impl Render for AgentPanel {
             .child(self.header(cx))
             .child(self.transcript(cx))
             .child(self.reference_bar(cx))
+            .child(self.editing_banner(cx))
             .child(self.composer(cx));
         if self.slash_menu.is_some() {
             panel = panel.child(self.slash_popup(cx));
@@ -6481,24 +8507,161 @@ fn is_table_separator(cell: &str) -> bool {
     !cell.is_empty() && cell.chars().all(|ch| matches!(ch, '-' | ':' | ' ')) && cell.contains('-')
 }
 
-/// JSON and URLs can exceed the sidebar width without a natural break. Insert
-/// soft line breaks for the expandable tool card preview.
+/// JSON, paths and URLs can exceed the sidebar width without a natural break.
+/// Insert soft breaks inside long unbroken runs only; normal prose keeps its
+/// spaces so the text engine can wrap it at word boundaries.
 fn wrap_long_lines(text: &str, width: usize) -> String {
-    let mut output = String::with_capacity(text.len() + text.len() / width.max(1));
-    let mut line_len = 0;
+    let width = width.max(8);
+    let mut output = String::with_capacity(text.len() + text.len() / width);
+    let mut run_width = 0;
     for ch in text.chars() {
-        if line_len >= width && !ch.is_whitespace() {
+        if ch == '\n' {
             output.push('\n');
-            line_len = 0;
+            run_width = 0;
+            continue;
+        }
+        if ch.is_whitespace() {
+            output.push(ch);
+            run_width = 0;
+            continue;
+        }
+        let cells = if ch == '\t' {
+            4
+        } else if ch.is_ascii() {
+            1
+        } else {
+            2
+        };
+        if run_width > 0 && run_width + cells > width {
+            output.push('\n');
+            run_width = 0;
         }
         output.push(ch);
-        if ch == '\n' {
-            line_len = 0;
-        } else {
-            line_len += 1;
-        }
+        run_width += cells;
     }
     output
+}
+
+fn format_work_duration(duration_ms: u128) -> String {
+    let total_seconds = duration_ms.div_ceil(1_000).max(1);
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if crate::i18n::is_zh() {
+        if hours > 0 {
+            format!("{hours} 小时 {minutes} 分")
+        } else if minutes > 0 {
+            format!("{minutes} 分 {seconds} 秒")
+        } else {
+            format!("{seconds} 秒")
+        }
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn format_tool_duration(duration_ms: u128) -> String {
+    if duration_ms < 1_000 {
+        format!("{duration_ms}ms")
+    } else if duration_ms < 10_000 {
+        format!("{:.2}s", duration_ms as f64 / 1_000.0)
+    } else {
+        format!("{:.1}s", duration_ms as f64 / 1_000.0)
+    }
+}
+
+fn format_completion_time(timestamp: Option<u64>) -> Option<String> {
+    use chrono::TimeZone;
+    let timestamp = timestamp?;
+    let time = chrono::Local.timestamp_opt(timestamp as i64, 0).single()?;
+    let now = chrono::Local::now();
+    if time.date_naive() == now.date_naive() {
+        Some(time.format("%H:%M").to_string())
+    } else {
+        Some(time.format("%m-%d %H:%M").to_string())
+    }
+}
+
+fn copy_icon_button(
+    id: String,
+    text: String,
+    label: &'static str,
+    cx: &mut Context<AgentPanel>,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .size(px(18.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .tooltip(ui::tooltip(label))
+        .hover(|style| style.bg(rgb(theme::colors().hover)))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        }))
+        .child(ui::icon("copy", 10., theme::colors().faint))
+}
+
+fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "search_papers"
+        | "search_crossref"
+        | "search_arxiv"
+        | "search_semantic_scholar"
+        | "web_search"
+        | "grep"
+        | "file_search" => "search",
+        "fetch_url" | "web_fetch" | "workspace_page_read" | "workspace_page_act" => "globe",
+        "library_list"
+        | "library_get"
+        | "library_stats"
+        | "library_duplicates"
+        | "library_merge"
+        | "library_export"
+        | "library_import"
+        | "library_import_pdf"
+        | "library_import_file"
+        | "library_scan_dir"
+        | "zotero_import"
+        | "collection_list"
+        | "collection_create"
+        | "collection_update"
+        | "collection_delete"
+        | "collection_items"
+        | "tag_list"
+        | "tag_rename"
+        | "tag_delete"
+        | "reading_status_set"
+        | "reading_status_list"
+        | "relation_add"
+        | "relation_remove"
+        | "project_list"
+        | "project_create"
+        | "project_update"
+        | "project_delete"
+        | "project_items" => "library",
+        "library_add_pdf" | "download" | "export_xlsx" | "export_pptx" | "present" => "download",
+        "library_trash" => "trash",
+        "note_read" | "note_write" | "read" | "file_read" => "file-text",
+        "write" | "edit" | "apply_patch" | "file_write" => "pencil",
+        "todo_write" => "check",
+        "skill" | "skill_list" | "skill_read" => "book-open",
+        "mcp_list"
+        | "load_tools"
+        | "list_mcp_resources"
+        | "list_mcp_resource_templates"
+        | "read_mcp_resource" => "network",
+        "bash" | "pwsh" | "job_list" | "job_output" | "job_kill" => "code",
+        _ if name.starts_with("mcp__") => "network",
+        _ if name.starts_with("pdf_") => "file-text",
+        _ => "settings",
+    }
 }
 
 fn context_limit(agent_config: &config::AgentConfig) -> u64 {
@@ -7198,6 +9361,71 @@ mod tests {
         let repeated = parse_slash_mentions("/read /READ /read", &catalog);
         let skills: Vec<&str> = repeated.skills.iter().map(String::as_str).collect();
         assert_eq!(skills, ["read"]);
+    }
+
+    #[test]
+    fn wrap_long_lines_breaks_only_unbroken_runs() {
+        let prose = "two short words with spaces";
+        assert_eq!(wrap_long_lines(prose, 18), prose);
+
+        let url = format!("https://example.com/{}", "a".repeat(60));
+        let wrapped = wrap_long_lines(&url, 18);
+        assert!(wrapped.lines().count() > 1);
+        assert!(
+            wrapped.lines().all(|line| line.chars().count() <= 18),
+            "an unbroken URL must be split"
+        );
+    }
+
+    #[test]
+    fn wrap_long_lines_counts_cjk_as_two_cells() {
+        let wrapped = wrap_long_lines(&"汉".repeat(20), 10);
+        assert_eq!(wrapped.lines().count(), 4);
+        assert!(wrapped.lines().all(|line| line.chars().count() == 5));
+    }
+
+    #[test]
+    fn old_saved_messages_default_to_no_timestamps() {
+        let message: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "hello",
+            "tool_calls": [],
+            "tool_call_id": null
+        }))
+        .expect("old history remains readable");
+        assert_eq!(message.created_at, None);
+        assert_eq!(message.completed_at, None);
+        assert_eq!(message.duration_ms, None);
+
+        let message: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": "done",
+            "tool_calls": [],
+            "tool_call_id": null,
+            "created_at": 10,
+            "completed_at": 15
+        }))
+        .expect("timed message");
+        assert_eq!(message.created_at, Some(10));
+        assert_eq!(message.completed_at, Some(15));
+    }
+
+    #[test]
+    fn tool_durations_use_ms_below_one_second() {
+        assert_eq!(format_tool_duration(12), "12ms");
+        assert_eq!(format_tool_duration(999), "999ms");
+        assert_eq!(format_tool_duration(1_234), "1.23s");
+        assert_eq!(format_tool_duration(12_400), "12.4s");
+    }
+
+    #[test]
+    fn tool_icons_cover_the_main_tool_families() {
+        assert_eq!(tool_icon("search_papers"), "search");
+        assert_eq!(tool_icon("library_get"), "library");
+        assert_eq!(tool_icon("note_write"), "file-text");
+        assert_eq!(tool_icon("bash"), "code");
+        assert_eq!(tool_icon("mcp__server__tool"), "network");
+        assert_eq!(tool_icon("pdf_read"), "file-text");
     }
 
     #[test]

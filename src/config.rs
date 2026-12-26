@@ -35,6 +35,9 @@ pub struct ColumnPref {
 pub struct UiConfig {
     /// Interface and reading font family. `IBM Plex Sans` is bundled.
     pub font_family: String,
+    /// Application UI base size. Mirrors ZCode's 14px default and 12–20px
+    /// range; secondary text and captions derive from it.
+    pub ui_font_size: f32,
     /// Reading text size in points/pixels.
     pub font_size: f32,
     /// Reading line-height multiplier.
@@ -45,6 +48,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             font_family: crate::theme::SANS.to_string(),
+            ui_font_size: crate::theme::UI_FONT_DEFAULT,
             font_size: 15.0,
             line_height: 1.7,
         }
@@ -1085,6 +1089,14 @@ mod tests {
         assert!(config.full_translate.coco_model.is_empty());
         assert_eq!(config.full_translate.coco_output, "both");
         assert!(!config.full_translate.coco_auto_open);
+    }
+
+    #[test]
+    fn older_workspace_configs_get_default_ui_font_size() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        value["ui"].as_object_mut().unwrap().remove("ui_font_size");
+        let config: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(config.ui.ui_font_size, 14.0);
     }
 
     fn provider_with_key(id: &str, api_key: &str) -> crate::agent::config::ProviderConfig {

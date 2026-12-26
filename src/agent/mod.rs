@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod page_bridge;
 pub mod panel;
 pub mod permissions;
+pub mod platform_import;
 pub mod skills;
 pub mod tools;
 
@@ -32,6 +33,18 @@ pub struct ChatMessage {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+    /// Unix seconds when the user sent this turn, or when an assistant step
+    /// started. Older saved conversations leave this empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    /// Unix seconds when an assistant response finished. The last assistant
+    /// message of a turn is also the turn's completion time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
+    /// Wall-clock duration of a tool call, kept out of the model-facing wire
+    /// format but restored into the transcript when reopening a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 impl ChatMessage {

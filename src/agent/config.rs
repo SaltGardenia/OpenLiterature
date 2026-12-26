@@ -2,9 +2,10 @@
 //!
 //! Providers are stored in the portable workspace config, while API keys live
 //! in a machine-local secret store next to the workspace locator. On first
-//! launch we also import OpenAI-compatible providers that ZCode keeps in
+//! launch we also import providers that ZCode keeps in
 //! `~/.zcode/v2/provider_config.json`, which is how the `mavis` model route
-//! becomes available without copying secrets into the source tree.
+//! becomes available without copying secrets into the source tree. Other agent
+//! apps are imported on demand through [`super::platform_import`].
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -36,17 +37,46 @@ pub fn push_model_id(models: &mut Vec<String>, model: &str) -> bool {
     true
 }
 
+/// Wire protocol used by a provider. Imports preserve the protocol the source
+/// application was configured with instead of assuming every endpoint speaks
+/// OpenAI chat completions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiFormat {
+    #[default]
+    Openai,
+    Anthropic,
+}
+
+impl ApiFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Openai => "OpenAI compatible",
+            Self::Anthropic => "Anthropic Messages",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    /// Wire protocol. Older workspace configs omit it and therefore default to
+    /// OpenAI chat completions.
+    #[serde(default)]
+    pub api_format: ApiFormat,
     /// Loaded from the machine-local secret store, never serialized into the
     /// synced workspace config.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
     pub models: Vec<String>,
+    /// Models the user switched off. They stay in `models` so the settings page
+    /// can show them with the switch off and test them, but routing never
+    /// selects them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_models: Vec<String>,
     /// Optional per-model context window in tokens. Values below 1k are
     /// treated as unset so an accidental zero cannot disable compaction.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -60,8 +90,10 @@ impl Default for ProviderConfig {
             id: String::new(),
             name: String::new(),
             base_url: String::new(),
+            api_format: ApiFormat::Openai,
             api_key: String::new(),
             models: Vec::new(),
+            disabled_models: Vec::new(),
             context_limits: BTreeMap::new(),
             enabled: true,
         }
@@ -71,10 +103,23 @@ impl Default for ProviderConfig {
 impl ProviderConfig {
     pub fn endpoint(&self) -> String {
         let base = self.base_url.trim().trim_end_matches('/');
-        if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
+        match self.api_format {
+            ApiFormat::Openai => {
+                if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else {
+                    format!("{base}/chat/completions")
+                }
+            }
+            ApiFormat::Anthropic => {
+                if base.ends_with("/messages") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
         }
     }
 
@@ -101,10 +146,45 @@ impl ProviderConfig {
         push_model_id(&mut self.models, model)
     }
 
+    pub fn model_enabled(&self, model: &str) -> bool {
+        !self
+            .disabled_models
+            .iter()
+            .any(|disabled| disabled == model)
+    }
+
+    /// Switch one model on or off. Blank and unknown model IDs are ignored so
+    /// a stale UI event cannot introduce a model that is not in the list.
+    pub fn set_model_enabled(&mut self, model: &str, enabled: bool) {
+        let model = model.trim();
+        if model.is_empty() || !self.models.iter().any(|current| current == model) {
+            return;
+        }
+        if enabled {
+            self.disabled_models.retain(|current| current != model);
+        } else if self.model_enabled(model) {
+            self.disabled_models.push(model.to_string());
+        }
+    }
+
+    /// Models offered for routing, in the configured order.
+    pub fn enabled_models(&self) -> impl Iterator<Item = &String> {
+        self.models.iter().filter(|model| self.model_enabled(model))
+    }
+
     /// Remove a single model and its context override. Other models stay.
     pub fn remove_model(&mut self, model: &str) {
         self.models.retain(|existing| existing != model);
+        self.disabled_models.retain(|existing| existing != model);
         self.context_limits.remove(model);
+    }
+
+    /// Drop per-model state for models that are no longer offered.
+    pub fn prune_model_state(&mut self) {
+        self.disabled_models
+            .retain(|model| self.models.iter().any(|current| current == model));
+        self.context_limits
+            .retain(|model, _| self.models.iter().any(|current| current == model));
     }
 }
 
@@ -203,19 +283,29 @@ impl AgentConfig {
         self.providers.iter().find(|provider| provider.id == id)
     }
 
-    /// The provider and model a request should use. A stale or missing active
-    /// model falls back to the provider's first model.
+    /// The provider and model a request should use. Disabled providers and
+    /// disabled models are never routed; a stale selection falls back to the
+    /// first enabled model of the active provider, then to any other enabled
+    /// provider.
     pub fn active_route(&self) -> Option<(&ProviderConfig, String)> {
         let provider = self
             .active_provider
             .as_deref()
             .and_then(|id| self.provider(id))
-            .or_else(|| self.providers.iter().find(|provider| provider.enabled))?;
+            .filter(|provider| provider.enabled && provider.enabled_models().next().is_some())
+            .or_else(|| {
+                self.providers
+                    .iter()
+                    .find(|provider| provider.enabled && provider.enabled_models().next().is_some())
+            })?;
         let model = self
             .active_model
             .clone()
-            .filter(|model| provider.models.iter().any(|candidate| candidate == model))
-            .or_else(|| provider.models.first().cloned())?;
+            .filter(|model| {
+                provider.models.iter().any(|candidate| candidate == model)
+                    && provider.model_enabled(model)
+            })
+            .or_else(|| provider.enabled_models().next().cloned())?;
         Some((provider, model))
     }
 
@@ -230,20 +320,16 @@ impl AgentConfig {
             self.active_model = Some(model);
             return;
         }
-        if let Some(provider) = self.providers.iter().find(|provider| provider.enabled) {
-            self.active_provider = Some(provider.id.clone());
-            self.active_model = provider.models.first().cloned();
-        } else {
-            self.active_provider = None;
-            self.active_model = None;
-        }
+        self.active_provider = None;
+        self.active_model = None;
     }
 
     pub fn set_active(&mut self, provider_id: &str, model: &str) {
-        if self
-            .provider(provider_id)
-            .is_some_and(|provider| provider.models.iter().any(|candidate| candidate == model))
-        {
+        if self.provider(provider_id).is_some_and(|provider| {
+            provider.enabled
+                && provider.models.iter().any(|candidate| candidate == model)
+                && provider.model_enabled(model)
+        }) {
             self.active_provider = Some(provider_id.to_string());
             self.active_model = Some(model.to_string());
         }
@@ -264,17 +350,28 @@ impl AgentConfig {
             normalize_url(&provider.base_url) == normalized && provider.name == incoming.name
         }) {
             if !incoming.api_key.trim().is_empty() {
-                existing.api_key = incoming.api_key;
+                existing.api_key = std::mem::take(&mut incoming.api_key);
             }
+            // The source application is authoritative for how its endpoint is
+            // spoken to; keeping an old protocol after a re-import would break
+            // the provider.
+            existing.api_format = incoming.api_format;
+            let incoming_disabled = incoming.disabled_models.clone();
             for model in incoming.models.drain(..) {
                 if !existing.models.iter().any(|current| current == &model) {
+                    if incoming_disabled.iter().any(|disabled| disabled == &model) {
+                        existing.disabled_models.push(model.clone());
+                    }
                     existing.models.push(model);
                 }
             }
-            existing.enabled = true;
+            // Existing providers keep their own on/off choice: an explicit
+            // import must not silently re-enable a provider the user disabled.
+            existing.prune_model_state();
             return false;
         }
         incoming.id = self.unique_provider_id(&incoming.id, &incoming.name);
+        incoming.prune_model_state();
         self.providers.push(incoming);
         true
     }
@@ -338,29 +435,69 @@ pub fn zcode_config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".zcode").join("v2").join("provider_config.json"))
 }
 
-/// Read OpenAI-compatible providers from ZCode's provider configuration.
-/// Returns an empty list when ZCode is not installed.
-pub fn read_zcode_providers() -> Result<Vec<ProviderConfig>, String> {
-    let Some(path) = zcode_config_path() else {
-        return Ok(Vec::new());
+/// Result of inspecting one platform's local configuration. The settings page
+/// caches these so opening the import panel does not read files on every frame.
+#[derive(Clone, Debug, Default)]
+pub struct ZCodeScan {
+    pub path: Option<PathBuf>,
+    pub providers: Vec<ProviderConfig>,
+    pub skipped: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub fn scan_zcode() -> ZCodeScan {
+    let path = zcode_config_path();
+    let mut scan = ZCodeScan {
+        path: path.clone(),
+        ..ZCodeScan::default()
+    };
+    let Some(path) = path else {
+        return scan;
     };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("读取 {} 失败：{error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return scan,
+        Err(error) => {
+            scan.error = Some(format!("读取 {} 失败：{error}", path.display()));
+            return scan;
+        }
     };
-    let value: Value =
-        serde_json::from_str(&text).map_err(|error| format!("解析 ZCode 配置失败：{error}"))?;
-    Ok(parse_zcode_providers(&value))
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            scan.error = Some(format!("解析 ZCode 配置失败：{error}"));
+            return scan;
+        }
+    };
+    let (providers, skipped) = parse_zcode_providers_with_skips(&value);
+    scan.providers = providers;
+    scan.skipped = skipped;
+    scan
 }
 
+/// Read providers from ZCode's provider configuration. Returns an empty list
+/// when ZCode is not installed.
+pub fn read_zcode_providers() -> Result<Vec<ProviderConfig>, String> {
+    let scan = scan_zcode();
+    if let Some(error) = scan.error {
+        return Err(error);
+    }
+    Ok(scan.providers)
+}
+
+#[cfg(test)]
 fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
+    parse_zcode_providers_with_skips(value).0
+}
+
+fn parse_zcode_providers_with_skips(value: &Value) -> (Vec<ProviderConfig>, Vec<String>) {
     let mut output = Vec::new();
+    let mut skipped = Vec::new();
     let Some(rules) = value
         .pointer("/config/providerConfigRules/providerRules")
         .and_then(Value::as_array)
     else {
-        return output;
+        return (output, skipped);
     };
     let model_rules = value
         .pointer("/config/modelConfigRules/providerModelRules")
@@ -377,7 +514,8 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .unwrap_or_default()
             .trim();
         let enabled = rule.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if !enabled || name.is_empty() || provider_id.is_empty() {
+        if name.is_empty() || provider_id.is_empty() {
+            skipped.push("一个 ZCode 供应商缺少名称或 ID".to_string());
             continue;
         }
         let config = rule.get("config").unwrap_or(&Value::Null);
@@ -385,9 +523,15 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .pointer("/api/type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if api_type != "openai-chat-completions" {
-            continue;
-        }
+        // ZCode treats a missing api type as Anthropic Messages.
+        let api_format = match api_type {
+            "" | "anthropic" | "anthropic-messages" => ApiFormat::Anthropic,
+            "openai-chat-completions" => ApiFormat::Openai,
+            other => {
+                skipped.push(format!("{name} 使用 {other} 协议，暂不支持"));
+                continue;
+            }
+        };
         let access_type = config
             .pointer("/access/type")
             .and_then(Value::as_str)
@@ -398,6 +542,7 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .unwrap_or_default()
             .to_string();
         if access_type != "api-key" && api_key.is_empty() {
+            skipped.push(format!("{name} 使用账号登录或缺少 API Key"));
             continue;
         }
         let base_url = config
@@ -407,10 +552,12 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             .trim()
             .to_string();
         if base_url.is_empty() {
+            skipped.push(format!("{name} 缺少 Base URL"));
             continue;
         }
 
         let mut models = Vec::new();
+        let mut disabled_models = Vec::new();
         if let Some(model_rules) = model_rules {
             for model in model_rules {
                 if model.get("providerId").and_then(Value::as_str) != Some(provider_id) {
@@ -421,13 +568,16 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim();
-                if model_id.is_empty()
-                    || model.pointer("/config/enabled").and_then(Value::as_bool) == Some(false)
-                {
+                if model_id.is_empty() {
                     continue;
                 }
                 if !models.iter().any(|current| current == model_id) {
                     models.push(model_id.to_string());
+                }
+                if model.pointer("/config/enabled").and_then(Value::as_bool) == Some(false)
+                    && !disabled_models.iter().any(|current| current == model_id)
+                {
+                    disabled_models.push(model_id.to_string());
                 }
             }
         }
@@ -436,13 +586,15 @@ fn parse_zcode_providers(value: &Value) -> Vec<ProviderConfig> {
             id: provider_id.to_string(),
             name: name.to_string(),
             base_url,
+            api_format,
             api_key,
             models,
+            disabled_models,
             context_limits: BTreeMap::new(),
-            enabled: true,
+            enabled,
         });
     }
-    output
+    (output, skipped)
 }
 
 /// Merge ZCode's providers into the agent config. Existing providers keep
@@ -459,7 +611,12 @@ pub fn import_zcode_into(config: &mut AgentConfig) -> Result<usize, String> {
                 .iter()
                 .find(|provider| provider.name.to_ascii_lowercase().contains("marvis"))
             {
-                if let Some(model) = provider.models.last() {
+                if let Some(model) = provider
+                    .models
+                    .iter()
+                    .rev()
+                    .find(|model| provider.model_enabled(model))
+                {
                     config.active_provider = Some(provider.id.clone());
                     config.active_model = Some(model.clone());
                 }
@@ -522,6 +679,18 @@ mod tests {
                                 "access": {"type": "api-key", "apiKey": "secret"},
                                 "api": {"type": "anthropic", "baseUrl": "https://example.com"}
                             }
+                        },
+                        {
+                            "providerId": "wb",
+                            "providerName": "wb",
+                            "enabled": false,
+                            "config": {
+                                "access": {"type": "api-key", "apiKey": "123456"},
+                                "api": {
+                                    "type": "openai-chat-completions",
+                                    "baseUrl": "http://127.0.0.1:7863/v1"
+                                }
+                            }
                         }
                     ]
                 },
@@ -531,20 +700,43 @@ mod tests {
                             "providerId": "new-provider-3",
                             "modelId": "deepseek-v4-1-flash-261017",
                             "config": {"enabled": true}
+                        },
+                        {
+                            "providerId": "new-provider-3",
+                            "modelId": "deepseek-reasoner",
+                            "config": {"enabled": false}
+                        },
+                        {
+                            "providerId": "wb",
+                            "modelId": "hy4flash-free",
+                            "config": {"enabled": false}
                         }
                     ]
                 }
             }
         });
         let providers = parse_zcode_providers(&value);
-        assert_eq!(providers.len(), 1);
+        assert_eq!(providers.len(), 3);
         assert_eq!(providers[0].name, "marvis");
+        assert_eq!(providers[0].api_format, ApiFormat::Openai);
+        assert!(providers[0].enabled);
         assert_eq!(providers[0].base_url, "http://127.0.0.1:4605/v1");
-        assert_eq!(providers[0].models, ["deepseek-v4-1-flash-261017"]);
+        assert_eq!(
+            providers[0].models,
+            ["deepseek-v4-1-flash-261017", "deepseek-reasoner"]
+        );
+        assert_eq!(providers[0].disabled_models, ["deepseek-reasoner"]);
         assert_eq!(
             providers[0].endpoint(),
             "http://127.0.0.1:4605/v1/chat/completions"
         );
+        assert_eq!(providers[1].name, "Anthropic");
+        assert_eq!(providers[1].api_format, ApiFormat::Anthropic);
+        assert_eq!(providers[1].endpoint(), "https://example.com/v1/messages");
+        assert_eq!(providers[2].name, "wb");
+        assert!(!providers[2].enabled);
+        assert_eq!(providers[2].models, ["hy4flash-free"]);
+        assert_eq!(providers[2].disabled_models, ["hy4flash-free"]);
     }
 
     #[test]
@@ -556,6 +748,8 @@ mod tests {
                 base_url: "https://example.com/v1".into(),
                 api_key: String::new(),
                 models: vec!["a".into(), "b".into()],
+                disabled_models: Vec::new(),
+                api_format: ApiFormat::Openai,
                 context_limits: BTreeMap::new(),
                 enabled: true,
             }],
@@ -570,6 +764,134 @@ mod tests {
     }
 
     #[test]
+    fn active_route_skips_disabled_models_and_uses_the_next_enabled_one() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["a".into(), "b".into()],
+            disabled_models: vec!["a".into()],
+            api_format: ApiFormat::Openai,
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        provider.set_context_limit("a", 32_000);
+        let mut config = AgentConfig {
+            providers: vec![provider],
+            active_provider: Some("p".into()),
+            active_model: Some("a".into()),
+            ..AgentConfig::default()
+        };
+        config.ensure_active();
+        assert_eq!(config.active_model.as_deref(), Some("b"));
+        let (_, model) = config.active_route().unwrap();
+        assert_eq!(model, "b");
+        assert_eq!(config.active_context_limit(), None);
+
+        config.set_active("p", "a");
+        assert_eq!(config.active_model.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn disabling_a_provider_moves_the_route_to_another_enabled_provider() {
+        let provider = |id: &str, models: &[&str], enabled: bool| ProviderConfig {
+            id: id.into(),
+            name: id.into(),
+            base_url: format!("https://{id}.example/v1"),
+            api_key: String::new(),
+            models: models.iter().map(|model| (*model).into()).collect(),
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
+            context_limits: BTreeMap::new(),
+            enabled,
+        };
+        let mut config = AgentConfig {
+            providers: vec![
+                provider("first", &["a"], false),
+                provider("second", &["b"], true),
+            ],
+            active_provider: Some("first".into()),
+            active_model: Some("a".into()),
+            ..AgentConfig::default()
+        };
+        let (active, model) = config.active_route().unwrap();
+        assert_eq!(active.id, "second");
+        assert_eq!(model, "b");
+        config.ensure_active();
+        assert_eq!(config.active_provider.as_deref(), Some("second"));
+        assert_eq!(config.active_model.as_deref(), Some("b"));
+
+        config.providers[1].enabled = false;
+        assert!(config.active_route().is_none());
+        config.ensure_active();
+        assert!(config.active_provider.is_none());
+        assert!(config.active_model.is_none());
+    }
+
+    #[test]
+    fn model_switches_round_trip_and_removal_clears_their_state() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["a".into(), "b".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        provider.set_model_enabled("b", false);
+        assert!(provider.model_enabled("a"));
+        assert!(!provider.model_enabled("b"));
+        assert_eq!(
+            provider.enabled_models().cloned().collect::<Vec<_>>(),
+            vec!["a".to_string()]
+        );
+        provider.set_model_enabled("b", true);
+        assert!(provider.model_enabled("b"));
+        provider.set_model_enabled("missing", false);
+        assert_eq!(provider.disabled_models.len(), 0);
+        provider.set_model_enabled("a", false);
+        provider.set_context_limit("a", 64_000);
+        provider.remove_model("a");
+        assert_eq!(provider.models, ["b"]);
+        assert!(provider.disabled_models.is_empty());
+        assert_eq!(provider.context_limit_for("a"), None);
+    }
+
+    #[test]
+    fn disabled_models_serialize_only_when_configured() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: String::new(),
+            models: vec!["a".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
+            context_limits: BTreeMap::new(),
+            enabled: true,
+        };
+        let empty = serde_json::to_value(&provider).unwrap();
+        assert!(empty.get("disabled_models").is_none());
+        provider.set_model_enabled("a", false);
+        let saved = serde_json::to_value(&provider).unwrap();
+        assert_eq!(saved["disabled_models"][0], "a");
+        let older: ProviderConfig = serde_json::from_value(json!({
+            "id": "p",
+            "name": "P",
+            "base_url": "https://example.com/v1",
+            "api_key": "",
+            "models": ["a"],
+            "enabled": true
+        }))
+        .unwrap();
+        assert!(older.disabled_models.is_empty());
+    }
+
+    #[test]
     fn context_limits_are_per_model_and_ignore_invalid_values() {
         let mut provider = ProviderConfig {
             id: "p".into(),
@@ -577,6 +899,8 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: String::new(),
             models: vec!["a".into(), "b".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -612,6 +936,8 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: String::new(),
             models: vec!["a".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -630,6 +956,8 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: String::new(),
             models: vec!["a".into(), "b".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -654,6 +982,8 @@ mod tests {
             base_url: "http://127.0.0.1:4605/v1/".into(),
             api_key: "secret".into(),
             models: vec!["deepseek-v4-1-flash-261017".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -687,6 +1017,8 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: String::new(),
             models: vec!["alpha".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -704,6 +1036,8 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: String::new(),
             models: vec!["alpha".into(), "beta".into()],
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         };
@@ -712,5 +1046,24 @@ mod tests {
         assert_eq!(provider.models, ["beta"]);
         assert_eq!(provider.context_limit_for("alpha"), None);
         assert_eq!(provider.context_limit_for("beta"), None);
+    }
+    #[test]
+    fn builds_endpoints_for_both_supported_protocols() {
+        let mut provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://api.example.com/v1".into(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            provider.endpoint(),
+            "https://api.example.com/v1/chat/completions"
+        );
+        provider.api_format = ApiFormat::Anthropic;
+        assert_eq!(provider.endpoint(), "https://api.example.com/v1/messages");
+        provider.base_url = "https://api.example.com".into();
+        assert_eq!(provider.endpoint(), "https://api.example.com/v1/messages");
+        provider.base_url = "https://api.example.com/v1/messages".into();
+        assert_eq!(provider.endpoint(), "https://api.example.com/v1/messages");
     }
 }

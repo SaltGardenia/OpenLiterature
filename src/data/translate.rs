@@ -5,13 +5,17 @@
 //! agent's active route. Agent translation only runs after the user explicitly
 //! picks a provider/model on the translation settings page.
 
-use std::{fmt::Write as _, time::Duration};
+use std::{fmt::Write as _, sync::atomic::AtomicBool, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    agent::config::{AgentConfig, load_agent},
+    agent::{
+        ChatMessage,
+        config::{AgentConfig, ApiFormat, load_agent},
+        llm,
+    },
     config::TranslateConfig,
     i18n::tr,
 };
@@ -112,6 +116,7 @@ pub struct AgentRoute {
     pub model: String,
     pub endpoint: String,
     pub api_key: String,
+    pub api_format: ApiFormat,
 }
 
 pub fn explicit_agent_route(agent: &AgentConfig, settings: &TranslateConfig) -> Result<AgentRoute> {
@@ -157,11 +162,18 @@ pub fn explicit_agent_route(agent: &AgentConfig, settings: &TranslateConfig) -> 
             format!("Model {model} is no longer offered by that provider")
         ));
     }
+    if !provider.model_enabled(model) {
+        bail!(tr!(
+            format!("模型 {model} 已停用，请在模型设置中启用"),
+            format!("Model {model} is disabled; enable it in Settings → Models")
+        ));
+    }
     Ok(AgentRoute {
         provider_name: provider.name.clone(),
         model: model.to_string(),
         endpoint: provider.endpoint(),
         api_key: provider.api_key.clone(),
+        api_format: provider.api_format,
     })
 }
 
@@ -232,6 +244,28 @@ fn translate_with_agent(
     settings: &TranslateConfig,
     text: &str,
 ) -> Result<String> {
+    if route.api_format == ApiFormat::Anthropic {
+        let cancel = AtomicBool::new(false);
+        let result = llm::stream_chat_anthropic(
+            &route.provider_name,
+            &route.endpoint,
+            &route.api_key,
+            &route.model,
+            &build_system_prompt(settings),
+            &[ChatMessage::user(text)],
+            &[],
+            &cancel,
+            |_| {},
+        )?;
+        let content = result.content.trim().to_string();
+        if content.is_empty() {
+            bail!(tr!(
+                "模型没有返回翻译内容",
+                "The model returned an empty translation"
+            ));
+        }
+        return Ok(content);
+    }
     let body = json!({
         "model": route.model,
         "messages": [
@@ -397,6 +431,8 @@ mod tests {
             base_url: format!("https://{id}.example/v1"),
             api_key: format!("{id}-secret"),
             models: models.iter().map(|model| (*model).into()).collect(),
+            disabled_models: Vec::new(),
+            api_format: ApiFormat::Openai,
             context_limits: BTreeMap::new(),
             enabled: true,
         }

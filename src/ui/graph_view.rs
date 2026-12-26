@@ -362,13 +362,13 @@ impl GraphView {
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().text))
                                 .child(label),
                         )
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(value),
@@ -401,7 +401,7 @@ impl GraphView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("外观", "APPEARANCE")),
@@ -430,7 +430,7 @@ impl GraphView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("箭头", "Arrows")),
                     )
@@ -496,7 +496,7 @@ impl GraphView {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("播放动画", "Replay layout")),
                     ),
@@ -504,7 +504,7 @@ impl GraphView {
             .child(ui::divider())
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ui_text(10.5))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(tr!("力度", "FORCES")),
@@ -607,8 +607,8 @@ impl Render for GraphView {
                             .px(px(3.))
                             .rounded_sm()
                             .bg(rgb(theme::colors().bg))
-                            .text_size(px(9.))
-                            .line_height(px(12.))
+                            .text_size(theme::ui_text(9.))
+                            .line_height(theme::ui_text(12.))
                             .text_color(rgba(with_alpha(label_color, text_opacity)))
                             .child(label),
                     )
@@ -719,14 +719,14 @@ impl Render for GraphView {
                     .border_color(rgb(theme::colors().border))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("关系图谱", "GRAPH")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!(
@@ -747,7 +747,7 @@ impl Render for GraphView {
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "滚轮缩放 · 拖动节点 · 按住空白移动画布",
@@ -786,7 +786,7 @@ impl Render for GraphView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().text))
                                     .child("−"),
                             ),
@@ -795,7 +795,7 @@ impl Render for GraphView {
                         div()
                             .min_w(px(34.))
                             .text_center()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(format!("{:.0}%", self.zoom * 100.0)),
@@ -817,7 +817,7 @@ impl Render for GraphView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().text))
                                     .child("+"),
                             ),

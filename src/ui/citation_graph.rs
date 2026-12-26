@@ -1357,7 +1357,7 @@ impl CitationGraphPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(if active {
                                 theme::semibold()
                             } else {
@@ -1396,15 +1396,15 @@ impl CitationGraphPage {
                     .min_w(px(360.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("LOCAL CITATION NETWORK"),
                     )
                     .child(
                         div()
-                            .text_size(px(30.))
-                            .line_height(px(34.))
+                            .text_size(theme::ui_text(30.))
+                            .line_height(theme::ui_text(34.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("引用关系图", "Citation graph")),
@@ -1412,8 +1412,8 @@ impl CitationGraphPage {
                     .child(
                         div()
                             .max_w(px(720.))
-                            .text_size(px(10.5))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(subtitle),
                     ),
@@ -1449,7 +1449,7 @@ impl CitationGraphPage {
                                     .child(ui::icon("download", 10., theme::colors().muted))
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(theme::ui_text(9.))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("导出 JSON", "Export JSON")),
                                     ),
@@ -1472,7 +1472,7 @@ impl CitationGraphPage {
                                     .child(ui::icon("refresh", 10., theme::colors().bg))
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(theme::ui_text(9.))
                                             .text_color(rgb(theme::colors().bg))
                                             .child(match &self.sync {
                                                 SyncState::Loading { .. } => {
@@ -1518,7 +1518,7 @@ impl CitationGraphPage {
             .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().muted))
                     .child(label),
@@ -1548,14 +1548,14 @@ impl CitationGraphPage {
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(message),
                         )
                         .child(div().flex_1())
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format!("{done}/{total}")),
@@ -1589,7 +1589,7 @@ impl CitationGraphPage {
                 .child(ui::icon("check", 11., theme::colors().green))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .text_color(rgb(theme::colors().muted))
                         .child(notice.clone()),
                 );
@@ -1608,7 +1608,7 @@ impl CitationGraphPage {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .text_color(rgb(theme::colors().text))
                         .child(tr!(
                             format!("OpenAlex 同步失败：{error}"),
@@ -1630,7 +1630,7 @@ impl CitationGraphPage {
                         .on_click(cx.listener(|this, _, _, cx| this.start_sync(false, cx)))
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("重试", "Retry")),
                         ),
@@ -1649,7 +1649,7 @@ impl CitationGraphPage {
                 .child(ui::icon("check", 10., theme::colors().green))
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().muted))
                         .child(message.clone()),
                 );
@@ -1804,7 +1804,7 @@ impl CitationGraphPage {
                             .ml(px(-18.))
                             .w(px(36.))
                             .text_align(TextAlign::Center)
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(label.clone()),
@@ -1815,7 +1815,7 @@ impl CitationGraphPage {
                         .absolute()
                         .right_3()
                         .top_2()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("较早 ← 年份 → 较新", "OLDER ← YEAR → NEWER")),
@@ -1830,7 +1830,7 @@ impl CitationGraphPage {
                             .left_2()
                             .mt(px(-6.))
                             .w(px(34.))
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(label.clone()),
@@ -1841,7 +1841,7 @@ impl CitationGraphPage {
                         .absolute()
                         .right_3()
                         .top_2()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("较新 ↑ / 较早 ↓", "NEWER ↑ / OLDER ↓")),
@@ -1859,7 +1859,7 @@ impl CitationGraphPage {
                     .justify_center()
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "当前范围没有带年份的文献，无法排布引用网络。",
@@ -1877,7 +1877,7 @@ impl CitationGraphPage {
                         .absolute()
                         .left_3()
                         .bottom_3()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
                             "尚未取得引用关系，点击「同步 OpenAlex」补全。",
@@ -1899,10 +1899,15 @@ impl CitationGraphPage {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().text_size(px(9.)).text_color(rgb(color)).child(glyph))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(color))
+                            .child(glyph),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(theme::colors().faint))
                             .child(label),
                     ),
@@ -1915,7 +1920,7 @@ impl CitationGraphPage {
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!("颜色", "Color")),
                 )
@@ -1928,7 +1933,7 @@ impl CitationGraphPage {
                 )
                 .child(
                     div()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(match self.color_mode {
@@ -1939,7 +1944,7 @@ impl CitationGraphPage {
         );
         legend = legend.child(
             div()
-                .text_size(px(8.5))
+                .text_size(theme::ui_text(8.5))
                 .text_color(rgb(theme::colors().faint))
                 .child(tr!(
                     "箭头由施引文献指向被引文献 · 点击查看 · 双击打开",
@@ -2050,8 +2055,8 @@ impl CitationGraphPage {
                     .w_full()
                     .truncate()
                     .text_align(TextAlign::Center)
-                    .text_size(px(7.5))
-                    .line_height(px(10.))
+                    .text_size(theme::ui_text(7.5))
+                    .line_height(theme::ui_text(10.))
                     .text_color(rgb(label_color))
                     .child(article.node_label()),
             )
@@ -2083,7 +2088,7 @@ impl CitationGraphPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_layout(layout, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -2117,7 +2122,7 @@ impl CitationGraphPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_color_mode(mode, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -2171,7 +2176,7 @@ impl CitationGraphPage {
                             .on_click(cx.listener(|this, _, _, cx| this.adjust_max_side(-4, cx)))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(theme::ui_text(11.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child("−"),
                             ),
@@ -2180,7 +2185,7 @@ impl CitationGraphPage {
                         div()
                             .w(px(22.))
                             .text_align(TextAlign::Center)
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().text))
                             .child(self.max_side.to_string()),
@@ -2200,7 +2205,7 @@ impl CitationGraphPage {
                             .on_click(cx.listener(|this, _, _, cx| this.adjust_max_side(4, cx)))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(theme::ui_text(11.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child("+"),
                             ),
@@ -2227,8 +2232,8 @@ impl CitationGraphPage {
                         .py(px(12.))
                         .child(
                             div()
-                                .text_size(px(10.))
-                                .line_height(px(16.))
+                                .text_size(theme::ui_text(10.))
+                                .line_height(theme::ui_text(16.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(tr!(
                                     "引用关系图会在打开时自动从 OpenAlex 同步种子文献的参考文献与施引文献。节点按年份排布，形状区分种子、被引和施引角色。",
@@ -2237,8 +2242,8 @@ impl CitationGraphPage {
                         )
                         .child(
                             div()
-                                .text_size(px(9.))
-                                .line_height(px(14.))
+                                .text_size(theme::ui_text(9.))
+                                .line_height(theme::ui_text(14.))
                                 .text_color(rgb(theme::colors().faint))
                                 .child(tr!(
                                     "提示：双击节点可打开库内条目或浏览器链接；在详情里可以把库内文献切换为新的种子。",
@@ -2274,13 +2279,13 @@ impl CitationGraphPage {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(theme::ui_text(13.))
                             .text_color(rgb(glyph_color))
                             .child(article.glyph()),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().muted))
                             .child(article.role_label()),
                     )
@@ -2294,16 +2299,16 @@ impl CitationGraphPage {
             )
             .child(
                 div()
-                    .text_size(px(14.))
-                    .line_height(px(19.))
+                    .text_size(theme::ui_text(14.))
+                    .line_height(theme::ui_text(19.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(article.title.clone()),
             )
             .child(
                 div()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().muted))
                     .child(article.author_line()),
             )
@@ -2313,7 +2318,7 @@ impl CitationGraphPage {
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(article.year.map(|year| year.to_string()).unwrap_or_else(|| "—".into()))
@@ -2351,7 +2356,7 @@ impl CitationGraphPage {
                                 .child(ui::icon("book-open", 11., theme::colors().bg))
                                 .child(
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(theme::ui_text(9.))
                                         .text_color(rgb(theme::colors().bg))
                                         .child(tr!("打开条目", "Open item")),
                                 ),
@@ -2378,7 +2383,7 @@ impl CitationGraphPage {
                                 .child(ui::icon("external-link", 10., theme::colors().text))
                                 .child(
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(theme::ui_text(9.))
                                         .text_color(rgb(theme::colors().text))
                                         .child(tr!("打开链接", "Open link")),
                                 ),
@@ -2407,7 +2412,7 @@ impl CitationGraphPage {
                                     .child(ui::icon("network", 10., theme::colors().text))
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(theme::ui_text(9.))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("设为种子", "Use as seed")),
                                     ),
@@ -2418,8 +2423,8 @@ impl CitationGraphPage {
             .when(article.item_id.is_none(), |style| {
                 style.child(
                     div()
-                        .text_size(px(8.5))
-                        .line_height(px(13.))
+                        .text_size(theme::ui_text(8.5))
+                        .line_height(theme::ui_text(13.))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
                             "外部文献，摘要未随 OpenAlex 摘要字段加载；可打开链接查看原文。",
@@ -2432,8 +2437,8 @@ impl CitationGraphPage {
                     div()
                         .max_h(px(116.))
                         .overflow_hidden()
-                        .text_size(px(9.5))
-                        .line_height(px(15.))
+                        .text_size(theme::ui_text(9.5))
+                        .line_height(theme::ui_text(15.))
                         .text_color(rgb(theme::colors().muted))
                         .child(article.abstract_note.clone()),
                 )
@@ -2441,7 +2446,7 @@ impl CitationGraphPage {
             .when(!article.doi.is_empty(), |style| {
                 style.child(
                     div()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(format!("DOI {}", article.doi)),
@@ -2483,7 +2488,7 @@ impl CitationGraphPage {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(if active {
                                 theme::semibold()
                             } else {
@@ -2498,7 +2503,7 @@ impl CitationGraphPage {
                     )
                     .child(
                         div()
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(count.to_string()),
@@ -2560,7 +2565,7 @@ impl CitationGraphPage {
                     }))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().faint))
                             .child("×"),
                     ),
@@ -2577,7 +2582,7 @@ impl CitationGraphPage {
             .gap_2()
             .px(px(6.))
             .py(px(4.))
-            .text_size(px(7.5))
+            .text_size(theme::ui_text(7.5))
             .font_family(theme::MONO)
             .text_color(rgb(theme::colors().faint))
             .child(div().w(px(24.)).child("#"))
@@ -2609,7 +2614,7 @@ impl CitationGraphPage {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "没有匹配的文献。同步 OpenAlex 或调整筛选条件后再试。",
@@ -2663,7 +2668,7 @@ impl CitationGraphPage {
                     .child(
                         div()
                             .w(px(24.))
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("{:02}", index + 1)),
@@ -2678,14 +2683,14 @@ impl CitationGraphPage {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(article.title.clone()),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(8.))
+                                    .text_size(theme::ui_text(8.))
                                     .text_color(rgb(theme::colors().faint))
                                     .child(format!(
                                         "{} · {}",
@@ -2705,7 +2710,7 @@ impl CitationGraphPage {
                         div()
                             .w(px(36.))
                             .text_align(TextAlign::Right)
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(
@@ -2719,7 +2724,7 @@ impl CitationGraphPage {
                         div()
                             .w(px(72.))
                             .text_align(TextAlign::Right)
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(metric),
@@ -2728,7 +2733,7 @@ impl CitationGraphPage {
                         div()
                             .w(px(46.))
                             .text_align(TextAlign::Right)
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .text_color(rgb(role_color))
                             .child(article.role_label()),
                     ),
@@ -2770,7 +2775,7 @@ impl CitationGraphPage {
                     }))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if self.in_library_only {
                                 theme::colors().accent
                             } else {
@@ -2782,7 +2787,7 @@ impl CitationGraphPage {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(if total > rows.len() {
@@ -2832,7 +2837,7 @@ impl CitationGraphPage {
             .items_center()
             .gap_3()
             .flex_wrap()
-            .text_size(px(8.))
+            .text_size(theme::ui_text(8.))
             .font_family(theme::MONO)
             .text_color(rgb(theme::colors().faint))
             .child(format!("{} {}", tr!("种子匹配", "SEEDS"), matched))
@@ -2892,15 +2897,15 @@ impl CitationGraphPage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(8.5))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().faint))
                             .child(detail),
                     ),

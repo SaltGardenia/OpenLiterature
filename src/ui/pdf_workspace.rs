@@ -1242,7 +1242,7 @@ impl PdfWorkspace {
                     .child(ui::icon("arrow-left", 14., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(theme::colors().text))
                             .when(self.reading_mode, |label| label.hidden())
                             .child(tr!("返回", "Back")),
@@ -1266,7 +1266,7 @@ impl PdfWorkspace {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(theme::ui_text(12.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(self.item_title.clone()),
@@ -1274,7 +1274,7 @@ impl PdfWorkspace {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(file_name),
@@ -1310,7 +1310,7 @@ impl PdfWorkspace {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(if self.mode == ReadMode::Page {
                                         theme::colors().text_strong
                                     } else {
@@ -1336,7 +1336,7 @@ impl PdfWorkspace {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(if self.mode == ReadMode::Scroll {
                                         theme::colors().text_strong
                                     } else {
@@ -1370,7 +1370,7 @@ impl PdfWorkspace {
                         div()
                             .min_w(px(52.))
                             .text_center()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(page_label.clone()),
@@ -1397,7 +1397,7 @@ impl PdfWorkspace {
             .when(self.mode == ReadMode::Scroll, |toolbar| {
                 toolbar.child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().muted))
                         .child(page_label),
@@ -1429,7 +1429,7 @@ impl PdfWorkspace {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().text))
                                     .child("−"),
                             ),
@@ -1438,7 +1438,7 @@ impl PdfWorkspace {
                         div()
                             .min_w(px(38.))
                             .text_center()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(format!("{:.0}%", self.zoom * 100.0)),
@@ -1459,7 +1459,7 @@ impl PdfWorkspace {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().text))
                                     .child("+"),
                             ),
@@ -1507,7 +1507,7 @@ impl PdfWorkspace {
                         .child(ui::icon("columns", 12., theme::colors().accent))
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().accent))
                                 .child(tr!("阅读模式", "Reading")),
                         ),
@@ -1571,7 +1571,7 @@ impl PdfWorkspace {
             }))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(theme::ui_text(11.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(if active {
                         theme::colors().accent
@@ -1654,14 +1654,14 @@ impl PdfWorkspace {
                     }))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("线宽", "Width")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().text))
                             .child(style_label),
                     ),
@@ -1669,7 +1669,7 @@ impl PdfWorkspace {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(
@@ -1710,13 +1710,13 @@ impl PdfWorkspace {
                     .child(ui::icon("panel-right", 10., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("注释", "Notes")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(format!("{}", self.annotations.len())),
@@ -1743,7 +1743,7 @@ impl PdfWorkspace {
                     .child(ui::icon("sparkles", 10., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(if self.ocr_running {
                                 tr!("识别中…", "OCR…")
@@ -1912,7 +1912,7 @@ impl PdfWorkspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(if let Some(error) = &view.error {
                         error.clone()
@@ -2241,7 +2241,7 @@ impl PdfWorkspace {
             }))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(theme::ui_text(11.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(if selected {
                         theme::colors().accent
@@ -2387,7 +2387,7 @@ impl PdfWorkspace {
                             .child(ui::icon("globe", 10., theme::colors().accent))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().accent))
                                     .child(tr!("翻译", "Translate")),
@@ -2415,7 +2415,7 @@ impl PdfWorkspace {
                             .child(ui::icon("sparkles", 10., theme::colors().accent))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().accent))
                                     .child(tr!("问问 AI", "Ask AI")),
@@ -2436,7 +2436,7 @@ impl PdfWorkspace {
                             .child(ui::icon("copy", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("复制", "Copy")),
                             ),
@@ -2479,7 +2479,7 @@ impl PdfWorkspace {
                     .child(ui::icon("globe", 12., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("划词翻译", "Selection translation")),
@@ -2515,7 +2515,7 @@ impl PdfWorkspace {
                     .py(px(5.))
                     .child(
                         div()
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("原文", "SOURCE")),
@@ -2524,8 +2524,8 @@ impl PdfWorkspace {
                         div()
                             .max_h(px(50.))
                             .overflow_hidden()
-                            .text_size(px(8.5))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(8.5))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().muted))
                             .child(translation.source.clone()),
                     ),
@@ -2543,7 +2543,7 @@ impl PdfWorkspace {
                 .child(ui::icon("clock", 10., theme::colors().accent))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("正在翻译…", "Translating…")),
                 )
@@ -2556,8 +2556,8 @@ impl PdfWorkspace {
                 .bg(rgb(theme::colors().panel))
                 .px(px(8.))
                 .py(px(6.))
-                .text_size(px(10.))
-                .line_height(px(15.))
+                .text_size(theme::ui_text(10.))
+                .line_height(theme::ui_text(15.))
                 .text_color(rgb(theme::colors().text))
                 .child(text.clone())
                 .into_any_element(),
@@ -2581,8 +2581,8 @@ impl PdfWorkspace {
                         .child(ui::icon("info", 10., theme::colors().orange))
                         .child(
                             div()
-                                .text_size(px(8.5))
-                                .line_height(px(13.))
+                                .text_size(theme::ui_text(8.5))
+                                .line_height(theme::ui_text(13.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(message.clone()),
                         ),
@@ -2607,7 +2607,7 @@ impl PdfWorkspace {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(theme::ui_text(8.5))
                                         .text_color(rgb(theme::colors().accent))
                                         .child(tr!("打开翻译设置", "Open translation settings")),
                                 ),
@@ -2624,7 +2624,7 @@ impl PdfWorkspace {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(8.))
+                        .text_size(theme::ui_text(8.))
                         .text_color(rgb(theme::colors().faint))
                         .child(target),
                 )
@@ -2645,7 +2645,7 @@ impl PdfWorkspace {
                             .child(ui::icon("copy", 9., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("复制", "Copy")),
                             ),
@@ -2666,7 +2666,7 @@ impl PdfWorkspace {
                         .child(ui::icon("refresh", 9., theme::colors().muted))
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("重试", "Retry")),
                         ),
@@ -2749,7 +2749,7 @@ impl PdfWorkspace {
                         }))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(theme::ui_text(11.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(if selected {
                                     theme::colors().accent
@@ -2793,14 +2793,14 @@ impl PdfWorkspace {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(color))
                             .child(Self::annotation_kind_glyph(kind)),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(format!(
                                 "{} · {} {}",
@@ -2839,8 +2839,8 @@ impl PdfWorkspace {
                     .bg(rgb(theme::colors().panel))
                     .px(px(6.))
                     .py(px(4.))
-                    .text_size(px(9.5))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().text))
                     .child(annotation_preview(&text, 240)),
             );
@@ -2848,7 +2848,7 @@ impl PdfWorkspace {
         popup = popup
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(comment_label),
@@ -2868,8 +2868,8 @@ impl PdfWorkspace {
                             .h_full()
                             .w_full()
                             .p(px(5.))
-                            .text_size(px(10.))
-                            .line_height(px(15.)),
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(15.)),
                     ),
             )
             .child(
@@ -2906,7 +2906,7 @@ impl PdfWorkspace {
                                 .child(ui::icon("copy", 10., theme::colors().muted))
                                 .child(
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(theme::ui_text(9.))
                                         .text_color(rgb(theme::colors().text))
                                         .child(tr!("复制文字", "Copy")),
                                 ),
@@ -2930,7 +2930,7 @@ impl PdfWorkspace {
                             .child(ui::icon("trash", 10., theme::colors().red))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().red))
                                     .child(tr!("删除", "Delete")),
                             ),
@@ -2977,7 +2977,7 @@ impl PdfWorkspace {
                 }))
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("全部", "All")),
                 ),
@@ -3023,7 +3023,7 @@ impl PdfWorkspace {
             list = list.child(
                 div()
                     .py(px(28.))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("暂无注释", "No annotations yet")),
             );
@@ -3051,14 +3051,14 @@ impl PdfWorkspace {
                     .border_color(rgb(theme::colors().border_soft))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("注释", "Annotations")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(format!("{}", visible_count)),
@@ -3145,14 +3145,14 @@ impl PdfWorkspace {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(color))
                             .child(Self::annotation_kind_glyph(kind)),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(format!("{} {}", tr!("第", "P"), page)),
@@ -3176,16 +3176,16 @@ impl PdfWorkspace {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().text))
                     .child(preview),
             )
             .when_some(comment_preview, |card, comment| {
                 card.child(
                     div()
-                        .text_size(px(9.))
-                        .line_height(px(13.))
+                        .text_size(theme::ui_text(9.))
+                        .line_height(theme::ui_text(13.))
                         .text_color(rgb(theme::colors().muted))
                         .child(comment),
                 )
@@ -3215,7 +3215,7 @@ impl PdfWorkspace {
                     .border_1()
                     .border_color(rgb(theme::colors().border))
                     .shadow_lg()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(notice.clone()),
             )

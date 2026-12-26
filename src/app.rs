@@ -2003,7 +2003,7 @@ impl Render for TreeDragChip {
             .border_1()
             .border_color(rgb(theme::colors().accent))
             .shadow_sm()
-            .text_size(px(10.5))
+            .text_size(theme::ui_text(10.5))
             .text_color(rgb(theme::colors().text))
             .child(self.label.clone())
     }
@@ -2203,6 +2203,10 @@ impl OpenLiterature {
         let sync_config = initial_config.sync.clone();
         let network = net::load();
         theme::apply_ui_config(&ui);
+        let component_font_size = px(ui.ui_font_size);
+        gpui_component::Theme::update(cx, |theme| {
+            theme.font_size = component_font_size;
+        });
         if !onboarding {
             ensure_default_templates(&library_root);
         }
@@ -4470,6 +4474,10 @@ impl OpenLiterature {
         self.sync_secret_saved_identity =
             (!identity.trim().is_empty() && config::has_sync_secret(&identity)).then_some(identity);
         theme::apply_ui_config(&self.ui);
+        let component_font_size = px(self.ui.ui_font_size);
+        gpui_component::Theme::update(cx, |theme| {
+            theme.font_size = component_font_size;
+        });
         self.columns = load_columns();
         cx.notify();
         self.maybe_auto_sync(cx);
@@ -4566,7 +4574,7 @@ impl OpenLiterature {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(if selected {
                                 theme::colors().text_strong
@@ -4582,8 +4590,8 @@ impl OpenLiterature {
             .child(
                 div()
                     .mt(px(4.))
-                    .text_size(px(9.))
-                    .line_height(px(13.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().muted))
                     .child(subtitle),
             )
@@ -4603,7 +4611,7 @@ impl OpenLiterature {
             .gap_1()
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(label.to_string()),
             )
@@ -4659,7 +4667,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(theme::ui_text(10.))
                                             .text_color(rgb(theme::colors().red))
                                             .child(tr!("清除", "Clear")),
                                     ),
@@ -5369,14 +5377,14 @@ impl OpenLiterature {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(20.))
+                                    .text_size(theme::ui_text(20.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("开始", "Start")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(theme::ui_text(11.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "先选择书库的存储路径，确认后即可开始使用。",
@@ -5387,8 +5395,8 @@ impl OpenLiterature {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .line_height(px(16.))
+                    .text_size(theme::ui_text(10.5))
+                    .line_height(theme::ui_text(16.))
                     .text_color(rgb(theme::colors().text))
                     .child(tr!(
                         "每篇文献对应一个独立文件夹，包含论文 PDF、Obsidian 风格的 notes.md 和 images/ 附件目录。书库数据库与全部资料都在你选择的路径下。",
@@ -5443,7 +5451,7 @@ impl OpenLiterature {
                             .child(ui::icon("folder-open", 14., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(theme::ui_text(11.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("浏览…", "Browse…")),
                             ),
@@ -5472,7 +5480,7 @@ impl OpenLiterature {
                             .child(ui::icon("check", 14., theme::colors().bg))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(theme::ui_text(11.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().bg))
                                     .child(tr!("确认", "Confirm")),
@@ -5480,7 +5488,7 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
@@ -5504,7 +5512,7 @@ impl OpenLiterature {
                     .child(ui::icon("info", 13., theme::colors().red))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(theme::colors().red))
                             .child(error),
                     ),
@@ -5519,8 +5527,8 @@ impl OpenLiterature {
                 .child(ui::section_label(tr!("文件夹结构", "FOLDER LAYOUT")))
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .line_height(px(16.))
+                        .text_size(theme::ui_text(10.))
+                        .line_height(theme::ui_text(16.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().muted))
                         .child(
@@ -5542,7 +5550,7 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().bg))
             .text_color(rgb(theme::colors().text))
             .font(theme::sans_font())
-            .text_size(px(13.))
+            .text_size(theme::ui_text(13.))
             .child(
                 div()
                     .id("start-page-scroll")
@@ -6598,6 +6606,21 @@ impl OpenLiterature {
     fn choose_ui_font(&mut self, family: &str, cx: &mut Context<Self>) {
         self.ui.font_family = family.to_string();
         theme::set_ui_font(family);
+        if let Err(error) = config::save_ui(&self.ui) {
+            self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+        }
+        cx.notify();
+    }
+
+    fn adjust_ui_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.ui.ui_font_size = (self.ui.ui_font_size + delta)
+            .clamp(theme::UI_FONT_MIN, theme::UI_FONT_MAX)
+            .round();
+        theme::set_ui_font_size(self.ui.ui_font_size);
+        let component_font_size = px(self.ui.ui_font_size);
+        gpui_component::Theme::update(cx, |theme| {
+            theme.font_size = component_font_size;
+        });
         if let Err(error) = config::save_ui(&self.ui) {
             self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
         }
@@ -9592,7 +9615,7 @@ impl OpenLiterature {
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(theme::ui_text(10.5))
             .text_color(rgb(if active {
                 theme::colors().accent
             } else {
@@ -9620,19 +9643,13 @@ impl OpenLiterature {
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(theme::ui_text(10.5))
             .text_color(rgb(if active {
                 theme::colors().accent
             } else {
                 theme::colors().text
             }))
-            .hover(|style| {
-                style.text_color(rgb(if active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().text_strong
-                }))
-            })
+            .hover(|style| style.text_color(rgb(theme::colors().accent)))
             .on_children_prepainted(move |bounds, _, _| {
                 if let Some(label) = bounds.first() {
                     anchors.borrow_mut().insert(menu, label.origin.x - px(7.));
@@ -9688,57 +9705,10 @@ impl OpenLiterature {
             .child(menu.label())
     }
 
+    /// The titlebar indicator only reflects direct menu interaction. The
+    /// content page below must not light up the menu it happens to belong to.
     fn top_menu_active(&self, menu: TopMenu) -> bool {
-        if self.open_top_menu == Some(menu) {
-            return true;
-        }
-        if self.open_top_menu.is_some() {
-            return false;
-        }
-        let kind = self.active_tab.and_then(|id| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| &tab.kind)
-        });
-        match menu {
-            TopMenu::View => matches!(
-                kind,
-                Some(PageKind::Graph | PageKind::LibraryStats | PageKind::CitationGraph)
-            ),
-            TopMenu::Tools => matches!(
-                kind,
-                Some(
-                    PageKind::Templates
-                        | PageKind::Ccfddl
-                        | PageKind::BibExport
-                        | PageKind::Translate
-                        | PageKind::FullTranslate
-                )
-            ),
-            TopMenu::Agent => matches!(
-                kind,
-                Some(
-                    PageKind::Automations
-                        | PageKind::Prompts
-                        | PageKind::Models
-                        | PageKind::Skills
-                        | PageKind::Mcp
-                )
-            ),
-            TopMenu::Online => matches!(
-                kind,
-                Some(
-                    PageKind::Scholar
-                        | PageKind::Scopus
-                        | PageKind::CvfOpenAccess
-                        | PageKind::Arxiv
-                        | PageKind::Coolpaper
-                        | PageKind::HuggingFace
-                        | PageKind::PapersWithCode
-                )
-            ),
-        }
+        self.open_top_menu == Some(menu)
     }
 
     fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
@@ -9998,7 +9968,7 @@ impl Render for OpenLiterature {
             .bg(rgb(theme::colors().bg))
             .text_color(rgb(theme::colors().text))
             .font(theme::sans_font())
-            .text_size(px(13.))
+            .text_size(theme::ui_text(13.))
             .key_context("OpenLiterature")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::select_next))
@@ -10127,7 +10097,7 @@ impl OpenLiterature {
             segments.push(div().child(ui::icon("chevron-right", 9., theme::colors().faint)));
             segments.push(
                 div()
-                    .text_size(px(11.))
+                    .text_size(theme::ui_text(11.))
                     .text_color(rgb(theme::colors().muted))
                     .child(name),
             );
@@ -10225,7 +10195,7 @@ impl OpenLiterature {
                 // field naturally sits just left of the caption buttons there.
                 div()
                     .w(px(320.))
-                    .h(px(30.))
+                    .h(theme::ui_metric(30.))
                     .mr(px(8.))
                     .on_children_prepainted({
                         let cell = self.search_anchor.clone();
@@ -10294,7 +10264,7 @@ impl OpenLiterature {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().accent))
                                     .child(tr!("有更新", "Update")),
@@ -10497,7 +10467,7 @@ impl OpenLiterature {
                     ))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(if danger {
                                 theme::colors().red
                             } else {
@@ -10611,7 +10581,7 @@ impl OpenLiterature {
                     }))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(theme::colors().text))
                             .child(action.label()),
                     ),
@@ -10730,15 +10700,15 @@ impl OpenLiterature {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(title),
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.))
-                                    .line_height(px(12.))
+                                    .text_size(theme::ui_text(8.))
+                                    .line_height(theme::ui_text(12.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(detail),
                             ),
@@ -10779,7 +10749,7 @@ impl OpenLiterature {
                     .child(ui::icon("columns", 12., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("显示的列", "VISIBLE COLUMNS")),
@@ -10829,13 +10799,13 @@ impl OpenLiterature {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(theme::colors().text))
                             .child(column_label(&column.key)),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("{:.0}", column.width)),
@@ -10858,7 +10828,7 @@ impl OpenLiterature {
                 .child(ui::icon("refresh", 11., theme::colors().muted))
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(theme::ui_text(10.))
                         .text_color(rgb(theme::colors().text))
                         .child(tr!("重置列宽与显示", "Reset columns")),
                 ),
@@ -10915,7 +10885,7 @@ impl OpenLiterature {
                     .child(ui::icon("tag", 11., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("按标签筛选（多选）", "FILTER BY TAGS")),
@@ -10923,7 +10893,7 @@ impl OpenLiterature {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format_count(self.tag_filter.len())),
@@ -10935,7 +10905,7 @@ impl OpenLiterature {
                 div()
                     .px(px(10.))
                     .py(px(8.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!("还没有标签", "No tags yet")),
             );
@@ -10993,13 +10963,13 @@ impl OpenLiterature {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().text))
                             .child(name),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format_count(tag.count)),
@@ -11026,7 +10996,7 @@ impl OpenLiterature {
                     .child(ui::icon("x", 10., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("清除标签筛选", "Clear tag filter")),
                     ),
@@ -11095,7 +11065,7 @@ impl OpenLiterature {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
@@ -11123,7 +11093,7 @@ impl OpenLiterature {
             ))
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(if can_close {
                         theme::colors().text
                     } else {
@@ -11162,7 +11132,7 @@ impl OpenLiterature {
             ))
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(if has_others {
                         theme::colors().text
                     } else {
@@ -11200,7 +11170,7 @@ impl OpenLiterature {
             ))
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(if has_tabs {
                         theme::colors().red
                     } else {
@@ -11479,7 +11449,7 @@ impl OpenLiterature {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(10.5))
+                    .text_size(theme::ui_text(10.5))
                     .text_color(rgb(if trash_active {
                         theme::colors().accent
                     } else {
@@ -11498,7 +11468,7 @@ impl OpenLiterature {
                         .justify_center()
                         .rounded_full()
                         .bg(rgb(theme::colors().panel_alt))
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().muted))
                         .child(trash_count.to_string()),
@@ -12017,7 +11987,7 @@ impl OpenLiterature {
                 div()
                     .max_w(px(label_width))
                     .truncate()
-                    .text_size(px(11.))
+                    .text_size(theme::ui_text(11.))
                     .text_color(rgb(if active_item {
                         theme::colors().text_strong
                     } else {
@@ -12566,7 +12536,7 @@ impl OpenLiterature {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .text_color(rgb(if active {
                                 theme::colors().text_strong
                             } else {
@@ -12666,14 +12636,14 @@ impl OpenLiterature {
             .child(ui::icon("search", 12., theme::colors().accent))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(theme::ui_text(12.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(title),
             )
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(format!(
@@ -12699,7 +12669,7 @@ impl OpenLiterature {
                     .px(px(7.))
                     .rounded_sm()
                     .bg(rgb(theme::colors().selection))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().accent))
                     .cursor_pointer()
                     .tooltip(ui::tooltip(tr!("移除标签筛选", "Remove tag filter")))
@@ -12736,7 +12706,7 @@ impl OpenLiterature {
                 .child(ui::icon("columns", 11., theme::colors().muted))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("列", "COLUMNS")),
@@ -12770,7 +12740,7 @@ impl OpenLiterature {
                 ))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().muted))
                         .child(format!(
@@ -12808,8 +12778,8 @@ impl OpenLiterature {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().yellow))
                             .child(notice.text().to_string()),
                     )
@@ -12838,6 +12808,10 @@ impl OpenLiterature {
             .iter()
             .filter(|column| column.visible)
             .cloned()
+            .map(|mut column| {
+                column.width = effective_column_width(&column);
+                column
+            })
             .collect::<Vec<_>>();
         let total_width = visible_columns
             .iter()
@@ -13127,7 +13101,7 @@ impl OpenLiterature {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(theme::ui_text(11.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(file_name),
@@ -13188,7 +13162,7 @@ impl OpenLiterature {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(if is_default {
                                         theme::colors().accent
                                     } else {
@@ -13207,7 +13181,7 @@ impl OpenLiterature {
             cards = cards.child(
                 div()
                     .p(px(12.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "还没有模板。点击“新建模板”创建，或在 templates 文件夹添加 Markdown 文件。",
@@ -13236,14 +13210,14 @@ impl OpenLiterature {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(19.))
+                                    .text_size(theme::ui_text(19.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("模板", "Templates")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "模板保存在书库根目录的 templates 文件夹；设为默认后，新建条目会自动复制它的结构（不填入内容）。",
@@ -13277,7 +13251,7 @@ impl OpenLiterature {
                             .child(ui::icon("plus", 11., theme::colors().bg))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().bg))
                                     .child(tr!("新建模板", "New template")),
                             ),
@@ -13367,7 +13341,7 @@ impl OpenLiterature {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::ui_text(11.5))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().text_strong))
                                             .child(title),
@@ -13389,8 +13363,8 @@ impl OpenLiterature {
                                             .h_full()
                                             .w_full()
                                             .p(px(8.))
-                                            .text_size(px(11.5))
-                                            .line_height(px(18.)),
+                                            .text_size(theme::ui_text(11.5))
+                                            .line_height(theme::ui_text(18.)),
                                     ),
                             )
                             .child(
@@ -13400,7 +13374,7 @@ impl OpenLiterature {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(8.5))
+                                            .text_size(theme::ui_text(8.5))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(theme::colors().faint))
                                             .child(tr!(
@@ -13426,7 +13400,7 @@ impl OpenLiterature {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(9.5))
+                                                    .text_size(theme::ui_text(9.5))
                                                     .text_color(rgb(theme::colors().text))
                                                     .child(tr!("取消", "Cancel")),
                                             ),
@@ -13447,7 +13421,7 @@ impl OpenLiterature {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(9.5))
+                                                    .text_size(theme::ui_text(9.5))
                                                     .text_color(rgb(theme::colors().bg))
                                                     .child(tr!("保存", "Save")),
                                             ),
@@ -13486,7 +13460,7 @@ impl OpenLiterature {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(theme::ui_text(11.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(title),
@@ -13514,8 +13488,8 @@ impl OpenLiterature {
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_hidden()
-                            .text_size(px(10.5))
-                            .line_height(px(17.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(17.))
                             .text_color(if content.trim().is_empty() {
                                 rgb(theme::colors().faint)
                             } else {
@@ -13553,7 +13527,7 @@ impl OpenLiterature {
                                 .child(ui::icon("arrow-up", 10., theme::colors().bg))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(theme::ui_text(9.5))
                                         .text_color(rgb(theme::colors().bg))
                                         .child(tr!("插入 Agent", "Insert into Agent")),
                                 ),
@@ -13565,7 +13539,7 @@ impl OpenLiterature {
             cards = cards.child(
                 div()
                     .p(px(12.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "还没有提示词。点击“新建提示词”创建第一张卡片。",
@@ -13595,14 +13569,14 @@ impl OpenLiterature {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(19.))
+                                    .text_size(theme::ui_text(19.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("提示词", "Prompts")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "把常用指令保存成卡片，一键插入右侧 Agent。",
@@ -13629,7 +13603,7 @@ impl OpenLiterature {
                             .child(ui::icon("plus", 11., theme::colors().bg))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().bg))
                                     .child(tr!("新建提示词", "New prompt")),
                             ),
@@ -13860,7 +13834,7 @@ impl OpenLiterature {
                     }))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(theme::colors().bg))
                             .child(tr!("重试", "Retry")),
                     ),
@@ -13886,7 +13860,7 @@ impl OpenLiterature {
                 .child(ui::icon("external-link", 11., theme::colors().muted))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(theme::ui_text(10.5))
                         .text_color(rgb(theme::colors().text))
                         .child(tr!("在浏览器中打开", "Open in browser")),
                 ),
@@ -13914,14 +13888,14 @@ impl OpenLiterature {
                 )
                 .child(
                     div()
-                        .text_size(px(16.))
+                        .text_size(theme::ui_text(16.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
                         .child(name),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(theme::ui_text(12.))
                         .text_color(rgb(theme::colors().text))
                         .child(title),
                 )
@@ -13929,15 +13903,15 @@ impl OpenLiterature {
                     div()
                         .max_w(px(460.))
                         .text_center()
-                        .text_size(px(10.5))
-                        .line_height(px(16.))
+                        .text_size(theme::ui_text(10.5))
+                        .line_height(theme::ui_text(16.))
                         .text_color(rgb(theme::colors().muted))
                         .child(detail),
                 )
                 .child(actions)
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(kind.url()),
@@ -13975,14 +13949,14 @@ impl OpenLiterature {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(theme::ui_text(11.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(name),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(path.display().to_string()),
@@ -14079,14 +14053,14 @@ impl OpenLiterature {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(22.))
+                                    .text_size(theme::ui_text(22.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child("OpenLiterature"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ui_text(10.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
@@ -14117,7 +14091,7 @@ impl OpenLiterature {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(self.library_root.display().to_string()),
@@ -14149,13 +14123,13 @@ impl OpenLiterature {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_size(theme::ui_text(11.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(item.title.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(item.year_label()),
@@ -14210,14 +14184,14 @@ impl OpenLiterature {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::ui_text(11.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().muted))
                             .child(detail),
                     ),
@@ -14231,14 +14205,14 @@ impl OpenLiterature {
             .gap_2()
             .child(
                 div()
-                    .text_size(px(20.))
+                    .text_size(theme::ui_text(20.))
                     .font_weight(theme::semibold())
                     .text_color(rgb(theme::colors().text_strong))
                     .child(value),
             )
             .child(
                 div()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(label),
@@ -14318,7 +14292,7 @@ impl OpenLiterature {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::ui_text(11.5))
                                             .font_weight(if selected {
                                                 theme::semibold()
                                             } else {
@@ -14374,7 +14348,7 @@ impl OpenLiterature {
                                 if item.tags.is_empty() {
                                     tags = tags.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(theme::ui_text(10.))
                                             .text_color(rgb(theme::colors().faint))
                                             .child("—"),
                                     );
@@ -14389,8 +14363,8 @@ impl OpenLiterature {
                                     .min_w(px(0.))
                                     .truncate()
                                     .px(px(10.))
-                                    .text_size(px(10.))
-                                    .line_height(px(14.))
+                                    .text_size(theme::ui_text(10.))
+                                    .line_height(theme::ui_text(14.))
                                     .when(mono, |element| element.font_family(theme::MONO))
                                     .text_color(rgb(if empty {
                                         theme::colors().faint
@@ -14449,7 +14423,7 @@ impl OpenLiterature {
             .child(ui::icon("search", 26., theme::colors().faint))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().text))
                     .child(if has_query {
                         tr!("没有匹配的文献", "No items match this search")
@@ -14461,7 +14435,7 @@ impl OpenLiterature {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ui_text(10.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(if has_query {
                         tr!(
@@ -14491,7 +14465,7 @@ impl OpenLiterature {
                     .child(ui::keycap("Esc"))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!("清除搜索", "to clear the search")),
                     )
@@ -14582,13 +14556,13 @@ impl OpenLiterature {
                                 .h_full()
                                 .w_full()
                                 .p(px(4.))
-                                .text_size(px(11.5))
-                                .line_height(px(19.)),
+                                .text_size(theme::ui_text(11.5))
+                                .line_height(theme::ui_text(19.)),
                         ),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
@@ -14629,7 +14603,7 @@ impl OpenLiterature {
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(format_count(tags.len())),
@@ -14638,7 +14612,7 @@ impl OpenLiterature {
                 if tags.is_empty() {
                     panel = panel.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!("尚未添加标签", "No tags yet")),
                     );
@@ -14667,7 +14641,7 @@ impl OpenLiterature {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(theme::ui_text(10.))
                                         .text_color(rgb(tag_color))
                                         .child(name),
                                 )
@@ -14737,7 +14711,7 @@ impl OpenLiterature {
                                     .child(ui::icon("plus", 8., theme::colors().muted))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(theme::ui_text(10.))
                                             .text_color(rgb(theme::colors().text))
                                             .child(name),
                                     ),
@@ -14746,7 +14720,7 @@ impl OpenLiterature {
                         if count == 0 {
                             existing = existing.child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!("没有其他已有标签", "No other existing tags")),
                             );
@@ -14755,7 +14729,7 @@ impl OpenLiterature {
                     })
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
@@ -14814,7 +14788,7 @@ impl OpenLiterature {
                     }))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(if selected {
                                 theme::colors().accent
                             } else {
@@ -14909,7 +14883,7 @@ impl OpenLiterature {
             .gap_1()
             .rounded_sm()
             .cursor_pointer()
-            .text_size(px(9.5))
+            .text_size(theme::ui_text(9.5))
             .text_color(rgb(theme::colors().accent))
             .hover(|style| style.bg(rgb(theme::colors().hover)))
             .tooltip(ui::tooltip(if expanded {
@@ -14959,7 +14933,7 @@ impl OpenLiterature {
                 .child(ui::icon("file-text", 28., theme::colors().faint))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(theme::ui_text(12.))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("该条目已不存在", "This item no longer exists")),
                 )
@@ -15006,7 +14980,7 @@ impl OpenLiterature {
                     .child(ui::icon(icon, 12., color))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(theme::medium())
                             .text_color(rgb(color))
                             .child(label),
@@ -15132,14 +15106,14 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(item_type_label(&item.item_type).to_uppercase()),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(item.year_label()),
@@ -15152,8 +15126,8 @@ impl OpenLiterature {
                     item_id,
                     EditField::Title,
                     div()
-                        .text_size(px(24.))
-                        .line_height(px(30.))
+                        .text_size(theme::ui_text(24.))
+                        .line_height(theme::ui_text(30.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
                         .child(item.title.clone()),
@@ -15169,8 +15143,8 @@ impl OpenLiterature {
                 item_id,
                 EditField::Authors,
                 div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
+                    .text_size(theme::ui_text(12.))
+                    .line_height(theme::ui_text(17.))
                     .text_color(rgb(theme::colors().text))
                     .child(authors_text),
                 cx,
@@ -15189,7 +15163,7 @@ impl OpenLiterature {
                 .join(", ");
             inner = inner.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ui_text(10.5))
                     .text_color(rgb(theme::colors().muted))
                     .child(if i18n::is_zh() {
                         format!("编辑：{names}")
@@ -15210,7 +15184,7 @@ impl OpenLiterature {
                 item_id,
                 EditField::Publication,
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ui_text(10.5))
                     .text_color(rgb(if item.publication.is_empty() {
                         theme::colors().faint
                     } else {
@@ -15255,7 +15229,7 @@ impl OpenLiterature {
                 .id("item-pdf-translate-status")
                 .max_w(px(210.))
                 .overflow_hidden()
-                .text_size(px(9.))
+                .text_size(theme::ui_text(9.))
                 .font_family(theme::MONO)
                 .text_color(rgb(color))
                 .child(pdf_translation_label(job));
@@ -15296,7 +15270,7 @@ impl OpenLiterature {
                 .child(ui::section_label(tr!("文件夹内容", "FOLDER CONTENTS")))
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(theme::ui_text(8.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(format_count(files.len())),
@@ -15339,7 +15313,7 @@ impl OpenLiterature {
                         }))
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("获取全文翻译", "GET FULL TRANSLATION")),
                         )
@@ -15365,7 +15339,7 @@ impl OpenLiterature {
                         .child(ui::icon("file-plus", 11., theme::colors().accent))
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(theme::ui_text(9.))
                                 .text_color(rgb(theme::colors().text))
                                 .child(tr!("新建 Markdown", "NEW MARKDOWN")),
                         ),
@@ -15373,7 +15347,7 @@ impl OpenLiterature {
                 .child(
                     div()
                         .id("item-folder-open-inline")
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .cursor_pointer()
@@ -15392,7 +15366,7 @@ impl OpenLiterature {
         if files.is_empty() {
             inner = inner.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ui_text(10.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "这个文件夹还是空的。可以把 PDF 或其他文件拖进该目录。",
@@ -15491,13 +15465,13 @@ impl OpenLiterature {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(10.5))
+                                .text_size(theme::ui_text(10.5))
                                 .text_color(rgb(theme::colors().text))
                                 .child(relative),
                         )
                         .child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(kind),
@@ -15545,8 +15519,8 @@ impl OpenLiterature {
                     item_id,
                     EditField::Abstract,
                     div()
-                        .text_size(px(11.5))
-                        .line_height(px(18.))
+                        .text_size(theme::ui_text(11.5))
+                        .line_height(theme::ui_text(18.))
                         .text_color(rgb(if item.abstract_note.is_empty() {
                             theme::colors().faint
                         } else {
@@ -15588,7 +15562,7 @@ impl OpenLiterature {
                             .child(ui::icon("download", 11., theme::colors().accent))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("抓取元数据", "FETCH METADATA")),
                             ),
@@ -15696,7 +15670,7 @@ impl OpenLiterature {
             let label_element = div()
                 .w(px(96.))
                 .flex_shrink_0()
-                .text_size(px(8.5))
+                .text_size(theme::ui_text(8.5))
                 .font_family(theme::MONO)
                 .text_color(rgb(theme::colors().faint))
                 .child(label.to_uppercase());
@@ -15731,8 +15705,8 @@ impl OpenLiterature {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(10.5))
-                        .line_height(px(15.))
+                        .text_size(theme::ui_text(10.5))
+                        .line_height(theme::ui_text(15.))
                         .text_color(rgb(if empty {
                             theme::colors().faint
                         } else {
@@ -15819,7 +15793,7 @@ impl OpenLiterature {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("搜索结果", "SEARCH RESULTS")),
@@ -15827,7 +15801,7 @@ impl OpenLiterature {
                     .when(has_query, |head| {
                         head.child(
                             div()
-                                .text_size(px(8.5))
+                                .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
                                 .child(format_count(result_count)),
@@ -15847,8 +15821,8 @@ impl OpenLiterature {
             rows = rows.child(
                 div()
                     .p(px(12.))
-                    .text_size(px(10.))
-                    .line_height(px(16.))
+                    .text_size(theme::ui_text(10.))
+                    .line_height(theme::ui_text(16.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
                         "输入关键词，搜索条目名、PDF 文件名，以及 Markdown 笔记名与正文。",
@@ -15859,7 +15833,7 @@ impl OpenLiterature {
             rows = rows.child(
                 div()
                     .p(px(12.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("没有找到匹配内容。", "No matching results.")),
             );
@@ -15906,7 +15880,7 @@ impl OpenLiterature {
                                         .items_center()
                                         .rounded(px(3.))
                                         .bg(rgba((color << 8) | 0x18))
-                                        .text_size(px(8.))
+                                        .text_size(theme::ui_text(8.))
                                         .font_family(theme::MONO)
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(color))
@@ -15917,7 +15891,7 @@ impl OpenLiterature {
                                         .flex_1()
                                         .min_w(px(0.))
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(theme::ui_text(11.))
                                         .text_color(rgb(if selected {
                                             theme::colors().text_strong
                                         } else {
@@ -15931,7 +15905,7 @@ impl OpenLiterature {
                                 .w_full()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(9.5))
+                                .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(secondary),
                         ),
@@ -15946,7 +15920,7 @@ impl OpenLiterature {
                 .items_center()
                 .border_t_1()
                 .border_color(rgb(theme::colors().border_soft))
-                .text_size(px(8.5))
+                .text_size(theme::ui_text(8.5))
                 .font_family(theme::MONO)
                 .text_color(rgb(theme::colors().faint))
                 .child(tr!(
@@ -16003,7 +15977,7 @@ impl OpenLiterature {
                     .child(ui::icon("book-open", 14., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ui_text(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("新建条目", "New entry")),
@@ -16019,8 +15993,8 @@ impl OpenLiterature {
                     .p(px(18.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "会创建独立的条目文件夹，并生成 notes.md 与 images/。创建后可在中间区域打开条目页。",
@@ -16063,7 +16037,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("取消", "Cancel")),
                                     ),
@@ -16092,7 +16066,7 @@ impl OpenLiterature {
                                     .child(ui::icon("plus", 12., theme::colors().bg))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().bg))
                                             .child(tr!("创建条目", "Create item")),
@@ -16112,7 +16086,7 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().warning_bg))
                     .border_1()
                     .border_color(rgb(theme::colors().warning_border))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().yellow))
                     .child(error.clone()),
             );
@@ -16197,7 +16171,7 @@ impl OpenLiterature {
                     .child(ui::icon("download", 14., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ui_text(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("抓取元数据", "Fetch metadata")),
@@ -16213,8 +16187,8 @@ impl OpenLiterature {
                     .p(px(18.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().muted))
                             .child(if item_title.is_empty() {
                                 tr!(
@@ -16248,7 +16222,7 @@ impl OpenLiterature {
                             row = row.child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().red))
                                     .child(error.clone()),
                             );
@@ -16256,7 +16230,7 @@ impl OpenLiterature {
                             row = row.child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(if busy {
@@ -16284,7 +16258,7 @@ impl OpenLiterature {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ui_text(10.5))
                                         .text_color(rgb(theme::colors().text))
                                         .child(tr!("取消", "Cancel")),
                                 ),
@@ -16321,7 +16295,7 @@ impl OpenLiterature {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ui_text(10.5))
                                         .font_weight(theme::semibold())
                                         .text_color(rgb(if busy {
                                             theme::colors().muted
@@ -16398,7 +16372,7 @@ impl OpenLiterature {
             }))
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().text))
                     .child(tr!("取消", "Cancel")),
             );
@@ -16449,7 +16423,7 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(12.5))
+                                    .text_size(theme::ui_text(12.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("设置快捷键", "Set shortcut")),
@@ -16478,8 +16452,8 @@ impl OpenLiterature {
                             .p(px(18.))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.))
+                                    .text_size(theme::ui_text(11.5))
+                                    .line_height(theme::ui_text(17.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!(
                                         format!("为「{}」按下新的组合键", action.label()),
@@ -16509,8 +16483,8 @@ impl OpenLiterature {
                                             div()
                                                 .px(px(12.))
                                                 .text_center()
-                                                .text_size(px(10.5))
-                                                .line_height(px(16.))
+                                                .text_size(theme::ui_text(10.5))
+                                                .line_height(theme::ui_text(16.))
                                                 .text_color(rgb(theme::colors().red))
                                                 .child(message),
                                         )
@@ -16520,7 +16494,7 @@ impl OpenLiterature {
                                             .child(ui::icon("command", 18., theme::colors().muted))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(theme::ui_text(10.5))
                                                     .text_color(rgb(theme::colors().text))
                                                     .child(tr!(
                                                         "请按下新的组合键…",
@@ -16536,7 +16510,7 @@ impl OpenLiterature {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(theme::colors().faint))
                                             .child(tr!("当前", "Current")),
                                     )
@@ -16544,8 +16518,8 @@ impl OpenLiterature {
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
-                                    .line_height(px(15.))
+                                    .text_size(theme::ui_text(9.5))
+                                    .line_height(theme::ui_text(15.))
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!(
                                         "需包含 Ctrl/Cmd、Alt 或 Shift；Esc 取消。",
@@ -16640,7 +16614,7 @@ impl OpenLiterature {
                             .child(ui::icon("trash", 14., theme::colors().red))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(theme::ui_text(12.5))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(if is_item {
@@ -16660,8 +16634,8 @@ impl OpenLiterature {
                             .p(px(18.))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.))
+                                    .text_size(theme::ui_text(11.5))
+                                    .line_height(theme::ui_text(17.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(format!(
                                         "{}「{}」？",
@@ -16672,14 +16646,14 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(display),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().yellow))
                                     .child(tr!(
                                         "内容会保留 7 天，期间可在回收站恢复；到期后永久删除。",
@@ -16710,7 +16684,7 @@ impl OpenLiterature {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(theme::ui_text(10.5))
                                                     .text_color(rgb(theme::colors().text))
                                                     .child(tr!("取消", "Cancel")),
                                             ),
@@ -16735,7 +16709,7 @@ impl OpenLiterature {
                                             .child(ui::icon("trash", 12., theme::colors().red))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(theme::ui_text(10.5))
                                                     .font_weight(theme::semibold())
                                                     .text_color(rgb(theme::colors().red))
                                                     .child(tr!("移入回收站", "Move to Trash")),
@@ -16776,7 +16750,7 @@ impl OpenLiterature {
                     .child(ui::icon("folder-plus", 14., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ui_text(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("新建文件夹", "New folder")),
@@ -16807,7 +16781,7 @@ impl OpenLiterature {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().text))
                                     .child(dialog.parent.display().to_string()),
@@ -16832,7 +16806,7 @@ impl OpenLiterature {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!(
@@ -16859,7 +16833,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("取消", "Cancel")),
                                     ),
@@ -16888,7 +16862,7 @@ impl OpenLiterature {
                                     .child(ui::icon("folder-plus", 12., theme::colors().bg))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().bg))
                                             .child(tr!("创建", "Create")),
@@ -16908,7 +16882,7 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().warning_bg))
                     .border_1()
                     .border_color(rgb(theme::colors().warning_border))
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().yellow))
                     .child(error.clone()),
             );
@@ -16993,7 +16967,7 @@ impl OpenLiterature {
                     ))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -17023,7 +16997,7 @@ impl OpenLiterature {
                     .child(ui::icon("settings", 13., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(theme::ui_text(12.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("设置", "Settings")),
@@ -17035,7 +17009,7 @@ impl OpenLiterature {
                 div()
                     .px(px(14.))
                     .pb(px(12.))
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("Ctrl+, 打开 · Esc 关闭", "Ctrl+, open · Esc close")),
@@ -17312,14 +17286,14 @@ impl OpenLiterature {
                     .child(ui::icon("download", 14., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("软件更新", "Software update")),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("v{}", state.current)),
@@ -17329,8 +17303,8 @@ impl OpenLiterature {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(match state.phase {
                         update::UpdatePhase::Error => theme::colors().red,
                         _ => theme::colors().muted,
@@ -17358,7 +17332,7 @@ impl OpenLiterature {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().text))
                         .child(format!("v{} → v{}", state.current, latest))
@@ -17366,7 +17340,7 @@ impl OpenLiterature {
                             row.child(div().flex_1()).child(
                                 div()
                                     .id("update-release-notes")
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().accent))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -17405,7 +17379,7 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!(
@@ -17428,8 +17402,8 @@ impl OpenLiterature {
                 div()
                     .max_h(px(120.))
                     .overflow_hidden()
-                    .text_size(px(9.))
-                    .line_height(px(14.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(14.))
                     .text_color(rgb(theme::colors().faint))
                     .child(notes),
             );
@@ -17459,7 +17433,7 @@ impl OpenLiterature {
                 })
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ui_text(9.5))
                         .text_color(rgb(if busy {
                             theme::colors().faint
                         } else {
@@ -17489,7 +17463,7 @@ impl OpenLiterature {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().bg))
                             .child(tr!("安装更新", "Install update")),
@@ -17498,8 +17472,8 @@ impl OpenLiterature {
         }
         card = card.child(actions).child(
             div()
-                .text_size(px(8.5))
-                .line_height(px(13.))
+                .text_size(theme::ui_text(8.5))
+                .line_height(theme::ui_text(13.))
                 .text_color(rgb(theme::colors().faint))
                 .child(tr!(
                     "发现新版本后会后台自动下载；macOS 与 Windows 会先保存笔记，再关闭应用、静默升级并自动重新打开。",
@@ -17549,45 +17523,59 @@ impl OpenLiterature {
                 .agent
                 .update(cx, |agent, cx| agent.render_mcp_settings(cx)),
         };
-        div()
+        let mut page_view = div()
             .id(id)
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
             .h_full()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(920.))
-                    .p(px(26.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
+                    .id(ElementId::Name(format!("{id}-scroll").into()))
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(920.))
+                            .p(px(26.))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_size(px(19.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(theme::colors().text_strong))
-                                    .child(title),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(19.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(theme::colors().text_strong))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(10.5))
+                                            .line_height(theme::ui_text(16.))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(detail),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .line_height(px(16.))
-                                    .text_color(rgb(theme::colors().muted))
-                                    .child(detail),
-                            ),
-                    )
-                    .child(content),
-            )
-            .into_any_element()
+                            .child(content),
+                    ),
+            );
+        if page == AgentToolPage::Models {
+            page_view = page_view.child(
+                self.agent
+                    .update(cx, |agent, cx| agent.render_model_test_feedback(cx)),
+            );
+        }
+        page_view.into_any_element()
     }
 
     fn render_trash_page(&mut self, cx: &mut Context<Self>) -> Div {
@@ -17626,16 +17614,16 @@ impl OpenLiterature {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(24.))
-                                    .line_height(px(28.))
+                                    .text_size(theme::ui_text(24.))
+                                    .line_height(theme::ui_text(28.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child(tr!("回收站", "Trash")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .line_height(px(16.))
+                                    .text_size(theme::ui_text(10.5))
+                                    .line_height(theme::ui_text(16.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!(
                                         "删除的条目、文件夹和文件会在这里保留 7 天，到期后自动永久删除。",
@@ -17660,7 +17648,7 @@ impl OpenLiterature {
                                 element
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(theme::colors().red))
                                             .child(tr!("确定清空？", "Clear all?")),
                                     )
@@ -17683,7 +17671,7 @@ impl OpenLiterature {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(9.5))
+                                                    .text_size(theme::ui_text(9.5))
                                                     .text_color(rgb(theme::colors().text))
                                                     .child(tr!("取消", "Cancel")),
                                             ),
@@ -17708,7 +17696,7 @@ impl OpenLiterature {
                                             .child(ui::icon("trash", 11., theme::colors().red))
                                             .child(
                                                 div()
-                                                    .text_size(px(9.5))
+                                                    .text_size(theme::ui_text(9.5))
                                                     .font_weight(theme::semibold())
                                                     .text_color(rgb(theme::colors().red))
                                                     .child(tr!("全部删除", "Delete all")),
@@ -17737,7 +17725,7 @@ impl OpenLiterature {
                                         .child(ui::icon("trash", 11., theme::colors().muted))
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(theme::ui_text(9.5))
                                                 .text_color(rgb(theme::colors().text))
                                                 .child(tr!("清空回收站", "Empty Trash")),
                                         ),
@@ -17763,8 +17751,8 @@ impl OpenLiterature {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(9.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(theme::colors().red))
                             .child(error),
                     ),
@@ -17783,14 +17771,14 @@ impl OpenLiterature {
                     .child(
                         div()
                             .mt(px(6.))
-                            .text_size(px(14.))
+                            .text_size(theme::ui_text(14.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("回收站是空的", "Trash is empty")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "删除条目、文件夹或文件后，可以在这里恢复。",
@@ -17818,7 +17806,7 @@ impl OpenLiterature {
                 actions = actions
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().red))
                             .child(tr!("永久删除？", "Delete forever?")),
                     )
@@ -17841,7 +17829,7 @@ impl OpenLiterature {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("取消", "Cancel")),
                             ),
@@ -17869,7 +17857,7 @@ impl OpenLiterature {
                             .child(ui::icon("trash", 10., theme::colors().red))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().red))
                                     .child(tr!("永久删除", "Delete forever")),
@@ -17900,7 +17888,7 @@ impl OpenLiterature {
                             .child(ui::icon("arrow-up", 10., theme::colors().green))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("恢复", "Restore")),
                             ),
@@ -17974,7 +17962,7 @@ impl OpenLiterature {
                                         div()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::ui_text(11.5))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().text_strong))
                                             .child(entry.name.clone()),
@@ -17984,7 +17972,7 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(entry.original_path.clone()),
@@ -17994,7 +17982,7 @@ impl OpenLiterature {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(format_bytes(entry.size))
                                     .child("·")
@@ -18073,15 +18061,15 @@ impl OpenLiterature {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(theme::ui_text(11.5))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(theme::colors().text_strong))
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(9.5))
-                                .line_height(px(14.))
+                                .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(14.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(detail),
                         ),
@@ -18099,23 +18087,23 @@ impl OpenLiterature {
                 .pb(px(2.))
                 .child(
                     div()
-                        .text_size(px(19.))
+                        .text_size(theme::ui_text(19.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
-                        .line_height(px(16.))
+                        .text_size(theme::ui_text(10.5))
+                        .line_height(theme::ui_text(16.))
                         .text_color(rgb(theme::colors().muted))
                         .child(detail),
                 )
         };
         let hint = |text: String| {
             div()
-                .text_size(px(9.5))
-                .line_height(px(15.))
+                .text_size(theme::ui_text(9.5))
+                .line_height(theme::ui_text(15.))
                 .text_color(rgb(theme::colors().faint))
                 .child(text)
         };
@@ -18129,14 +18117,14 @@ impl OpenLiterature {
                     div()
                         .w(px(96.))
                         .flex_shrink_0()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().text))
                         .child(keys),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(theme::ui_text(10.))
                         .text_color(rgb(theme::colors().muted))
                         .child(label),
                 )
@@ -18156,8 +18144,8 @@ impl OpenLiterature {
                     .child(heading(
                         tr!("通用", "General"),
                         tr!(
-                            "界面语言、字体方案与阅读排版。",
-                            "Interface language, font scheme and reading typography."
+                            "界面语言、界面字号、字体方案与阅读排版。",
+                            "Interface language, UI size, font scheme and reading typography."
                         ),
                     ))
                     .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
@@ -18197,6 +18185,83 @@ impl OpenLiterature {
                             ),
                     )
                     .child(ui::divider())
+                    .child(ui::section_label(tr!("界面字号", "INTERFACE SIZE")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(96.))
+                                    .text_size(theme::ui_text(10.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("整体字号", "UI font size")),
+                            )
+                            .child(
+                                div()
+                                    .id("ui-font-size-minus")
+                                    .size(theme::ui_text(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_ui_size(-1.0, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(13.))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child("−"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(58.))
+                                    .text_center()
+                                    .text_size(theme::ui_text(10.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(format!("{:.0} px", self.ui.ui_font_size)),
+                            )
+                            .child(
+                                div()
+                                    .id("ui-font-size-plus")
+                                    .size(theme::ui_text(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_ui_size(1.0, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(13.))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child("+"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        hint(tr!(
+                            "影响菜单、列表、侧栏、对话框和 Agent 等整个应用界面，默认 14 px，可调范围 12–20 px；阅读区字号在下方单独设置。",
+                            "Applies to menus, lists, the sidebar, dialogs and the agent across the app. Default 14 px, range 12–20 px. Reading text is set separately below."
+                        )
+                        .to_string()),
+                    )
+                    .child(ui::divider())
                     .child(ui::section_label(tr!("字体方案", "FONT SCHEME")))
                     .child(
                         div()
@@ -18211,7 +18276,7 @@ impl OpenLiterature {
                                             format!("font-scheme-{family}").into(),
                                         ))
                                         .w(px(236.))
-                                        .h(px(48.))
+                                        .h(theme::ui_metric(48.))
                                         .flex()
                                         .flex_col()
                                         .justify_center()
@@ -18243,7 +18308,7 @@ impl OpenLiterature {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.5))
+                                                        .text_size(theme::ui_text(11.5))
                                                         .font_family((*family).to_string())
                                                         .font_weight(theme::semibold())
                                                         .text_color(rgb(
@@ -18262,7 +18327,7 @@ impl OpenLiterature {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(8.5))
+                                                .text_size(theme::ui_text(8.5))
                                                 .text_color(rgb(theme::colors().muted))
                                                 .child(*detail),
                                         )
@@ -18279,14 +18344,14 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .w(px(96.))
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
-                                    .child(tr!("字体大小", "Font size")),
+                                    .child(tr!("阅读字号", "Reading size")),
                             )
                             .child(
                                 div()
                                     .id("font-size-minus")
-                                    .size(px(24.))
+                                    .size(theme::ui_text(18.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -18301,7 +18366,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(theme::ui_text(13.))
                                             .text_color(rgb(theme::colors().text))
                                             .child("−"),
                                     ),
@@ -18310,7 +18375,7 @@ impl OpenLiterature {
                                 div()
                                     .min_w(px(58.))
                                     .text_center()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().muted))
                                     .child(format!("{:.0} px", self.ui.font_size)),
@@ -18318,7 +18383,7 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .id("font-size-plus")
-                                    .size(px(24.))
+                                    .size(theme::ui_text(18.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -18333,7 +18398,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(theme::ui_text(13.))
                                             .text_color(rgb(theme::colors().text))
                                             .child("+"),
                                     ),
@@ -18342,14 +18407,14 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .w(px(96.))
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("行距", "Line height")),
                             )
                             .child(
                                 div()
                                     .id("line-height-minus")
-                                    .size(px(24.))
+                                    .size(theme::ui_text(18.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -18364,7 +18429,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(theme::ui_text(13.))
                                             .text_color(rgb(theme::colors().text))
                                             .child("−"),
                                     ),
@@ -18373,7 +18438,7 @@ impl OpenLiterature {
                                 div()
                                     .min_w(px(44.))
                                     .text_center()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().muted))
                                     .child(format!("{:.1}", self.ui.line_height)),
@@ -18381,7 +18446,7 @@ impl OpenLiterature {
                             .child(
                                 div()
                                     .id("line-height-plus")
-                                    .size(px(24.))
+                                    .size(theme::ui_text(18.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -18396,7 +18461,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(theme::ui_text(13.))
                                             .text_color(rgb(theme::colors().text))
                                             .child("+"),
                                     ),
@@ -18447,7 +18512,7 @@ impl OpenLiterature {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ui_text(10.5))
                                     .text_color(rgb(theme::colors().text))
                                     .child(action.label()),
                             )
@@ -18467,7 +18532,7 @@ impl OpenLiterature {
                                     .child(
                                         div()
                                             .font_family(theme::MONO)
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(if is_custom {
                                                 theme::colors().accent
                                             } else {
@@ -18496,7 +18561,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("更改", "Change")),
                                     ),
@@ -18519,7 +18584,7 @@ impl OpenLiterature {
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(theme::ui_text(9.5))
                                                 .text_color(rgb(theme::colors().red))
                                                 .child(tr!("重置", "Reset")),
                                         ),
@@ -18564,7 +18629,7 @@ impl OpenLiterature {
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(theme::ui_text(9.5))
                                                 .text_color(rgb(theme::colors().muted))
                                                 .child(tr!("全部恢复默认", "Reset all")),
                                         ),
@@ -18702,7 +18767,7 @@ impl OpenLiterature {
                                     .child(ui::icon("folder", 12., theme::colors().muted))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(theme::ui_text(10.))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("浏览", "Browse")),
                                     ),
@@ -18723,7 +18788,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(theme::ui_text(10.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().bg))
                                             .child(tr!("应用", "Apply")),
@@ -18732,8 +18797,8 @@ impl OpenLiterature {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
-                            .line_height(px(15.))
+                            .text_size(theme::ui_text(9.5))
+                            .line_height(theme::ui_text(15.))
                             .text_color(rgb(if self.settings_path_error.is_some() {
                                 theme::colors().red
                             } else {
@@ -18789,7 +18854,7 @@ impl OpenLiterature {
                         .hover(|style| style.opacity(0.9))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(if primary {
                                     theme::colors().bg
@@ -18982,7 +19047,7 @@ impl OpenLiterature {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(theme::ui_text(11.))
                                                     .font_weight(theme::semibold())
                                                     .text_color(rgb(theme::colors().text_strong))
                                                     .child(tr!(
@@ -19051,7 +19116,7 @@ impl OpenLiterature {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(theme::ui_text(11.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().text_strong))
                                             .child(tr!(
@@ -19095,7 +19160,7 @@ impl OpenLiterature {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().muted))
                                     .child(tr!("同步间隔", "Interval")),
                             )
@@ -19134,7 +19199,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ui_text(9.5))
                                             .text_color(rgb(if active {
                                                 theme::colors().text_strong
                                             } else {
@@ -19163,7 +19228,7 @@ impl OpenLiterature {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(theme::ui_text(11.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().text_strong))
                                             .child(tr!(
@@ -19216,7 +19281,7 @@ impl OpenLiterature {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(theme::ui_text(10.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(if busy {
                                                 theme::colors().muted
@@ -19271,8 +19336,8 @@ impl OpenLiterature {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_size(px(9.5))
-                                                .line_height(px(15.))
+                                                .text_size(theme::ui_text(9.5))
+                                                .line_height(theme::ui_text(15.))
                                                 .text_color(rgb(theme::colors().red))
                                                 .child(error),
                                         ),
@@ -19303,8 +19368,8 @@ impl OpenLiterature {
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .text_size(px(9.5))
-                                                    .line_height(px(15.))
+                                                    .text_size(theme::ui_text(9.5))
+                                                    .line_height(theme::ui_text(15.))
                                                     .text_color(rgb(theme::colors().text))
                                                     .child(status),
                                             ),
@@ -19369,7 +19434,7 @@ impl OpenLiterature {
                         .hover(|style| style.opacity(0.9))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .font_weight(theme::semibold())
                                 .text_color(rgb(if primary {
                                     theme::colors().bg
@@ -19416,7 +19481,7 @@ impl OpenLiterature {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(theme::ui_text(11.))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().text_strong))
                                             .child(title),
@@ -19506,8 +19571,8 @@ impl OpenLiterature {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_size(px(9.5))
-                                        .line_height(px(15.))
+                                        .text_size(theme::ui_text(9.5))
+                                        .line_height(theme::ui_text(15.))
                                         .text_color(rgb(if ok {
                                             theme::colors().text
                                         } else {
@@ -19624,14 +19689,14 @@ impl OpenLiterature {
                             .child(ui::icon("library", 15., theme::colors().accent))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(theme::ui_text(11.))
                                     .font_weight(theme::semibold())
                                     .text_color(rgb(theme::colors().text_strong))
                                     .child("OpenLiterature"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(format!("v{}", crate::version())),
@@ -19670,8 +19735,8 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().warning_bg))
                     .border_1()
                     .border_color(rgb(theme::colors().warning_border))
-                    .text_size(px(9.5))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().yellow))
                     .child(notice.text().to_string()),
             );
@@ -19728,7 +19793,7 @@ impl OpenLiterature {
                     .child(ui::icon("plus", 14., theme::colors().accent))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ui_text(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("添加文献", "Add paper")),
@@ -19744,8 +19809,8 @@ impl OpenLiterature {
                     .p(px(18.))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.5))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "输入 arXiv ID（如 1706.03762）或 DOI。应用会下载开放获取 PDF、抓取元数据，并创建独立文献文件夹、notes.md 和首页预览图。",
@@ -19771,7 +19836,7 @@ impl OpenLiterature {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(theme::ui_text(9.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child("arXiv · DOI · doi.org · arxiv.org/abs/…"),
@@ -19795,7 +19860,7 @@ impl OpenLiterature {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(theme::colors().text))
                                             .child(tr!("取消", "Cancel")),
                                     ),
@@ -19828,7 +19893,7 @@ impl OpenLiterature {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(theme::ui_text(10.5))
                                             .font_weight(theme::semibold())
                                             .text_color(rgb(theme::colors().bg))
                                             .child(if busy {
@@ -19852,8 +19917,8 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().warning_bg))
                     .border_1()
                     .border_color(rgb(theme::colors().warning_border))
-                    .text_size(px(10.))
-                    .line_height(px(15.))
+                    .text_size(theme::ui_text(10.))
+                    .line_height(theme::ui_text(15.))
                     .text_color(rgb(theme::colors().red))
                     .child(error.clone()),
             );
@@ -19863,7 +19928,7 @@ impl OpenLiterature {
                 div()
                     .mx(px(18.))
                     .mb(px(16.))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().accent))
                     .child(tr!(
@@ -20008,14 +20073,14 @@ impl OpenLiterature {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(theme::ui_text(11.5))
                                                 .text_color(rgb(theme::colors().text_strong))
                                                 .child(command.name()),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(9.5))
+                                                .text_size(theme::ui_text(9.5))
                                                 .text_color(rgb(theme::colors().muted))
                                                 .child(command.detail()),
                                         ),
@@ -20077,14 +20142,14 @@ impl OpenLiterature {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(theme::ui_text(11.5))
                                                 .text_color(rgb(theme::colors().text_strong))
                                                 .child(item.title.clone()),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(9.5))
+                                                .text_size(theme::ui_text(9.5))
                                                 .text_color(rgb(theme::colors().muted))
                                                 .child(meta),
                                         ),
@@ -20107,21 +20172,21 @@ impl OpenLiterature {
                 .child(ui::keycap("↑↓"))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("导航", "navigate")),
                 )
                 .child(ui::keycap("↵"))
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .text_color(rgb(theme::colors().muted))
                         .child(tr!("选择", "select")),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(theme::ui_text(9.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .child(if palette.mode == PaletteMode::Commands {
@@ -20258,6 +20323,22 @@ fn load_columns() -> Vec<ColumnState> {
         }
     }
     columns
+}
+
+/// Fixed-content columns must grow with the interface font so years, issue
+/// numbers and tag pills stay readable. User-resized widths are still honored
+/// when they are wider than this floor.
+fn effective_column_width(column: &ColumnState) -> f32 {
+    let scale = theme::ui_font_size() / theme::UI_FONT_DEFAULT;
+    let min = match column.key.as_str() {
+        "year" | "volume" | "issue" => 56.0,
+        "date" => 92.0,
+        "itemType" => 80.0,
+        "pages" => 70.0,
+        "tags" => 170.0,
+        _ => 44.0,
+    };
+    column.width.max(min * scale)
 }
 
 fn column_label(key: &str) -> String {
@@ -20748,7 +20829,7 @@ fn palette_empty(text: &str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.5))
+        .text_size(theme::ui_text(10.5))
         .text_color(rgb(theme::colors().muted))
         .child(text.to_string())
 }

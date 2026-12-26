@@ -521,15 +521,15 @@ impl BibExportPage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
-                            .line_height(px(13.))
+                            .text_size(theme::ui_text(8.5))
+                            .line_height(theme::ui_text(13.))
                             .text_color(rgb(theme::colors().faint))
                             .child(detail),
                     ),
@@ -618,7 +618,7 @@ impl BibExportPage {
                     }))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .font_weight(if active {
                                 theme::semibold()
                             } else {
@@ -659,22 +659,22 @@ impl BibExportPage {
                     .min_w(px(360.))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().accent))
                             .child("BETTER BIBTEX"),
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
+                            .text_size(theme::ui_text(24.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(tr!("导出 BibTeX", "Export BibTeX")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(16.))
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
                             .text_color(rgb(theme::colors().muted))
                             .child(tr!(
                                 "按 Better BibTeX 规则生成稳定的引用键，导出当前视图或整个书库，并可在书库变化时自动更新。",
@@ -696,7 +696,7 @@ impl BibExportPage {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(8.))
+                                    .text_size(theme::ui_text(8.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
                                     .child(tr!("范围", "SCOPE")),
@@ -729,7 +729,7 @@ impl BibExportPage {
                     .child(ui::icon("info", 11., theme::colors().orange))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(error.clone()),
                     ),
@@ -749,7 +749,7 @@ impl BibExportPage {
                     .child(ui::icon("info", 11., theme::colors().orange))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(warning.clone()),
                     ),
@@ -777,7 +777,7 @@ impl BibExportPage {
                     ))
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().muted))
                             .child(message.clone()),
                     ),
@@ -789,7 +789,7 @@ impl BibExportPage {
     fn settings_card(&self, cx: &mut Context<Self>) -> Div {
         let field_label = |text: &'static str| {
             div()
-                .text_size(px(8.5))
+                .text_size(theme::ui_text(8.5))
                 .font_family(theme::MONO)
                 .text_color(rgb(theme::colors().faint))
                 .child(text.to_uppercase())
@@ -829,7 +829,7 @@ impl BibExportPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_formula(formula, cx)))
                     .child(
                         div()
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(if active {
                                 theme::colors().accent
@@ -910,7 +910,7 @@ impl BibExportPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(action, cx)))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .text_color(rgb(if active {
                                 theme::colors().accent
                             } else {
@@ -977,8 +977,8 @@ impl BibExportPage {
                     )
                     .child(
                         div()
-                            .text_size(px(8.))
-                            .line_height(px(12.))
+                            .text_size(theme::ui_text(8.))
+                            .line_height(theme::ui_text(12.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
                                 "支持 auth、authEtAl、authors、shorttitle(n, m)、title、year、journal 与 .lower/.upper/.alphanum 等过滤器；用 + 连接，用 || 或 ; 回退。",
@@ -1031,7 +1031,7 @@ impl BibExportPage {
                             .child(ui::icon("download", 10., theme::colors().bg))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().bg))
                                     .child(tr!("导出 .bib", "Export .bib")),
                             ),
@@ -1053,7 +1053,7 @@ impl BibExportPage {
                             .child(ui::icon("copy", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("复制全部", "Copy all")),
                             ),
@@ -1083,7 +1083,7 @@ impl BibExportPage {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_update(cx)))
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(theme::ui_text(8.5))
                                     .text_color(rgb(if self.config.auto_update {
                                         theme::colors().accent
                                     } else {
@@ -1095,7 +1095,7 @@ impl BibExportPage {
             )
             .child(
                 div()
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(path_hint),
@@ -1112,7 +1112,7 @@ impl BibExportPage {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(9.5))
+                    .text_size(theme::ui_text(9.5))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         "当前范围没有条目。调整范围或筛选条件后再试。",
@@ -1155,7 +1155,7 @@ impl BibExportPage {
                     .child(
                         div()
                             .w(px(24.))
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("{:02}", index + 1)),
@@ -1183,7 +1183,7 @@ impl BibExportPage {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(7.5))
+                                    .text_size(theme::ui_text(7.5))
                                     .text_color(rgb(pin_color))
                                     .child(pin_label),
                             ),
@@ -1194,7 +1194,7 @@ impl BibExportPage {
                             .w(px(210.))
                             .flex_shrink_0()
                             .truncate()
-                            .text_size(px(9.))
+                            .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(key_color))
                             .cursor_pointer()
@@ -1209,7 +1209,7 @@ impl BibExportPage {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(9.5))
+                            .text_size(theme::ui_text(9.5))
                             .text_color(rgb(theme::colors().text))
                             .child(row.title.clone()),
                     )
@@ -1218,7 +1218,7 @@ impl BibExportPage {
                             .w(px(110.))
                             .flex_shrink_0()
                             .truncate()
-                            .text_size(px(8.))
+                            .text_size(theme::ui_text(8.))
                             .text_color(rgb(theme::colors().faint))
                             .child(row.authors.clone()),
                     )
@@ -1227,7 +1227,7 @@ impl BibExportPage {
                             .w(px(40.))
                             .flex_shrink_0()
                             .text_align(TextAlign::Right)
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().muted))
                             .child(row.year.clone()),
@@ -1238,7 +1238,7 @@ impl BibExportPage {
                             .flex_shrink_0()
                             .text_align(TextAlign::Right)
                             .truncate()
-                            .text_size(px(7.5))
+                            .text_size(theme::ui_text(7.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!("@{}", row.entry_type)),
@@ -1252,7 +1252,7 @@ impl BibExportPage {
             .items_center()
             .gap_2()
             .py(px(4.))
-            .text_size(px(7.5))
+            .text_size(theme::ui_text(7.5))
             .font_family(theme::MONO)
             .text_color(rgb(theme::colors().faint))
             .child(div().w(px(24.)).child("#"))
@@ -1328,7 +1328,7 @@ impl BibExportPage {
                             .child(ui::icon("check", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("固定全部", "Pin all")),
                             ),
@@ -1337,7 +1337,7 @@ impl BibExportPage {
                     .when(truncated, |style| {
                         style.child(
                             div()
-                                .text_size(px(8.))
+                                .text_size(theme::ui_text(8.))
                                 .text_color(rgb(theme::colors().faint))
                                 .child(tr!("仅显示前 200 条", "Showing the first 200 entries")),
                         )
@@ -1377,7 +1377,7 @@ impl BibExportPage {
         if lines.is_empty() {
             preview = preview.child(
                 div()
-                    .text_size(px(9.))
+                    .text_size(theme::ui_text(9.))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!("暂无可预览的内容。", "Nothing to preview.")),
@@ -1386,8 +1386,8 @@ impl BibExportPage {
         for line in lines {
             preview = preview.child(
                 div()
-                    .text_size(px(8.5))
-                    .line_height(px(12.5))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(12.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(theme::colors().muted))
                     .child(line),
@@ -1397,7 +1397,7 @@ impl BibExportPage {
             preview = preview.child(
                 div()
                     .mt(px(4.))
-                    .text_size(px(8.))
+                    .text_size(theme::ui_text(8.))
                     .text_color(rgb(theme::colors().faint))
                     .child(tr!(
                         format!("预览已截断，导出文件包含全部 {total_lines} 行。"),
@@ -1458,7 +1458,7 @@ impl BibExportPage {
                             .child(ui::icon("copy", 10., theme::colors().muted))
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("复制 BibTeX", "Copy BibTeX")),
                             ),

@@ -431,7 +431,7 @@ impl NoteWorkspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(theme::ui_text(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(self.item_title.clone()),
@@ -439,7 +439,7 @@ impl NoteWorkspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(file_name),
@@ -448,7 +448,7 @@ impl NoteWorkspace {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(8.5))
+                    .text_size(theme::ui_text(8.5))
                     .font_family(theme::MONO)
                     .text_color(rgb(saved_color))
                     .child(saved_label),
@@ -490,7 +490,7 @@ impl NoteWorkspace {
                         rgb(theme::colors().panel_alt)
                     })
                     .cursor_pointer()
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(if active {
                         theme::colors().text_strong
                     } else {
@@ -541,7 +541,7 @@ impl NoteWorkspace {
                     .child(ui::icon("arrow-left", 14., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ui_text(10.5))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("返回", "Back")),
                     ),
@@ -555,7 +555,7 @@ impl NoteWorkspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(theme::ui_text(12.5))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
                             .child(self.item_title.clone()),
@@ -563,7 +563,7 @@ impl NoteWorkspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(8.5))
+                            .text_size(theme::ui_text(8.5))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
                             .child(format!(
@@ -582,7 +582,7 @@ impl NoteWorkspace {
             .child(self.mode_switch(cx))
             .child(
                 div()
-                    .text_size(px(9.))
+                    .text_size(theme::ui_text(9.))
                     .font_family(theme::MONO)
                     .text_color(rgb(saved_color))
                     .child(saved_label),
@@ -612,7 +612,7 @@ impl NoteWorkspace {
                         .child(ui::icon("columns", 12., theme::colors().accent))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(theme::ui_text(10.))
                                 .text_color(rgb(theme::colors().accent))
                                 .child(tr!("阅读模式", "Reading")),
                         ),
@@ -636,7 +636,7 @@ impl NoteWorkspace {
                     .child(ui::icon("save", 13., theme::colors().muted))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!("保存", "Save")),
                     ),
@@ -838,7 +838,7 @@ impl Render for NoteWorkspace {
                     .items_center()
                     .px(px(12.))
                     .bg(rgb(theme::colors().warning_bg))
-                    .text_size(px(10.))
+                    .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().red))
                     .child(error.clone()),
             );
