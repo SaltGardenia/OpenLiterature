@@ -804,7 +804,12 @@ impl TopMenu {
                 TopMenuAction::Graph,
                 TopMenuAction::CitationGraph,
             ],
-            Self::Tools => &[TopMenuAction::Ccfddl, TopMenuAction::ExportBib],
+            Self::Tools => &[
+                TopMenuAction::AutoDl,
+                TopMenuAction::Overleaf,
+                TopMenuAction::Ccfddl,
+                TopMenuAction::ExportBib,
+            ],
             Self::Agent => &[
                 TopMenuAction::AgentConfig,
                 TopMenuAction::Automations,
@@ -840,6 +845,8 @@ impl TopMenu {
 enum TopMenuAction {
     Settings,
     Browser,
+    AutoDl,
+    Overleaf,
     AgentConfig,
     LibraryStats,
     Graph,
@@ -868,6 +875,8 @@ impl TopMenuAction {
         match self {
             Self::Settings => tr!("OpenLiterature 设置", "OpenLiterature Settings"),
             Self::Browser => tr!("浏览器", "Browser"),
+            Self::AutoDl => "AutoDL",
+            Self::Overleaf => "Overleaf",
             Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
             Self::AgentConfig => tr!("配置", "Agent setup"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
@@ -10195,6 +10204,12 @@ impl OpenLiterature {
     ) {
         match action {
             TopMenuAction::Settings => self.open_settings(window, cx),
+            TopMenuAction::AutoDl => {
+                self.open_browser_url("https://www.autodl.com/login", window, cx);
+            }
+            TopMenuAction::Overleaf => {
+                self.open_browser_url("https://cn.overleaf.com/login", window, cx);
+            }
             TopMenuAction::Browser => {
                 self.open_browser_tab(None, window, cx);
             }
@@ -21950,7 +21965,12 @@ mod shortcut_tests {
     fn tools_menu_keeps_ccfddl_and_bib_export() {
         assert_eq!(
             TopMenu::Tools.actions(),
-            &[TopMenuAction::Ccfddl, TopMenuAction::ExportBib]
+            &[
+                TopMenuAction::AutoDl,
+                TopMenuAction::Overleaf,
+                TopMenuAction::Ccfddl,
+                TopMenuAction::ExportBib,
+            ]
         );
     }
 
