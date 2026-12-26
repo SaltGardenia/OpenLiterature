@@ -7,12 +7,15 @@
 //! becomes available without copying secrets into the source tree. Other agent
 //! apps are imported on demand through [`super::platform_import`].
 
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, hash::Hash, path::PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::i18n::tr;
+use crate::{
+    agent::catalog::{self, AcpTemplate},
+    i18n::tr,
+};
 
 /// Trim model IDs, drop empty entries and remove duplicates without reordering
 /// the list. A provider can expose many models, so callers must never reduce an
@@ -63,23 +66,85 @@ impl ApiFormat {
 /// uses the providers configured below; the host variants delegate turns to a
 /// CLI installed by the user while keeping this workspace's tools available
 /// over MCP.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+///
+/// Claude Code and Codex have dedicated headless integrations (`claude -p`,
+/// `codex exec`). Every other entry in the reference agent catalog is reached
+/// through the Agent Client Protocol, so one client covers all of them.
+#[derive(Clone, Copy, Debug, Default)]
 pub enum AgentEngine {
     #[default]
     Builtin,
     ClaudeCode,
     Codex,
+    Acp(&'static AcpTemplate),
+}
+
+impl PartialEq for AgentEngine {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for AgentEngine {}
+
+impl Hash for AgentEngine {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl Serialize for AgentEngine {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentEngine {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        Ok(Self::from_key(&key))
+    }
 }
 
 impl AgentEngine {
-    pub const HOSTS: [Self; 2] = [Self::ClaudeCode, Self::Codex];
+    /// Native headless integrations, listed before the ACP catalog.
+    pub const NATIVE_HOSTS: [Self; 2] = [Self::ClaudeCode, Self::Codex];
+
+    pub fn native_hosts() -> impl Iterator<Item = Self> {
+        Self::NATIVE_HOSTS.into_iter()
+    }
+
+    pub fn acp_hosts() -> impl Iterator<Item = Self> {
+        catalog::TEMPLATES.iter().map(Self::Acp)
+    }
+
+    /// Every selectable engine: built-in, native CLIs, then the ACP catalog.
+    pub fn all() -> Vec<Self> {
+        std::iter::once(Self::Builtin)
+            .chain(Self::native_hosts())
+            .chain(Self::acp_hosts())
+            .collect()
+    }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Acp(template) => template.id,
+        }
+    }
+
+    /// Parse a persisted key. Unknown values fall back to the built-in agent so
+    /// a workspace written by a newer build never blocks older ones.
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "builtin" => Self::Builtin,
+            "claude-code" => Self::ClaudeCode,
+            "codex" => Self::Codex,
+            other => catalog::template(other)
+                .map(Self::Acp)
+                .unwrap_or(Self::Builtin),
         }
     }
 
@@ -88,6 +153,7 @@ impl AgentEngine {
             Self::Builtin => tr!("内置 Agent", "Built-in agent"),
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::Acp(template) => template.name,
         }
     }
 
@@ -105,6 +171,38 @@ impl AgentEngine {
                 "调用主机上已安装的官方 Codex CLI，使用它自己的登录与模型。",
                 "Call the official Codex CLI installed on this machine with its own login and models."
             ),
+            Self::Acp(template) => template.description(),
+        }
+    }
+
+    /// ACP catalog entry, when this engine is launched over the Agent Client
+    /// Protocol instead of a native headless integration.
+    pub fn acp_template(self) -> Option<&'static AcpTemplate> {
+        match self {
+            Self::Acp(template) => Some(template),
+            _ => None,
+        }
+    }
+
+    pub fn is_acp(self) -> bool {
+        self.acp_template().is_some()
+    }
+
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "https://claude.com/claude-code",
+            Self::Codex => "npm i -g @openai/codex",
+            Self::Acp(template) => template.install_hint,
+            Self::Builtin => "",
+        }
+    }
+
+    pub fn login_command(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCode => Some("claude auth login"),
+            Self::Codex => Some("codex login"),
+            Self::Acp(template) => template.login_command,
+            Self::Builtin => None,
         }
     }
 
@@ -799,6 +897,36 @@ mod tests {
         let restored: AgentConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(restored.engine, AgentEngine::Codex);
         assert_eq!(restored.host_agent.configured_at, 123);
+    }
+
+    #[test]
+    fn every_catalog_engine_round_trips_through_its_key() {
+        // Built-in + two native CLIs + the 15 ACP platforms from the reference
+        // catalog.
+        assert_eq!(AgentEngine::all().len(), 18);
+        assert_eq!(AgentEngine::native_hosts().count(), 2);
+        assert_eq!(AgentEngine::acp_hosts().count(), 15);
+        for engine in AgentEngine::all() {
+            let key = engine.key();
+            assert_eq!(AgentEngine::from_key(key), engine);
+            let text = serde_json::to_string(&engine).unwrap();
+            assert_eq!(text, format!("\"{key}\""));
+            let restored: AgentEngine = serde_json::from_str(&text).unwrap();
+            assert_eq!(restored, engine);
+            assert_eq!(restored.label(), engine.label());
+        }
+        assert_eq!(AgentEngine::from_key("opencode").key(), "opencode");
+        assert_eq!(AgentEngine::from_key("qodercli").key(), "qodercli");
+        assert_eq!(AgentEngine::from_key("stepcode").key(), "stepcode");
+        // Unknown and future ids fall back to the built-in loop.
+        assert_eq!(
+            AgentEngine::from_key("does-not-exist"),
+            AgentEngine::Builtin
+        );
+        let config: AgentConfig = serde_json::from_value(json!({"engine": "kimi-code"})).unwrap();
+        assert_eq!(config.engine.key(), "kimi-code");
+        assert!(config.engine.is_acp());
+        assert!(config.engine.install_hint().contains("moonshot"));
     }
 
     #[test]

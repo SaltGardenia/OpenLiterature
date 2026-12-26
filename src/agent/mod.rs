@@ -1,7 +1,9 @@
 //! Native implementation of a dsh-standard-style agent loop for the library.
 
+pub mod acp;
 pub mod automation;
 pub mod automation_cron;
+pub mod catalog;
 pub mod config;
 pub mod external;
 pub mod host;

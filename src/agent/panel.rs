@@ -1795,13 +1795,13 @@ impl AgentPanel {
         prompt
     }
 
-    /// A fresh host session has no memory of the messages already visible in the
-    /// panel, which happens when the engine changed or a failed turn dropped the
-    /// session. Carry the recent transcript inside the prompt so the host agent
-    /// still answers in context. A resumed session already owns that history.
-    fn external_prompt(&self, prompt: &str, has_session: bool) -> String {
-        if has_session || self.messages.len() <= 1 {
-            return prompt.to_string();
+    /// Transcript of the visible conversation (excluding the user message that
+    /// is about to be sent). ACP turns pass this separately: if `session/load`
+    /// succeeds the agent already owns it, otherwise it is replayed into the
+    /// fresh session after the load fails.
+    fn external_history(&self) -> Option<String> {
+        if self.messages.len() <= 1 {
+            return None;
         }
         const BUDGET: usize = 24_000;
         let mut blocks: Vec<String> = Vec::new();
@@ -1828,14 +1828,27 @@ impl AgentPanel {
             blocks.push(block);
         }
         if blocks.is_empty() {
-            return prompt.to_string();
+            return None;
         }
         blocks.reverse();
-        format!(
-            "以下是本对话已有的内容，供你延续上下文：\n\n{}\n\n【当前用户请求】\n{}",
-            blocks.join("\n\n"),
-            prompt
-        )
+        Some(blocks.join("\n\n"))
+    }
+
+    /// A fresh host session has no memory of the messages already visible in the
+    /// panel, which happens when the engine changed or a failed turn dropped the
+    /// session. Carry the recent transcript inside the prompt so the host agent
+    /// still answers in context. A resumed session already owns that history.
+    fn external_prompt(&self, prompt: &str, has_session: bool) -> String {
+        if has_session {
+            return prompt.to_string();
+        }
+        match self.external_history() {
+            Some(history) => format!(
+                "以下是本对话已有的内容，供你延续上下文：\n\n{}\n\n【当前用户请求】\n{}",
+                history, prompt
+            ),
+            None => prompt.to_string(),
+        }
     }
 
     fn start_external_turn(&mut self, prompt: String, cx: &mut Context<Self>) {
@@ -1846,7 +1859,14 @@ impl AgentPanel {
         let config_dir = crate::config::app_config_dir();
         let system_prompt = self.external_system_prompt();
         let session_id = self.host_session_id.clone();
-        let prompt = self.external_prompt(&prompt, session_id.is_some());
+        // ACP engines decide after `session/load` whether the transcript is
+        // needed, so they always receive the bare request plus the history.
+        let history = engine.is_acp().then(|| self.external_history()).flatten();
+        let prompt = if engine.is_acp() {
+            prompt
+        } else {
+            self.external_prompt(&prompt, session_id.is_some())
+        };
         let permission = self.permission;
         let cancel = self.stop.clone();
         let generation = self.generation;
@@ -1904,6 +1924,7 @@ impl AgentPanel {
                     config_dir: &config_dir,
                     prompt: &prompt,
                     system_prompt: &system_prompt,
+                    history: history.as_deref(),
                     session_id: session_id.as_deref(),
                     permission,
                     include_library_tools,
@@ -1955,6 +1976,28 @@ impl AgentPanel {
                     self.status = tr!("正在回答…", "Responding…").to_string();
                     if self.last_scroll.elapsed() > Duration::from_millis(90) {
                         self.scroll_to_bottom();
+                    }
+                }
+            }
+            // ACP streams token-sized deltas; appending them verbatim keeps
+            // spaces and line breaks inside a sentence intact.
+            external::ExternalEvent::TextDelta(text) => {
+                if !text.is_empty() {
+                    self.external_text.push_str(&text);
+                    self.set_external_text(assistant_index);
+                    self.status = tr!("正在回答…", "Responding…").to_string();
+                    if self.last_scroll.elapsed() > Duration::from_millis(90) {
+                        self.scroll_to_bottom();
+                    }
+                }
+            }
+            external::ExternalEvent::ReasoningDelta(text) => {
+                if !text.is_empty() {
+                    self.external_reasoning.push_str(&text);
+                    if let Some(Entry::Assistant { reasoning, .. }) =
+                        self.entries.get_mut(assistant_index)
+                    {
+                        *reasoning = self.external_reasoning.clone();
                     }
                 }
             }
