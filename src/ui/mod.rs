@@ -1,6 +1,8 @@
 pub mod agent_config_page;
 pub mod automation_page;
 pub mod bib_export;
+pub mod bookmark_manager;
+pub mod browser_page;
 pub mod citation_graph;
 pub mod coolpaper;
 pub mod full_translate_page;

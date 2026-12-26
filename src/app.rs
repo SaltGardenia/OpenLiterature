@@ -46,7 +46,9 @@ use crate::{
         AgentEvent, AgentPanel, AutomationRunRequest, ReferenceTarget, SelectionReference,
         automation,
     },
-    assets, coco_translate, config,
+    assets,
+    bookmarks::{self, BookmarkStore},
+    coco_translate, config,
     data::{
         self, library_db, meta,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
@@ -59,6 +61,8 @@ use crate::{
         agent_config_page::AgentConfigPage,
         automation_page::AutomationPage,
         bib_export::{BibExportEvent, BibExportPage},
+        bookmark_manager::{BookmarkManagerEvent, BookmarkManagerPage},
+        browser_page::{BrowserEvent, BrowserPage},
         citation_graph::{CitationGraphEvent, CitationGraphPage},
         full_translate_page::{FullTranslatePage, FullTranslatePageEvent},
         graph_view::{GraphEvent, GraphView},
@@ -68,7 +72,7 @@ use crate::{
         reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
         translate_page::{TranslatePage, TranslatePageEvent},
-        web_page::WebPage,
+        web_page::{WebPage, normalize_web_url},
     },
     update,
 };
@@ -633,6 +637,8 @@ enum PageKind {
     Scopus,
     CvfOpenAccess,
     Arxiv,
+    Browser,
+    BookmarkManager,
     Settings,
     Trash,
     Item(i64),
@@ -766,28 +772,6 @@ impl WebPageKind {
     }
 }
 
-/// Accept an address typed without a scheme and reject non-web schemes.
-fn normalize_web_url(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return None;
-    }
-    if ui::web_page::is_web_url(raw) {
-        return Some(raw.to_string());
-    }
-    if raw.contains("://") || raw.starts_with("//") {
-        return None;
-    }
-    if let Some((head, _)) = raw.split_once(':')
-        && !head.contains('.')
-        && !head.eq_ignore_ascii_case("localhost")
-        && !head.starts_with('[')
-    {
-        return None;
-    }
-    Some(format!("https://{raw}"))
-}
-
 /// Dropdown entries owned by the left half of the titlebar menu bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TopMenu {
@@ -795,6 +779,8 @@ enum TopMenu {
     Tools,
     Agent,
     Online,
+    Open,
+    Bookmarks,
 }
 
 impl TopMenu {
@@ -804,6 +790,8 @@ impl TopMenu {
             Self::Tools => tr!("工具", "Tools"),
             Self::Agent => "Agent",
             Self::Online => tr!("在线文献库", "Online libraries"),
+            Self::Open => tr!("打开", "Open"),
+            Self::Bookmarks => tr!("书签", "Bookmarks"),
         }
     }
 
@@ -838,12 +826,17 @@ impl TopMenu {
                 TopMenuAction::HuggingFace,
                 TopMenuAction::PapersWithCode,
             ],
+            Self::Open => &[TopMenuAction::Browser],
+            // Bookmarks renders from the live bookmark tree instead of a
+            // static action list.
+            Self::Bookmarks => &[],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopMenuAction {
+    Browser,
     AgentConfig,
     LibraryStats,
     Graph,
@@ -870,6 +863,7 @@ enum TopMenuAction {
 impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
+            Self::Browser => tr!("浏览器", "Browser"),
             Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
             Self::AgentConfig => tr!("配置", "Agent setup"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
@@ -1457,6 +1451,14 @@ enum TabContent {
     AgentConfig {
         entity: Entity<AgentConfigPage>,
     },
+    Browser {
+        entity: Entity<BrowserPage>,
+        _subscription: gpui::Subscription,
+    },
+    BookmarkManager {
+        entity: Entity<BookmarkManagerPage>,
+        _subscription: gpui::Subscription,
+    },
 }
 
 struct Tab {
@@ -1774,6 +1776,35 @@ struct FsDialog {
     error: Option<String>,
 }
 
+struct BookmarkPopup {
+    url: String,
+    title_input: Entity<TextInput>,
+    folder: Option<String>,
+    existing_id: Option<String>,
+    anchor: gpui::Point<Pixels>,
+}
+
+fn bookmark_import_message(report: &bookmarks::ImportReport, action: &str) -> String {
+    if report.sources.is_empty() {
+        return tr!(
+            "未检测到 Chrome、Edge 或 Safari 的书签",
+            "No bookmarks were found in installed browsers"
+        )
+        .to_string();
+    }
+    let sources = report.sources.join("、");
+    if report.total() == 0 {
+        return tr!(
+            format!("已检查 {sources}，没有新的书签"),
+            format!("Checked {sources}; no new bookmarks")
+        );
+    }
+    tr!(
+        format!("{action}了 {} 条书签（{sources}）", report.total()),
+        format!("{action} {} bookmarks from {sources}", report.total())
+    )
+}
+
 #[derive(Clone, Debug)]
 struct TreeEntry {
     path: PathBuf,
@@ -1843,6 +1874,17 @@ struct OpenLiterature {
     arxiv_error: Option<String>,
     /// Editable address-bar values, one per embedded site.
     web_url_inputs: HashMap<WebPageKind, Entity<TextInput>>,
+    /// Page titles reported by the navigation bridge, used for the bookmark
+    /// name and the tab label of browser pages.
+    web_page_titles: HashMap<WebPageKind, String>,
+    bookmarks: Rc<RefCell<BookmarkStore>>,
+    browser_titles: HashMap<u64, String>,
+    bookmark_menu_expanded: HashSet<String>,
+    bookmark_popup: Option<BookmarkPopup>,
+    bookmark_popup_focus: bool,
+    bookmark_busy: bool,
+    /// URL a bookmark page asked to open; the render pass owns the window.
+    pending_browser_url: Option<String>,
     search_menu_open: bool,
     search_docs: Vec<SearchDoc>,
     search_result_index: usize,
@@ -2588,6 +2630,14 @@ impl OpenLiterature {
             arxiv_page: None,
             arxiv_error: None,
             web_url_inputs,
+            web_page_titles: HashMap::new(),
+            bookmarks: Rc::new(RefCell::new(BookmarkStore::load())),
+            browser_titles: HashMap::new(),
+            bookmark_menu_expanded: HashSet::new(),
+            bookmark_popup: None,
+            bookmark_popup_focus: false,
+            bookmark_busy: false,
+            pending_browser_url: None,
             search_menu_open: false,
             search_docs: Vec::new(),
             search_result_index: 0,
@@ -3072,6 +3122,336 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_browser_tab(
+        &mut self,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let bookmarks = self.bookmarks.clone();
+        let entity = cx.new(|cx| BrowserPage::new(url.as_deref(), bookmarks, window, cx));
+        let initial_title = entity.read(cx).display_title();
+        self.browser_titles.insert(id, initial_title);
+        let subscription =
+            cx.subscribe(
+                &entity,
+                move |this, _, event: &BrowserEvent, cx| match event {
+                    BrowserEvent::MetaChanged { title } => {
+                        this.browser_titles.insert(id, title.clone());
+                        cx.notify();
+                    }
+                    BrowserEvent::Bookmark { url, title, anchor } => {
+                        this.open_bookmark_popup(url.clone(), title.clone(), *anchor, cx);
+                    }
+                },
+            );
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Browser,
+            content: Some(TabContent::Browser {
+                entity: entity.clone(),
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        self.open_top_menu = None;
+        if url.is_none() {
+            entity.update(cx, |page, cx| page.focus_url(window, cx));
+        }
+        cx.notify();
+        id
+    }
+
+    fn open_browser_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !ui::web_page::is_web_url(url) {
+            self.set_status(
+                tr!("该链接不是网页地址", "That link is not a web address"),
+                cx,
+            );
+            return;
+        }
+        self.open_browser_tab(Some(url.to_string()), window, cx);
+    }
+
+    fn browser_entity(&self, id: u64) -> Option<Entity<BrowserPage>> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| match &tab.content {
+                Some(TabContent::Browser { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+    }
+
+    fn open_bookmark_popup(
+        &mut self,
+        url: String,
+        title: String,
+        anchor: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !ui::web_page::is_web_url(&url) {
+            return;
+        }
+        let (existing_id, folder, title) = {
+            let store = self.bookmarks.borrow();
+            match store.find_by_url(&url) {
+                Some(node) => (
+                    Some(node.id.clone()),
+                    store.parent_of(&node.id).flatten(),
+                    if node.title.trim().is_empty() {
+                        title.clone()
+                    } else {
+                        node.title.clone()
+                    },
+                ),
+                None => (None, None, title),
+            }
+        };
+        let fallback = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title
+        };
+        let view = cx.weak_entity();
+        let submit_view = view.clone();
+        let title_input = cx.new(|cx| {
+            TextInput::with_content(tr!("名称", "Name"), fallback, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit_view.update(app, |this, cx| this.commit_bookmark_popup(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = view.update(app, |this, cx| {
+                        this.bookmark_popup = None;
+                        this.bookmark_popup_focus = false;
+                        cx.notify();
+                    });
+                })
+        });
+        self.bookmark_popup = Some(BookmarkPopup {
+            url,
+            title_input,
+            folder,
+            existing_id,
+            anchor,
+        });
+        self.bookmark_popup_focus = true;
+        self.open_top_menu = None;
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn commit_bookmark_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.bookmark_popup.take() else {
+            return;
+        };
+        self.bookmark_popup_focus = false;
+        let mut title = popup.title_input.read(cx).content().trim().to_string();
+        if title.is_empty() {
+            title = popup.url.clone();
+        }
+        let mut saved = Ok(());
+        let changed = {
+            let mut store = self.bookmarks.borrow_mut();
+            let changed = if let Some(id) = &popup.existing_id {
+                let renamed = store.rename(id, &title);
+                let moved = store.move_node(id, popup.folder.as_deref(), usize::MAX);
+                renamed || moved
+            } else {
+                store
+                    .add_bookmark(&popup.url, &title, popup.folder.as_deref())
+                    .is_some()
+            };
+            saved = store.save();
+            changed
+        };
+        if let Err(error) = saved {
+            self.set_status(
+                tr!(
+                    format!("保存书签失败：{error:#}"),
+                    format!("Could not save bookmarks: {error:#}")
+                ),
+                cx,
+            );
+        } else if changed {
+            self.set_status(
+                if popup.existing_id.is_some() {
+                    tr!("书签已更新", "Bookmark updated")
+                } else {
+                    tr!("已添加到书签", "Bookmark added")
+                },
+                cx,
+            );
+        }
+        self.notify_bookmark_views(cx);
+    }
+
+    fn remove_bookmark_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.bookmark_popup.take() else {
+            return;
+        };
+        self.bookmark_popup_focus = false;
+        if let Some(id) = popup.existing_id {
+            let result = {
+                let mut store = self.bookmarks.borrow_mut();
+                store.remove(&id);
+                store.save()
+            };
+            match result {
+                Ok(()) => self.set_status(tr!("已移除书签", "Bookmark removed"), cx),
+                Err(error) => self.set_status(
+                    tr!(
+                        format!("保存书签失败：{error:#}"),
+                        format!("Could not save bookmarks: {error:#}")
+                    ),
+                    cx,
+                ),
+            }
+        }
+        self.notify_bookmark_views(cx);
+    }
+
+    fn notify_bookmark_views(&mut self, cx: &mut Context<Self>) {
+        let entities = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Browser { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for entity in entities {
+            entity.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn import_browser_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_busy {
+            return;
+        }
+        self.bookmark_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async { bookmarks::scan_browsers() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.bookmark_busy = false;
+                let report = {
+                    let mut store = this.bookmarks.borrow_mut();
+                    let report = store.merge_detected(&detected, false);
+                    if report.is_ok() {
+                        let _ = store.save();
+                    }
+                    report
+                };
+                match report {
+                    Ok(report) => {
+                        let folders = this
+                            .bookmarks
+                            .borrow()
+                            .bar
+                            .iter()
+                            .filter(|node| node.is_folder())
+                            .map(|node| node.id.clone())
+                            .collect::<Vec<_>>();
+                        this.bookmark_menu_expanded.extend(folders);
+                        this.set_status(
+                            bookmark_import_message(&report, tr!("导入", "Imported")),
+                            cx,
+                        );
+                    }
+                    Err(error) => this.set_status(
+                        tr!(
+                            format!("导入书签失败：{error:#}"),
+                            format!("Could not import bookmarks: {error:#}")
+                        ),
+                        cx,
+                    ),
+                }
+                this.notify_bookmark_views(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn sync_browser_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_busy {
+            return;
+        }
+        self.bookmark_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async { bookmarks::scan_browsers() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.bookmark_busy = false;
+                let report = {
+                    let mut store = this.bookmarks.borrow_mut();
+                    let report = store.merge_detected(&detected, true);
+                    if report.is_ok() {
+                        let _ = store.save();
+                    }
+                    report
+                };
+                match report {
+                    Ok(report) => {
+                        this.set_status(bookmark_import_message(&report, tr!("同步", "Synced")), cx)
+                    }
+                    Err(error) => this.set_status(error.to_string(), cx),
+                }
+                this.notify_bookmark_views(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_bookmark_manager_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::BookmarkManager)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let store = self.bookmarks.clone();
+        let entity = cx.new(|cx| BookmarkManagerPage::new(store, cx));
+        let subscription =
+            cx.subscribe(
+                &entity,
+                |this, _, event: &BookmarkManagerEvent, cx| match event {
+                    BookmarkManagerEvent::Changed => this.notify_bookmark_views(cx),
+                    BookmarkManagerEvent::OpenUrl(url) => {
+                        this.pending_browser_url = Some(url.clone());
+                        this.notify_bookmark_views(cx);
+                    }
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::BookmarkManager,
+            content: Some(TabContent::BookmarkManager {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     fn open_automations_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self
             .tabs
@@ -3548,7 +3928,10 @@ impl OpenLiterature {
                             cx.open_url(&url);
                         }
                     }
-                    ui::web_page::PageMessage::Location { url } => {
+                    ui::web_page::PageMessage::Location { url, title } => {
+                        if !title.trim().is_empty() {
+                            this.web_page_titles.insert(kind, title);
+                        }
                         this.set_web_page_url(kind, url, cx);
                     }
                     ui::web_page::PageMessage::AgentResult { id, ok, result } => {
@@ -4123,6 +4506,7 @@ impl OpenLiterature {
             self.shortcut_error = None;
             self.shortcut_capture = None;
         }
+        self.browser_titles.remove(&id);
         let closed_reading = matches!(&tab.content, Some(TabContent::Reading { .. }));
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
@@ -4140,6 +4524,8 @@ impl OpenLiterature {
             | Some(TabContent::FullTranslate { .. })
             | Some(TabContent::Automations { .. })
             | Some(TabContent::AgentConfig { .. })
+            | Some(TabContent::Browser { .. })
+            | Some(TabContent::BookmarkManager { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -4281,6 +4667,13 @@ impl OpenLiterature {
             PageKind::Scopus => "ScienceDirect".to_string(),
             PageKind::CvfOpenAccess => "CVF Open Access".to_string(),
             PageKind::Arxiv => "arXiv".to_string(),
+            PageKind::Browser => self
+                .browser_titles
+                .get(&tab.id)
+                .filter(|title| !title.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| tr!("浏览器", "Browser").to_string()),
+            PageKind::BookmarkManager => tr!("书签", "Bookmarks").to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Trash => tr!("回收站", "Trash").to_string(),
             PageKind::Item(item_id) => self
@@ -4357,6 +4750,8 @@ impl OpenLiterature {
             PageKind::Scopus => "globe",
             PageKind::CvfOpenAccess => "book-open",
             PageKind::Arxiv => "file-text",
+            PageKind::Browser => "globe",
+            PageKind::BookmarkManager => "star",
             PageKind::Settings => "settings",
             PageKind::Trash => "trash",
             PageKind::Item(_) => "book-open",
@@ -9795,6 +10190,9 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         match action {
+            TopMenuAction::Browser => {
+                self.open_browser_tab(None, window, cx);
+            }
             TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
@@ -10115,6 +10513,9 @@ impl Render for OpenLiterature {
         if self.open_top_menu.is_some() {
             root = root.child(self.render_top_menu(cx));
         }
+        if self.bookmark_popup.is_some() {
+            root = root.child(self.render_bookmark_popup(window, cx));
+        }
         if self.search_menu_open {
             root = root.child(self.render_search_menu(window, cx));
         }
@@ -10201,6 +10602,8 @@ impl OpenLiterature {
             .child(self.top_menu_button(TopMenu::Tools, cx))
             .child(self.top_menu_button(TopMenu::Agent, cx))
             .child(self.top_menu_button(TopMenu::Online, cx))
+            .child(self.top_menu_button(TopMenu::Open, cx))
+            .child(self.top_menu_button(TopMenu::Bookmarks, cx))
             .child(self.menu_bar_button(
                 "open-settings",
                 tr!("设置", "Settings"),
@@ -10603,6 +11006,9 @@ impl OpenLiterature {
             .get(&menu)
             .copied()
             .unwrap_or(px(300.));
+        if menu == TopMenu::Bookmarks {
+            return self.render_bookmarks_menu(anchor, cx).into_any_element();
+        }
         let mut panel = div()
             .id("top-menu")
             .occlude()
@@ -10646,6 +11052,479 @@ impl OpenLiterature {
             );
         }
         panel.into_any_element()
+    }
+
+    fn render_bookmarks_menu(&self, anchor: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let store = self.bookmarks.borrow();
+        let empty = store.is_empty();
+        let busy = self.bookmark_busy;
+        let mut panel = div()
+            .id("bookmarks-menu")
+            .occlude()
+            .absolute()
+            .left(anchor)
+            .top(theme::TOP_BAR_H + px(2.))
+            .w(px(272.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_top_menu(cx);
+            }));
+        if empty {
+            panel = panel.child(self.bookmark_menu_row(
+                "bookmarks-import",
+                "download",
+                tr!("导入浏览器书签…", "Import browser bookmarks…"),
+                cx,
+                |this, _window, cx| {
+                    this.close_top_menu(cx);
+                    this.import_browser_bookmarks(cx);
+                },
+            ));
+        } else {
+            let mut rows = div()
+                .id("bookmarks-menu-scroll")
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
+            rows = self.bookmark_menu_nodes(&store.bar, 0, rows, cx);
+            panel = panel.child(rows);
+            panel = panel.child(
+                div()
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .bg(rgb(theme::colors().border)),
+            );
+            panel = panel.child(self.bookmark_menu_row(
+                "bookmarks-sync",
+                "refresh",
+                if busy {
+                    tr!("正在同步…", "Syncing…")
+                } else {
+                    tr!("同步浏览器书签", "Sync browser bookmarks")
+                },
+                cx,
+                |this, _window, cx| {
+                    this.close_top_menu(cx);
+                    this.sync_browser_bookmarks(cx);
+                },
+            ));
+        }
+        panel.child(self.bookmark_menu_row(
+            "bookmarks-edit",
+            "pencil",
+            tr!("编辑书签", "Edit bookmarks"),
+            cx,
+            |this, _window, cx| {
+                this.close_top_menu(cx);
+                this.open_bookmark_manager_tab(cx);
+            },
+        ))
+    }
+
+    fn bookmark_menu_nodes(
+        &self,
+        nodes: &[bookmarks::BookmarkNode],
+        depth: usize,
+        mut rows: gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        for node in nodes {
+            let indent = 4.0 + depth as f32 * 14.;
+            if node.is_folder() {
+                let id = node.id.clone();
+                let expanded = self.bookmark_menu_expanded.contains(&node.id);
+                let title = if node.title.trim().is_empty() {
+                    tr!("未命名文件夹", "Untitled folder")
+                } else {
+                    node.title.as_str()
+                };
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(format!("bookmark-menu-folder-{id}").into()))
+                        .h(px(27.))
+                        .mx(px(4.))
+                        .pl(px(indent))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.bookmark_menu_expanded.insert(id.clone()) {
+                                this.bookmark_menu_expanded.remove(&id);
+                            }
+                            cx.notify();
+                        }))
+                        .child(ui::icon("folder", 11., theme::colors().muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(theme::ui_text(10.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(title.to_string()),
+                        )
+                        .child(ui::icon(
+                            if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            9.,
+                            theme::colors().faint,
+                        )),
+                );
+                if expanded {
+                    rows = self.bookmark_menu_nodes(&node.children, depth + 1, rows, cx);
+                }
+            } else {
+                let url = node.url.clone().unwrap_or_default();
+                let title = if node.title.trim().is_empty() {
+                    url.clone()
+                } else {
+                    node.title.clone()
+                };
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(format!("bookmark-menu-{}", node.id).into()))
+                        .h(px(27.))
+                        .mx(px(4.))
+                        .pl(px(indent))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_top_menu(cx);
+                            this.open_browser_url(&url, window, cx);
+                        }))
+                        .child(ui::icon("globe", 11., theme::colors().muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(theme::ui_text(10.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(title),
+                        ),
+                );
+            }
+        }
+        rows
+    }
+
+    fn bookmark_menu_row(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .child(ui::icon(icon, 11., theme::colors().muted))
+            .child(
+                div()
+                    .text_size(theme::ui_text(10.5))
+                    .text_color(rgb(theme::colors().text))
+                    .child(label.to_string()),
+            )
+    }
+
+    fn render_bookmark_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if std::mem::take(&mut self.bookmark_popup_focus)
+            && let Some(popup) = &self.bookmark_popup
+        {
+            let handle = popup.title_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        let Some(popup) = &self.bookmark_popup else {
+            return div().into_any_element();
+        };
+        let anchor = popup.anchor;
+        let url = popup.url.clone();
+        let existing = popup.existing_id.is_some();
+        let selected = popup.folder.clone();
+        let title_input = popup.title_input.clone();
+        let options = self.bookmarks.borrow().folder_options();
+        let selected_label = options
+            .iter()
+            .find(|option| option.id == selected)
+            .map(|option| option.title.clone())
+            .unwrap_or_else(|| tr!("书签栏", "Bookmarks bar").to_string());
+        let width = 304.0;
+        let window_width = f32::from(window.bounds().size.width);
+        let window_height = f32::from(window.bounds().size.height);
+        let left =
+            (f32::from(anchor.x) - width + 30.0).clamp(8.0, (window_width - width - 8.0).max(8.0));
+        let top = (f32::from(anchor.y) + 12.0).min((window_height - 390.0).max(8.0));
+        let mut folders = div()
+            .id("bookmark-folder-list")
+            .max_h(px(148.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for option in options {
+            let id = option.id.clone();
+            let checked = id == selected;
+            let indent = 6.0 + option.depth as f32 * 12.0;
+            folders = folders.child(
+                div()
+                    .id(ElementId::Name(
+                        format!(
+                            "bookmark-folder-option-{}",
+                            id.clone().unwrap_or_else(|| "bar".to_string())
+                        )
+                        .into(),
+                    ))
+                    .h(px(25.))
+                    .pl(px(indent))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(popup) = &mut this.bookmark_popup {
+                            popup.folder = id.clone();
+                        }
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        if option.id.is_none() {
+                            "star"
+                        } else {
+                            "folder"
+                        },
+                        10.,
+                        if checked {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(if checked {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(option.title),
+                    )
+                    .when(checked, |row| {
+                        row.child(ui::icon("check", 9., theme::colors().accent))
+                    }),
+            );
+        }
+        let mut buttons = div().flex().items_center().gap_2().pt(px(2.));
+        if existing {
+            buttons = buttons.child(
+                div()
+                    .id("bookmark-popup-remove")
+                    .h(px(27.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.remove_bookmark_popup(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().red))
+                            .child(tr!("移除", "Remove")),
+                    ),
+            );
+        }
+        buttons = buttons
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("bookmark-popup-cancel")
+                    .h(px(27.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bookmark_popup = None;
+                        this.bookmark_popup_focus = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("取消", "Cancel")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bookmark-popup-done")
+                    .h(px(27.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.commit_bookmark_popup(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("完成", "Done")),
+                    ),
+            );
+        let panel = div()
+            .id("bookmark-popup")
+            .w(px(width))
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(|_, _, _| {})
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("star-filled", 13., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(11.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(if existing {
+                                tr!("编辑书签", "Edit bookmark")
+                            } else {
+                                tr!("添加书签", "Add bookmark")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("名称", "Name")),
+                    )
+                    .child(
+                        div()
+                            .h(px(28.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(title_input),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.5))
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!("文件夹", "Folder")),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.5))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(selected_label),
+                            ),
+                    )
+                    .child(folders),
+            )
+            .child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .overflow_hidden()
+                    .child(url),
+            )
+            .child(buttons);
+        div()
+            .id("bookmark-popup-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000022))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.bookmark_popup = None;
+                this.bookmark_popup_focus = false;
+                cx.notify();
+            }))
+            .child(div().absolute().left(px(left)).top(px(top)).child(panel))
+            .into_any_element()
     }
 
     fn render_get_translation_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -12122,6 +13001,7 @@ impl OpenLiterature {
             || self.tag_menu.is_some()
             || self.tab_menu.is_some()
             || self.open_top_menu.is_some()
+            || self.bookmark_popup.is_some()
             || self.shortcut_recording.is_some()
             || self.panel_resize.is_some()
             || self.search_menu_open
@@ -12130,6 +13010,9 @@ impl OpenLiterature {
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some((item_id, path)) = self.pending_pdf_open.take() {
             self.open_pdf_path(item_id, path, window, cx);
+        }
+        if let Some(url) = self.pending_browser_url.take() {
+            self.open_browser_url(&url, window, cx);
         }
         let stats_entity = self.active_tab.and_then(|id| {
             self.tabs
@@ -12194,6 +13077,17 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let bookmark_manager_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::BookmarkManager { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let browser_entity = self.active_tab.and_then(|id| self.browser_entity(id));
+        let active_browser_tab = self.active_tab.filter(|_| browser_entity.is_some());
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -12265,6 +13159,18 @@ impl OpenLiterature {
         }
         if let Some(page) = &self.arxiv_page {
             page.set_visible(arxiv_visible);
+        }
+        let browser_tabs = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Browser { entity, .. }) => Some((tab.id, entity.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (id, entity) in browser_tabs {
+            let visible = Some(id) == active_browser_tab && !overlays;
+            entity.update(cx, |page, _| page.set_visible(visible));
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -12349,6 +13255,28 @@ impl OpenLiterature {
                 None => div().into_any_element(),
             },
             Some((PageKind::AgentConfig, _, _, _, _)) => match agent_config_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::Browser, _, _, _, _)) => match browser_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::BookmarkManager, _, _, _, _)) => match bookmark_manager_entity {
                 Some(page) => div()
                     .flex()
                     .flex_col()
@@ -13702,6 +14630,16 @@ impl OpenLiterature {
         let url_focused = url_input
             .as_ref()
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let page_url = url_input
+            .as_ref()
+            .map(|input| input.read(cx).content().to_string())
+            .unwrap_or_default();
+        let bookmarked = !page_url.is_empty() && self.bookmarks.borrow().contains_url(&page_url);
+        let page_title = self
+            .web_page_titles
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| kind.display_name().to_string());
         let mut toolbar = div()
             .h(theme::TAB_BAR_H)
             .w_full()
@@ -13785,6 +14723,39 @@ impl OpenLiterature {
                     .child(div().flex_1().min_w(px(0.)).child(input)),
             );
         }
+        let star_url = page_url.clone();
+        toolbar = toolbar.child(self.icon_button_with_tooltip(
+            ElementId::Name(format!("{}-page-bookmark", kind.key()).into()),
+            if bookmarked { "star-filled" } else { "star" },
+            if bookmarked {
+                tr!("编辑书签", "Edit bookmark")
+            } else {
+                tr!("添加书签", "Add bookmark")
+            },
+            bookmarked,
+            cx,
+            move |this, event, _, cx| {
+                this.open_bookmark_popup(
+                    star_url.clone(),
+                    page_title.clone(),
+                    event.position(),
+                    cx,
+                );
+            },
+        ));
+        let external_url = page_url;
+        toolbar = toolbar.child(self.icon_button_with_tooltip(
+            ElementId::Name(format!("{}-page-open-external", kind.key()).into()),
+            "external-link",
+            tr!("在默认浏览器中打开", "Open in default browser"),
+            false,
+            cx,
+            move |_, _, _, cx| {
+                if ui::web_page::is_web_url(&external_url) {
+                    cx.open_url(&external_url);
+                }
+            },
+        ));
         toolbar
     }
 
@@ -15086,8 +16057,8 @@ impl OpenLiterature {
                 continue;
             }
             actions = actions.child(action_button(id, label, icon, color).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.open_url(link.clone(), cx);
+                move |this, _, window, cx| {
+                    this.open_browser_url(&link, window, cx);
                 },
             )));
         }
