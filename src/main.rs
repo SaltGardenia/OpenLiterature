@@ -6,11 +6,14 @@
 mod agent;
 mod app;
 mod assets;
+mod bookmarks;
 mod coco_translate;
 mod config;
 mod data;
 mod i18n;
 mod net;
+mod office;
+mod online_sources;
 mod pdf;
 mod pdf_full_translate;
 mod pdf_ocr;

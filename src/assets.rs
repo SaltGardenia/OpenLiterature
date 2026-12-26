@@ -54,6 +54,8 @@ impl AssetSource for Assets {
             "icons/file-plus.svg" => include_bytes!("../assets/icons/file-plus.svg"),
             "icons/sparkles.svg" => include_bytes!("../assets/icons/sparkles.svg"),
             "icons/globe.svg" => include_bytes!("../assets/icons/globe.svg"),
+            "icons/star.svg" => include_bytes!("../assets/icons/star.svg"),
+            "icons/star-filled.svg" => include_bytes!("../assets/icons/star-filled.svg"),
             "icons/newspaper.svg" => include_bytes!("../assets/icons/newspaper.svg"),
             "icons/smile.svg" => include_bytes!("../assets/icons/smile.svg"),
             "icons/code.svg" => include_bytes!("../assets/icons/code.svg"),

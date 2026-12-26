@@ -22,6 +22,10 @@ use gpui_platform::application;
 
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
+/// Synthetic item id for a PDF opened from outside the library. It never
+/// reaches the database; annotations go to an app-data folder instead.
+const STANDALONE_FILE_ID: i64 = -1;
+
 fn sync_secret_placeholder(backend: crate::sync::SyncBackend, saved: bool) -> String {
     if saved {
         tr!("已保存（留空保持不变）", "Saved (leave blank to keep)").to_string()
@@ -46,28 +50,34 @@ use crate::{
         AgentEvent, AgentPanel, AutomationRunRequest, ReferenceTarget, SelectionReference,
         automation,
     },
-    assets, coco_translate, config,
+    assets,
+    bookmarks::{self, BookmarkStore},
+    coco_translate, config,
     data::{
         self, library_db, meta,
         model::{Item, Library, LibrarySource, SortMode, ViewFilter, friendly_date},
         trash,
     },
     i18n::{self, item_type_label, tr},
-    net, pdf, pdf_full_translate, pdf_translate, theme,
+    net, online_sources, pdf, pdf_full_translate, pdf_translate, theme,
     ui::{
         self,
+        agent_config_page::AgentConfigPage,
         automation_page::AutomationPage,
         bib_export::{BibExportEvent, BibExportPage},
+        bookmark_manager::{BookmarkManagerEvent, BookmarkManagerPage},
+        browser_page::{BrowserEvent, BrowserPage},
         citation_graph::{CitationGraphEvent, CitationGraphPage},
         full_translate_page::{FullTranslatePage, FullTranslatePageEvent},
         graph_view::{GraphEvent, GraphView},
         library_stats::{LibraryStatsEvent, LibraryStatsPage},
         note_workspace::{NoteEvent, NoteWorkspace},
+        office_page::OfficePage,
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
         translate_page::{TranslatePage, TranslatePageEvent},
-        web_page::WebPage,
+        web_page::{WebPage, normalize_web_url},
     },
     update,
 };
@@ -99,6 +109,7 @@ actions!(
         FsConfirm,
         FsDismiss,
         OpenImport,
+        OpenFileDialog,
         ImportConfirm,
         ImportDismiss,
         OpenNote,
@@ -128,6 +139,18 @@ actions!(
 pub fn run() {
     let startup = StartupOptions::parse();
     let startup_root = resolve_library_root(&startup);
+    if startup.mcp_serve {
+        let Some(root) = startup_root else {
+            eprintln!("--mcp-serve requires --library <path>");
+            std::process::exit(2);
+        };
+        let permission = startup
+            .mcp_permission
+            .as_deref()
+            .map(crate::agent::permissions::PermissionMode::from_key)
+            .unwrap_or_default();
+        std::process::exit(crate::agent::mcp_server::serve(root, permission));
+    }
     if let Some(identifier) = startup.add.clone() {
         let root = startup_root
             .clone()
@@ -350,6 +373,7 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-w", CloseWindow, Some("OpenLiterature")),
         KeyBinding::new("cmd-m", MinimizeWindow, Some("OpenLiterature")),
         KeyBinding::new("cmd-n", NewItem, Some("OpenLiterature")),
+        KeyBinding::new("cmd-o", OpenFileDialog, Some("OpenLiterature")),
         KeyBinding::new("cmd-e", OpenNote, Some("OpenLiterature")),
         KeyBinding::new("cmd-s", SaveNote, Some("OpenLiterature")),
         KeyBinding::new("cmd-shift-c", CopyCitation, Some("OpenLiterature")),
@@ -376,6 +400,7 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-t", OpenHome, Some("OpenLiterature")),
         KeyBinding::new("ctrl-w", CloseTab, Some("OpenLiterature")),
         KeyBinding::new("ctrl-n", NewItem, Some("OpenLiterature")),
+        KeyBinding::new("ctrl-o", OpenFileDialog, Some("OpenLiterature")),
         KeyBinding::new("enter", NewItemConfirm, Some("NewItem")),
         KeyBinding::new("escape", NewItemDismiss, Some("NewItem")),
         KeyBinding::new("enter", FsConfirm, Some("FsDialog")),
@@ -414,6 +439,7 @@ fn install_macos_menu(cx: &mut App) {
         Menu::new(tr!("文件", "File")).items([
             MenuItem::action(tr!("新建条目…", "New Entry…"), NewItem),
             MenuItem::action(tr!("导入文献…", "Import…"), OpenImport),
+            MenuItem::action(tr!("打开文件…", "Open File…"), OpenFileDialog),
             MenuItem::separator(),
             MenuItem::action(tr!("打开笔记", "Open Notes"), OpenNote),
             MenuItem::action(tr!("保存笔记", "Save Notes"), SaveNote),
@@ -466,6 +492,8 @@ struct StartupOptions {
     tool_args: String,
     list_tools: bool,
     sync: bool,
+    mcp_serve: bool,
+    mcp_permission: Option<String>,
 }
 
 impl StartupOptions {
@@ -478,10 +506,18 @@ impl StartupOptions {
             tool_args: "{}".to_string(),
             list_tools: false,
             sync: false,
+            mcp_serve: false,
+            mcp_permission: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--mcp-serve" => options.mcp_serve = true,
+                "--permission" => {
+                    if let Some(permission) = args.next() {
+                        options.mcp_permission = Some(permission);
+                    }
+                }
                 "--dump" => options.dump = true,
                 "--list-tools" => options.list_tools = true,
                 "--sync" => options.sync = true,
@@ -595,6 +631,7 @@ enum PageKind {
     BibExport,
     Translate,
     FullTranslate,
+    AgentConfig,
     Automations,
     Templates,
     Prompts,
@@ -609,6 +646,11 @@ enum PageKind {
     Scopus,
     CvfOpenAccess,
     Arxiv,
+    /// A library from the configurable online-source catalog.
+    OnlineSource(&'static online_sources::OnlineSource),
+    OnlineSources,
+    Browser,
+    BookmarkManager,
     Settings,
     Trash,
     Item(i64),
@@ -627,6 +669,7 @@ enum PageKind {
         note: PathBuf,
     },
     Image(PathBuf),
+    Office(PathBuf),
 }
 
 /// An embedded website shown in a workspace tab.
@@ -640,9 +683,27 @@ enum WebPageKind {
     Scopus,
     CvfOpenAccess,
     Arxiv,
+    /// A site from the configurable catalog that has no dedicated adapter.
+    Source(&'static online_sources::OnlineSource),
 }
 
 impl WebPageKind {
+    /// Map a catalog entry onto its dedicated page adapter. The original seven
+    /// keep their specialized injected scripts; everything else uses the
+    /// generic online-import adapter.
+    fn from_source(source: &'static online_sources::OnlineSource) -> Self {
+        match source.id {
+            "coolpaper" => Self::Coolpaper,
+            "huggingface" => Self::HuggingFace,
+            "paperswithcode" => Self::PapersWithCode,
+            "scholar" => Self::Scholar,
+            "scopus" => Self::Scopus,
+            "cvf" => Self::CvfOpenAccess,
+            "arxiv" => Self::Arxiv,
+            _ => Self::Source(source),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Ccfddl => "ccfddl",
@@ -650,9 +711,10 @@ impl WebPageKind {
             Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "paper with code",
             Self::Scholar => "Google Scholar",
-            Self::Scopus => "ScienceDirect",
+            Self::Scopus => "Scopus",
             Self::CvfOpenAccess => "CVF Open Access",
             Self::Arxiv => "arXiv",
+            Self::Source(source) => source.name,
         }
     }
 
@@ -663,9 +725,10 @@ impl WebPageKind {
             Self::HuggingFace => "Hugging Face Daily Papers",
             Self::PapersWithCode => "Papers with Code",
             Self::Scholar => "Google Scholar",
-            Self::Scopus => "ScienceDirect",
+            Self::Scopus => "Scopus",
             Self::CvfOpenAccess => "CVF Open Access",
             Self::Arxiv => "arXiv",
+            Self::Source(source) => source.name,
         }
     }
 
@@ -679,6 +742,7 @@ impl WebPageKind {
             Self::Scopus => "scopus",
             Self::CvfOpenAccess => "cvf",
             Self::Arxiv => "arxiv",
+            Self::Source(source) => source.id,
         }
     }
 
@@ -697,7 +761,7 @@ impl WebPageKind {
             "scopus" => Some(Self::Scopus),
             "cvf" | "cvfopenaccess" | "openaccesscvf" => Some(Self::CvfOpenAccess),
             "arxiv" | "arxivorg" => Some(Self::Arxiv),
-            _ => None,
+            _ => online_sources::source(&normalized).map(Self::from_source),
         }
     }
 
@@ -711,6 +775,7 @@ impl WebPageKind {
             PageKind::Scopus => Some(Self::Scopus),
             PageKind::CvfOpenAccess => Some(Self::CvfOpenAccess),
             PageKind::Arxiv => Some(Self::Arxiv),
+            PageKind::OnlineSource(source) => Some(Self::Source(source)),
             _ => None,
         }
     }
@@ -725,6 +790,7 @@ impl WebPageKind {
             Self::Scopus => "globe",
             Self::CvfOpenAccess => "book-open",
             Self::Arxiv => "file-text",
+            Self::Source(source) => source.icon,
         }
     }
 
@@ -738,30 +804,9 @@ impl WebPageKind {
             Self::Scopus => ui::online_import::SCOPUS_URL,
             Self::CvfOpenAccess => ui::online_import::CVF_URL,
             Self::Arxiv => ui::online_import::ARXIV_URL,
+            Self::Source(source) => source.url,
         }
     }
-}
-
-/// Accept an address typed without a scheme and reject non-web schemes.
-fn normalize_web_url(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return None;
-    }
-    if ui::web_page::is_web_url(raw) {
-        return Some(raw.to_string());
-    }
-    if raw.contains("://") || raw.starts_with("//") {
-        return None;
-    }
-    if let Some((head, _)) = raw.split_once(':')
-        && !head.contains('.')
-        && !head.eq_ignore_ascii_case("localhost")
-        && !head.starts_with('[')
-    {
-        return None;
-    }
-    Some(format!("https://{raw}"))
 }
 
 /// Dropdown entries owned by the left half of the titlebar menu bar.
@@ -771,6 +816,9 @@ enum TopMenu {
     Tools,
     Agent,
     Online,
+    Open,
+    Bookmarks,
+    Settings,
 }
 
 impl TopMenu {
@@ -780,6 +828,9 @@ impl TopMenu {
             Self::Tools => tr!("工具", "Tools"),
             Self::Agent => "Agent",
             Self::Online => tr!("在线文献库", "Online libraries"),
+            Self::Open => tr!("打开", "Open"),
+            Self::Bookmarks => tr!("书签", "Bookmarks"),
+            Self::Settings => tr!("设置", "Settings"),
         }
     }
 
@@ -791,27 +842,31 @@ impl TopMenu {
                 TopMenuAction::CitationGraph,
             ],
             Self::Tools => &[
-                TopMenuAction::Templates,
+                TopMenuAction::AutoDl,
+                TopMenuAction::Overleaf,
                 TopMenuAction::Ccfddl,
                 TopMenuAction::ExportBib,
-                TopMenuAction::Translate,
-                TopMenuAction::FullTranslate,
             ],
             Self::Agent => &[
+                TopMenuAction::AgentConfig,
                 TopMenuAction::Automations,
                 TopMenuAction::Prompts,
                 TopMenuAction::Skills,
                 TopMenuAction::Mcp,
                 TopMenuAction::Models,
             ],
-            Self::Online => &[
-                TopMenuAction::Scholar,
-                TopMenuAction::Scopus,
-                TopMenuAction::CvfOpenAccess,
-                TopMenuAction::Arxiv,
-                TopMenuAction::Coolpaper,
-                TopMenuAction::HuggingFace,
-                TopMenuAction::PapersWithCode,
+            // Online libraries render from the user's enabled catalog entries
+            // plus a fixed edit row instead of a static action list.
+            Self::Online => &[],
+            Self::Open => &[TopMenuAction::Browser, TopMenuAction::OpenFile],
+            // Bookmarks renders from the live bookmark tree instead of a
+            // static action list.
+            Self::Bookmarks => &[],
+            Self::Settings => &[
+                TopMenuAction::Settings,
+                TopMenuAction::Templates,
+                TopMenuAction::Translate,
+                TopMenuAction::FullTranslate,
             ],
         }
     }
@@ -819,6 +874,11 @@ impl TopMenu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopMenuAction {
+    Settings,
+    Browser,
+    AutoDl,
+    Overleaf,
+    AgentConfig,
     LibraryStats,
     Graph,
     CitationGraph,
@@ -832,38 +892,39 @@ enum TopMenuAction {
     Skills,
     Mcp,
     Models,
-    Coolpaper,
-    HuggingFace,
-    PapersWithCode,
-    Scholar,
-    Scopus,
-    CvfOpenAccess,
-    Arxiv,
+    /// Pick a local file with the platform file dialog and open it in a tab.
+    OpenFile,
+    /// A library from the configurable online-source catalog. The menu is
+    /// built from the enabled entries instead of a static action list.
+    OnlineSource(&'static online_sources::OnlineSource),
+    /// Always the last row of the online-library menu.
+    OnlineSources,
 }
 
 impl TopMenuAction {
     fn label(self) -> &'static str {
         match self {
+            Self::Settings => tr!("OpenLiterature 设置", "OpenLiterature Settings"),
+            Self::Browser => tr!("浏览器", "Browser"),
+            Self::AutoDl => "AutoDL",
+            Self::Overleaf => "Overleaf",
             Self::LibraryStats => tr!("文献库统计图", "Library statistics"),
+            Self::AgentConfig => tr!("配置", "Agent setup"),
             Self::Graph => tr!("双链关系图", "Backlink graph"),
             Self::CitationGraph => tr!("引用关系图", "Citation graph"),
-            Self::Templates => tr!("笔记模板", "Note templates"),
+            Self::Templates => tr!("笔记模板设置", "Note template settings"),
             Self::Ccfddl => "CCFDDL",
             Self::ExportBib => tr!("导出 BibTeX", "Export BibTeX"),
-            Self::Translate => tr!("划词翻译", "Selection translation"),
-            Self::FullTranslate => tr!("全文翻译", "Full translation"),
+            Self::Translate => tr!("划词翻译设置", "Selection translation settings"),
+            Self::FullTranslate => tr!("全文翻译设置", "Full translation settings"),
             Self::Automations => tr!("自动化任务", "Scheduled automations"),
             Self::Prompts => tr!("提示词", "Prompts"),
             Self::Skills => tr!("技能", "Skills"),
             Self::Mcp => "MCP",
             Self::Models => tr!("模型", "Models"),
-            Self::Coolpaper => "Papers.cool",
-            Self::HuggingFace => "Hugging Face Daily Papers",
-            Self::PapersWithCode => tr!("Papers with Code", "Papers with Code"),
-            Self::Scholar => "Google Scholar",
-            Self::Scopus => "ScienceDirect",
-            Self::CvfOpenAccess => "CVF Open Access",
-            Self::Arxiv => "arXiv",
+            Self::OpenFile => tr!("打开文件", "Open file"),
+            Self::OnlineSource(source) => source.name,
+            Self::OnlineSources => tr!("编辑", "Edit"),
         }
     }
 }
@@ -1427,6 +1488,20 @@ enum TabContent {
     Automations {
         entity: Entity<AutomationPage>,
     },
+    AgentConfig {
+        entity: Entity<AgentConfigPage>,
+    },
+    Browser {
+        entity: Entity<BrowserPage>,
+        _subscription: gpui::Subscription,
+    },
+    BookmarkManager {
+        entity: Entity<BookmarkManagerPage>,
+        _subscription: gpui::Subscription,
+    },
+    Office {
+        entity: Entity<OfficePage>,
+    },
 }
 
 struct Tab {
@@ -1744,6 +1819,35 @@ struct FsDialog {
     error: Option<String>,
 }
 
+struct BookmarkPopup {
+    url: String,
+    title_input: Entity<TextInput>,
+    folder: Option<String>,
+    existing_id: Option<String>,
+    anchor: gpui::Point<Pixels>,
+}
+
+fn bookmark_import_message(report: &bookmarks::ImportReport, action: &str) -> String {
+    if report.sources.is_empty() {
+        return tr!(
+            "未检测到 Chrome、Edge 或 Safari 的书签",
+            "No bookmarks were found in installed browsers"
+        )
+        .to_string();
+    }
+    let sources = report.sources.join("、");
+    if report.total() == 0 {
+        return tr!(
+            format!("已检查 {sources}，没有新的书签"),
+            format!("Checked {sources}; no new bookmarks")
+        );
+    }
+    tr!(
+        format!("{action}了 {} 条书签（{sources}）", report.total()),
+        format!("{action} {} bookmarks from {sources}", report.total())
+    )
+}
+
 #[derive(Clone, Debug)]
 struct TreeEntry {
     path: PathBuf,
@@ -1772,6 +1876,11 @@ struct OpenLiterature {
     selected: Option<i64>,
     show_sidebar: bool,
     show_details: bool,
+    /// Both sidebars were auto-hidden because the split reading page needs the
+    /// width. The pre-reading state is restored as soon as the active tab is
+    /// not a reading page; manual toggles while reading stay untouched.
+    sidebars_hidden_for_reading: bool,
+    reading_sidebar_restore: Option<(bool, bool)>,
     sidebar_width: f32,
     agent_width: f32,
     panel_resize: Option<PanelResize>,
@@ -1811,8 +1920,28 @@ struct OpenLiterature {
     cvf_error: Option<String>,
     arxiv_page: Option<WebPage>,
     arxiv_error: Option<String>,
+    /// Catalog of online literature libraries the user can show in the menu.
+    online_sources: Rc<RefCell<online_sources::OnlineSourceStore>>,
+    /// Embedded pages for catalog sources without a dedicated module, keyed by
+    /// catalog id so enabling/disabling does not invalidate the page.
+    online_pages: HashMap<&'static str, WebPage>,
+    online_errors: HashMap<&'static str, String>,
     /// Editable address-bar values, one per embedded site.
     web_url_inputs: HashMap<WebPageKind, Entity<TextInput>>,
+    /// Page titles reported by the navigation bridge, used for the bookmark
+    /// name and the tab label of browser pages.
+    web_page_titles: HashMap<WebPageKind, String>,
+    bookmarks: Rc<RefCell<BookmarkStore>>,
+    browser_titles: HashMap<u64, String>,
+    bookmark_menu_expanded: HashSet<String>,
+    bookmark_popup: Option<BookmarkPopup>,
+    bookmark_popup_focus: bool,
+    bookmark_busy: bool,
+    /// URL a bookmark page asked to open; the render pass owns the window.
+    pending_browser_url: Option<String>,
+    /// File chosen in the native dialog; the render pass owns the window and
+    /// opens it in a tab.
+    pending_file_open: Option<PathBuf>,
     search_menu_open: bool,
     search_docs: Vec<SearchDoc>,
     search_result_index: usize,
@@ -1820,6 +1949,9 @@ struct OpenLiterature {
     /// dropdown aligns under it instead of the window centre.
     search_anchor: Rc<Cell<Option<Pixels>>>,
     expanded_dirs: HashSet<PathBuf>,
+    /// Entry whose folder contents are expanded in the sidebar. Selecting
+    /// another entry replaces this, which collapses the previous entry.
+    expanded_item: Option<PathBuf>,
     selected_dir: PathBuf,
     tree_selection: HashSet<PathBuf>,
     tree_anchor: Option<PathBuf>,
@@ -1911,9 +2043,6 @@ struct OpenLiterature {
     update: update::UpdateState,
     update_generation: u64,
     update_auto_checked: bool,
-    /// Version from an update the user asked to install, loaded from the
-    /// machine-local notice file so the badge survives the relaunch.
-    update_installed_notice: Option<String>,
     /// PDF translations started from the item page, keyed by item id.
     pdf_translation: HashMap<i64, PdfTranslationJob>,
     /// A generated translation PDF to open once the workspace can access a window.
@@ -2175,6 +2304,25 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
+/// Visibility change required when the active page enters or leaves the split
+/// reading page. Manual toggles while a reading page is already active are not
+/// overridden (`None`), so expanding a sidebar by hand stays expanded until the
+/// user navigates away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingSidebarSync {
+    None,
+    Hide,
+    Restore,
+}
+
+fn reading_sidebar_sync(reading: bool, hidden_for_reading: bool) -> ReadingSidebarSync {
+    match (reading, hidden_for_reading) {
+        (true, false) => ReadingSidebarSync::Hide,
+        (false, true) => ReadingSidebarSync::Restore,
+        _ => ReadingSidebarSync::None,
+    }
+}
+
 impl OpenLiterature {
     fn new(
         loaded: Option<data::LoadedLibrary>,
@@ -2202,6 +2350,7 @@ impl OpenLiterature {
         let shortcuts = initial_config.shortcuts.clone();
         let sync_config = initial_config.sync.clone();
         let network = net::load();
+        update::remove_legacy_installed_notice();
         theme::apply_ui_config(&ui);
         let component_font_size = px(ui.ui_font_size);
         gpui_component::Theme::update(cx, |theme| {
@@ -2364,6 +2513,26 @@ impl OpenLiterature {
                 });
                 inputs.insert(kind, input);
             }
+            // Catalog entries without a dedicated module share the generic
+            // online-import adapter and still need an address bar.
+            for source in online_sources::SOURCES.iter() {
+                let kind = WebPageKind::from_source(source);
+                if inputs.contains_key(&kind) {
+                    continue;
+                }
+                let view = view.clone();
+                let url = kind.url().to_string();
+                let input = cx.new(|cx| {
+                    TextInput::with_content(tr!("输入网址", "Enter a URL"), url, cx).on_submit(
+                        move |_, app| {
+                            let _ = view.update(app, |this, cx| {
+                                this.navigate_web_page_url(kind, cx);
+                            });
+                        },
+                    )
+                });
+                inputs.insert(kind, input);
+            }
             inputs
         };
         let selected_meta = selected.and_then(|id| {
@@ -2403,6 +2572,9 @@ impl OpenLiterature {
             }
             AgentEvent::OpenMcp => {
                 this.open_agent_tool_page(AgentToolPage::Mcp, cx);
+            }
+            AgentEvent::OpenAgentConfig => {
+                this.open_agent_config_tab(cx);
             }
             AgentEvent::CloseSidebar => {
                 this.show_details = false;
@@ -2519,6 +2691,8 @@ impl OpenLiterature {
             selected,
             show_sidebar: true,
             show_details: true,
+            sidebars_hidden_for_reading: false,
+            reading_sidebar_restore: None,
             sidebar_width: f32::from(theme::SIDEBAR_W),
             agent_width: 400.0,
             panel_resize: None,
@@ -2556,12 +2730,25 @@ impl OpenLiterature {
             cvf_error: None,
             arxiv_page: None,
             arxiv_error: None,
+            online_sources: Rc::new(RefCell::new(online_sources::OnlineSourceStore::load())),
+            online_pages: HashMap::new(),
+            online_errors: HashMap::new(),
             web_url_inputs,
+            web_page_titles: HashMap::new(),
+            bookmarks: Rc::new(RefCell::new(BookmarkStore::load())),
+            browser_titles: HashMap::new(),
+            bookmark_menu_expanded: HashSet::new(),
+            bookmark_popup: None,
+            bookmark_popup_focus: false,
+            bookmark_busy: false,
+            pending_browser_url: None,
+            pending_file_open: None,
             search_menu_open: false,
             search_docs: Vec::new(),
             search_result_index: 0,
             search_anchor: Rc::new(Cell::new(None)),
             expanded_dirs,
+            expanded_item: None,
             selected_dir,
             tree_selection: HashSet::new(),
             tree_anchor: None,
@@ -2639,7 +2826,6 @@ impl OpenLiterature {
             update: update::UpdateState::new(),
             update_generation: 0,
             update_auto_checked: false,
-            update_installed_notice: update::load_installed_notice(),
             pdf_translation: HashMap::new(),
             pending_pdf_open: None,
             trash_entries: Vec::new(),
@@ -2673,7 +2859,11 @@ impl OpenLiterature {
         self.tree_selection.clear();
         self.tree_selection.insert(folder.clone());
         self.tree_anchor = Some(folder.clone());
-        self.selected_dir = folder;
+        self.selected_dir = folder.clone();
+        if self.expanded_item.as_ref() != Some(&folder) {
+            self.expanded_item = Some(folder);
+            self.tree_dirty = true;
+        }
         self.sync_agent_references(cx);
     }
 
@@ -3016,6 +3206,362 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_agent_config_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::AgentConfig)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let root = self.library_root.clone();
+        let panel = self.agent.downgrade();
+        let entity = cx.new(|cx| AgentConfigPage::new(root, panel, cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::AgentConfig,
+            content: Some(TabContent::AgentConfig { entity }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn open_browser_tab(
+        &mut self,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let bookmarks = self.bookmarks.clone();
+        let entity = cx.new(|cx| BrowserPage::new(url.as_deref(), bookmarks, window, cx));
+        let initial_title = entity.read(cx).display_title();
+        self.browser_titles.insert(id, initial_title);
+        let subscription =
+            cx.subscribe(
+                &entity,
+                move |this, _, event: &BrowserEvent, cx| match event {
+                    BrowserEvent::MetaChanged { title } => {
+                        this.browser_titles.insert(id, title.clone());
+                        cx.notify();
+                    }
+                    BrowserEvent::Bookmark { url, title, anchor } => {
+                        this.open_bookmark_popup(url.clone(), title.clone(), *anchor, cx);
+                    }
+                },
+            );
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Browser,
+            content: Some(TabContent::Browser {
+                entity: entity.clone(),
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        self.open_top_menu = None;
+        if url.is_none() {
+            entity.update(cx, |page, cx| page.focus_url(window, cx));
+        }
+        cx.notify();
+        id
+    }
+
+    fn open_browser_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !ui::web_page::is_web_url(url) {
+            self.set_status(
+                tr!("该链接不是网页地址", "That link is not a web address"),
+                cx,
+            );
+            return;
+        }
+        self.open_browser_tab(Some(url.to_string()), window, cx);
+    }
+
+    fn browser_entity(&self, id: u64) -> Option<Entity<BrowserPage>> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| match &tab.content {
+                Some(TabContent::Browser { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+    }
+
+    fn open_bookmark_popup(
+        &mut self,
+        url: String,
+        title: String,
+        anchor: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !ui::web_page::is_web_url(&url) {
+            return;
+        }
+        let (existing_id, folder, title) = {
+            let store = self.bookmarks.borrow();
+            match store.find_by_url(&url) {
+                Some(node) => (
+                    Some(node.id.clone()),
+                    store.parent_of(&node.id).flatten(),
+                    if node.title.trim().is_empty() {
+                        title.clone()
+                    } else {
+                        node.title.clone()
+                    },
+                ),
+                None => (None, None, title),
+            }
+        };
+        let fallback = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title
+        };
+        let view = cx.weak_entity();
+        let submit_view = view.clone();
+        let title_input = cx.new(|cx| {
+            TextInput::with_content(tr!("名称", "Name"), fallback, cx)
+                .on_submit(move |_, app| {
+                    let _ = submit_view.update(app, |this, cx| this.commit_bookmark_popup(cx));
+                })
+                .on_cancel(move |_, app| {
+                    let _ = view.update(app, |this, cx| {
+                        this.bookmark_popup = None;
+                        this.bookmark_popup_focus = false;
+                        cx.notify();
+                    });
+                })
+        });
+        self.bookmark_popup = Some(BookmarkPopup {
+            url,
+            title_input,
+            folder,
+            existing_id,
+            anchor,
+        });
+        self.bookmark_popup_focus = true;
+        self.open_top_menu = None;
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    fn commit_bookmark_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.bookmark_popup.take() else {
+            return;
+        };
+        self.bookmark_popup_focus = false;
+        let mut title = popup.title_input.read(cx).content().trim().to_string();
+        if title.is_empty() {
+            title = popup.url.clone();
+        }
+        let mut saved = Ok(());
+        let changed = {
+            let mut store = self.bookmarks.borrow_mut();
+            let changed = if let Some(id) = &popup.existing_id {
+                let renamed = store.rename(id, &title);
+                let moved = store.move_node(id, popup.folder.as_deref(), usize::MAX);
+                renamed || moved
+            } else {
+                store
+                    .add_bookmark(&popup.url, &title, popup.folder.as_deref())
+                    .is_some()
+            };
+            saved = store.save();
+            changed
+        };
+        if let Err(error) = saved {
+            self.set_status(
+                tr!(
+                    format!("保存书签失败：{error:#}"),
+                    format!("Could not save bookmarks: {error:#}")
+                ),
+                cx,
+            );
+        } else if changed {
+            self.set_status(
+                if popup.existing_id.is_some() {
+                    tr!("书签已更新", "Bookmark updated")
+                } else {
+                    tr!("已添加到书签", "Bookmark added")
+                },
+                cx,
+            );
+        }
+        self.notify_bookmark_views(cx);
+    }
+
+    fn remove_bookmark_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.bookmark_popup.take() else {
+            return;
+        };
+        self.bookmark_popup_focus = false;
+        if let Some(id) = popup.existing_id {
+            let result = {
+                let mut store = self.bookmarks.borrow_mut();
+                store.remove(&id);
+                store.save()
+            };
+            match result {
+                Ok(()) => self.set_status(tr!("已移除书签", "Bookmark removed"), cx),
+                Err(error) => self.set_status(
+                    tr!(
+                        format!("保存书签失败：{error:#}"),
+                        format!("Could not save bookmarks: {error:#}")
+                    ),
+                    cx,
+                ),
+            }
+        }
+        self.notify_bookmark_views(cx);
+    }
+
+    fn notify_bookmark_views(&mut self, cx: &mut Context<Self>) {
+        let entities = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Browser { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for entity in entities {
+            entity.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn import_browser_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_busy {
+            return;
+        }
+        self.bookmark_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async { bookmarks::scan_browsers() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.bookmark_busy = false;
+                let report = {
+                    let mut store = this.bookmarks.borrow_mut();
+                    let report = store.merge_detected(&detected, false);
+                    if report.is_ok() {
+                        let _ = store.save();
+                    }
+                    report
+                };
+                match report {
+                    Ok(report) => {
+                        let folders = this
+                            .bookmarks
+                            .borrow()
+                            .bar
+                            .iter()
+                            .filter(|node| node.is_folder())
+                            .map(|node| node.id.clone())
+                            .collect::<Vec<_>>();
+                        this.bookmark_menu_expanded.extend(folders);
+                        this.set_status(
+                            bookmark_import_message(&report, tr!("导入", "Imported")),
+                            cx,
+                        );
+                    }
+                    Err(error) => this.set_status(
+                        tr!(
+                            format!("导入书签失败：{error:#}"),
+                            format!("Could not import bookmarks: {error:#}")
+                        ),
+                        cx,
+                    ),
+                }
+                this.notify_bookmark_views(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn sync_browser_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_busy {
+            return;
+        }
+        self.bookmark_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async { bookmarks::scan_browsers() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.bookmark_busy = false;
+                let report = {
+                    let mut store = this.bookmarks.borrow_mut();
+                    let report = store.merge_detected(&detected, true);
+                    if report.is_ok() {
+                        let _ = store.save();
+                    }
+                    report
+                };
+                match report {
+                    Ok(report) => {
+                        this.set_status(bookmark_import_message(&report, tr!("同步", "Synced")), cx)
+                    }
+                    Err(error) => this.set_status(error.to_string(), cx),
+                }
+                this.notify_bookmark_views(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_bookmark_manager_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::BookmarkManager)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let store = self.bookmarks.clone();
+        let entity = cx.new(|cx| BookmarkManagerPage::new(store, cx));
+        let subscription =
+            cx.subscribe(
+                &entity,
+                |this, _, event: &BookmarkManagerEvent, cx| match event {
+                    BookmarkManagerEvent::Changed => this.notify_bookmark_views(cx),
+                    BookmarkManagerEvent::OpenUrl(url) => {
+                        this.pending_browser_url = Some(url.clone());
+                        this.notify_bookmark_views(cx);
+                    }
+                },
+            );
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::BookmarkManager,
+            content: Some(TabContent::BookmarkManager {
+                entity,
+                _subscription: subscription,
+            }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     fn open_automations_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self
             .tabs
@@ -3159,6 +3705,29 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_online_sources_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.kind == PageKind::OnlineSources)
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::OnlineSources,
+            content: None,
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     fn open_prompts_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Prompts) {
             self.active_tab = Some(tab.id);
@@ -3228,8 +3797,8 @@ impl OpenLiterature {
         let Some(kind) = kind else {
             let message = if request.page.is_some() {
                 tr!(
-                    "未知的外部页面；可选 ccfddl、coolpaper、huggingface、paperswithcode、scholar、scopus、cvf",
-                    "Unknown external page; expected ccfddl, coolpaper, huggingface, paperswithcode, scholar, scopus or cvf"
+                    "未知的外部页面；可选 ccfddl 或在线文献库目录 id（如 arxiv、pubmed、openreview）",
+                    "Unknown external page; expected ccfddl or an online-library catalog id such as arxiv, pubmed or openreview"
                 )
                 .to_string()
             } else {
@@ -3267,6 +3836,7 @@ impl OpenLiterature {
             WebPageKind::Scopus => self.scopus_page.as_ref(),
             WebPageKind::CvfOpenAccess => self.cvf_page.as_ref(),
             WebPageKind::Arxiv => self.arxiv_page.as_ref(),
+            WebPageKind::Source(source) => self.online_pages.get(source.id),
         }
     }
 
@@ -3280,6 +3850,7 @@ impl OpenLiterature {
             WebPageKind::Scopus => self.scopus_error.as_ref(),
             WebPageKind::CvfOpenAccess => self.cvf_error.as_ref(),
             WebPageKind::Arxiv => self.arxiv_error.as_ref(),
+            WebPageKind::Source(source) => self.online_errors.get(source.id),
         }
     }
 
@@ -3303,6 +3874,7 @@ impl OpenLiterature {
             | WebPageKind::Scopus
             | WebPageKind::CvfOpenAccess
             | WebPageKind::Arxiv => Some(ui::online_import::SCRIPT),
+            WebPageKind::Source(_) => Some(ui::online_import::SCRIPT),
         };
         match WebPage::new(window, cx, kind.url(), script, net::web_proxy()) {
             Ok(page) => {
@@ -3340,6 +3912,10 @@ impl OpenLiterature {
                         self.arxiv_page = Some(page);
                         self.arxiv_error = None;
                     }
+                    WebPageKind::Source(source) => {
+                        self.online_pages.insert(source.id, page);
+                        self.online_errors.remove(source.id);
+                    }
                 }
                 self.listen_to_page(kind, messages, cx);
             }
@@ -3354,6 +3930,9 @@ impl OpenLiterature {
                 WebPageKind::Scopus => self.scopus_error = Some(error.to_string()),
                 WebPageKind::CvfOpenAccess => self.cvf_error = Some(error.to_string()),
                 WebPageKind::Arxiv => self.arxiv_error = Some(error.to_string()),
+                WebPageKind::Source(source) => {
+                    self.online_errors.insert(source.id, error.to_string());
+                }
             },
         }
     }
@@ -3407,6 +3986,7 @@ impl OpenLiterature {
             WebPageKind::Scopus => PageKind::Scopus,
             WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
             WebPageKind::Arxiv => PageKind::Arxiv,
+            WebPageKind::Source(source) => PageKind::OnlineSource(source),
         };
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == page_kind) {
             self.active_tab = Some(tab.id);
@@ -3462,6 +4042,7 @@ impl OpenLiterature {
                     ui::web_page::PageMessage::Import {
                         id,
                         branch,
+                        source,
                         url,
                         title,
                         pdf_url,
@@ -3474,6 +4055,7 @@ impl OpenLiterature {
                         project_url,
                     } => {
                         let request = data::import::WebImportRequest {
+                            source,
                             url,
                             pdf_url,
                             doi,
@@ -3492,7 +4074,10 @@ impl OpenLiterature {
                             cx.open_url(&url);
                         }
                     }
-                    ui::web_page::PageMessage::Location { url } => {
+                    ui::web_page::PageMessage::Location { url, title } => {
+                        if !title.trim().is_empty() {
+                            this.web_page_titles.insert(kind, title);
+                        }
                         this.set_web_page_url(kind, url, cx);
                     }
                     ui::web_page::PageMessage::AgentResult { id, ok, result } => {
@@ -3655,6 +4240,165 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    fn open_office_view(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, PageKind::Office(candidate) if candidate == &path))
+        {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| OfficePage::new(path.clone(), cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Office(path),
+            content: Some(TabContent::Office { entity }),
+        });
+        self.active_tab = Some(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
+    /// Item folder that owns a file, if the file lives inside one.
+    fn item_id_for_path(&self, path: &Path) -> Option<i64> {
+        self.library
+            .items
+            .iter()
+            .filter(|item| path.starts_with(&item.folder))
+            .max_by_key(|item| item.folder.components().count())
+            .map(|item| item.id)
+    }
+
+    /// Ask the platform for a file (Finder on macOS, Explorer on Windows) and
+    /// queue it for the render pass, which owns the window.
+    fn choose_file_to_open(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr!("选择要打开的文件", "Choose a file to open").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.pending_file_open = Some(path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Open a file chosen in the system dialog. Files that belong to a library
+    /// entry reuse the sidebar routing; standalone files get path-only pages.
+    fn open_selected_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            self.set_status(tr!("无法打开该路径", "That path is not a file"), cx);
+            return;
+        }
+        if self.item_id_for_path(&path).is_some() {
+            self.open_workspace_file(path, window, cx);
+            return;
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "pdf" => self.open_standalone_pdf(path, window, cx),
+            "md" | "markdown" => self.open_template(path, window, cx),
+            _ if is_image_path(&path) => self.open_image(path, cx),
+            _ if is_office_path(&path) => self.open_office_view(path, cx),
+            _ => self.set_status(
+                tr!(
+                    "该文件类型暂不支持在标签页中打开",
+                    "This file type cannot be opened in a tab"
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn open_standalone_pdf(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.kind,
+                PageKind::Pdf { item_id, path: open }
+                    if *item_id == STANDALONE_FILE_ID && open == &path
+            )
+        }) {
+            self.active_tab = Some(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let folder = external_document_folder(&path);
+        let _ = fs::create_dir_all(&folder);
+        let mut item = Item::default();
+        item.id = STANDALONE_FILE_ID;
+        item.title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("PDF")
+            .to_string();
+        item.folder = folder;
+        self.push_pdf_tab(&item, STANDALONE_FILE_ID, path, false, window, cx);
+    }
+
+    /// Open a file from the sidebar in the main workspace. Returns false when
+    /// the file type has no in-app viewer and was handed to the system.
+    fn open_workspace_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let item_id = self.item_id_for_path(&path);
+        match extension.as_str() {
+            "md" => {
+                let Some(item_id) = item_id else {
+                    cx.open_with_system(&path);
+                    return false;
+                };
+                self.open_note_path(item_id, path, window, cx);
+                true
+            }
+            "pdf" => {
+                let Some(item_id) = item_id else {
+                    cx.open_with_system(&path);
+                    return false;
+                };
+                self.open_pdf_path(item_id, path, window, cx);
+                true
+            }
+            _ if is_image_path(&path) => {
+                self.open_image(path, cx);
+                true
+            }
+            _ if is_office_path(&path) => {
+                self.open_office_view(path, cx);
+                true
+            }
+            _ => {
+                cx.open_with_system(&path);
+                false
+            }
+        }
+    }
+
     fn open_note_workspace(&mut self, item_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self
             .library
@@ -3770,8 +4514,7 @@ impl OpenLiterature {
             )
         }) {
             self.active_tab = Some(tab.id);
-            self.show_sidebar = false;
-            self.show_details = false;
+            self.sync_sidebars_with_active_tab();
             self.search_menu_open = false;
             cx.notify();
             return;
@@ -3785,14 +4528,31 @@ impl OpenLiterature {
         else {
             return;
         };
-        let workspace = cx.new(|cx| PdfWorkspace::new(&item, pdf_path.clone(), window, cx));
+        self.push_pdf_tab(&item, item_id, pdf_path, true, window, cx);
+    }
+
+    /// Create the PDF workspace and its tab. Standalone PDFs pass
+    /// `allow_reading_mode = false` because the split page needs a library
+    /// entry and its note.
+    fn push_pdf_tab(
+        &mut self,
+        item: &Item,
+        item_id: i64,
+        pdf_path: PathBuf,
+        allow_reading_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.new(|cx| PdfWorkspace::new(item, pdf_path.clone(), window, cx));
         let subscription = cx.subscribe(
             &workspace,
             move |this, workspace, event: &PdfEvent, cx| match event {
                 PdfEvent::Closed => this.close_tab_for_pdf_entity(workspace.entity_id(), cx),
                 PdfEvent::OpenReadingMode => {
-                    this.pending_reading_mode = Some(item_id);
-                    cx.notify();
+                    if allow_reading_mode {
+                        this.pending_reading_mode = Some(item_id);
+                        cx.notify();
+                    }
                 }
                 PdfEvent::SelectionChanged {
                     text,
@@ -3839,6 +4599,40 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Whether the active tab is the split reading page.
+    fn active_tab_is_reading(&self) -> bool {
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .is_some_and(|tab| matches!(tab.kind, PageKind::Reading { .. }))
+    }
+
+    /// Keep sidebar visibility in sync with the active page kind. The reading
+    /// page auto-hides both sidebars and remembers the state the user had;
+    /// every other page restores it. Because this keys off the active tab, any
+    /// way of leaving the reading page (tab click, close, keyboard) brings the
+    /// sidebars back, not just closing the last reading tab.
+    fn sync_sidebars_with_active_tab(&mut self) {
+        match reading_sidebar_sync(
+            self.active_tab_is_reading(),
+            self.sidebars_hidden_for_reading,
+        ) {
+            ReadingSidebarSync::Hide => {
+                self.reading_sidebar_restore = Some((self.show_sidebar, self.show_details));
+                self.show_sidebar = false;
+                self.show_details = false;
+                self.sidebars_hidden_for_reading = true;
+            }
+            ReadingSidebarSync::Restore => {
+                let (sidebar, details) =
+                    self.reading_sidebar_restore.take().unwrap_or((true, true));
+                self.show_sidebar = sidebar;
+                self.show_details = details;
+                self.sidebars_hidden_for_reading = false;
+            }
+            ReadingSidebarSync::None => {}
+        }
+    }
+
     /// Open the split reading page: the PDF on the left and the item's
     /// Markdown note on the right. Both sidebars step aside so the panes get
     /// the full width; the usual toggles bring them back.
@@ -3867,8 +4661,6 @@ impl OpenLiterature {
             .clone()
             .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
             .unwrap_or_else(|| item.folder.join("notes.md"));
-        self.show_sidebar = false;
-        self.show_details = false;
         // A PDF tab and the reading page must not hold two separate PDF states:
         // annotating in one would overwrite the other's stale copy. Move the
         // open reader into the split page instead.
@@ -3898,6 +4690,7 @@ impl OpenLiterature {
                 }
         }) {
             self.active_tab = Some(tab.id);
+            self.sync_sidebars_with_active_tab();
             self.search_menu_open = false;
             cx.notify();
             return;
@@ -3965,6 +4758,7 @@ impl OpenLiterature {
             }),
         });
         self.active_tab = Some(id);
+        self.sync_sidebars_with_active_tab();
         self.search_menu_open = false;
         cx.notify();
     }
@@ -4067,7 +4861,7 @@ impl OpenLiterature {
             self.shortcut_error = None;
             self.shortcut_capture = None;
         }
-        let closed_reading = matches!(&tab.content, Some(TabContent::Reading { .. }));
+        self.browser_titles.remove(&id);
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
@@ -4083,20 +4877,12 @@ impl OpenLiterature {
             | Some(TabContent::Translate { .. })
             | Some(TabContent::FullTranslate { .. })
             | Some(TabContent::Automations { .. })
+            | Some(TabContent::AgentConfig { .. })
+            | Some(TabContent::Browser { .. })
+            | Some(TabContent::BookmarkManager { .. })
+            | Some(TabContent::Office { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
-        }
-        // Entering the split page hid both sidebars for width. Once the last
-        // reading tab is gone the user is back in the normal library layout, so
-        // restore the sidebars they were using before.
-        if closed_reading
-            && !self
-                .tabs
-                .iter()
-                .any(|tab| matches!(&tab.content, Some(TabContent::Reading { .. })))
-        {
-            self.show_sidebar = true;
-            self.show_details = true;
         }
         if self.tab_menu.as_ref().is_some_and(|menu| menu.tab_id == id) {
             self.tab_menu = None;
@@ -4122,6 +4908,7 @@ impl OpenLiterature {
                 self.select_tree_item(item_id, cx);
             }
         }
+        self.sync_sidebars_with_active_tab();
         cx.notify();
     }
 
@@ -4210,6 +4997,7 @@ impl OpenLiterature {
             PageKind::Translate => tr!("划词翻译", "Selection translation").to_string(),
             PageKind::FullTranslate => tr!("全文翻译", "Full translation").to_string(),
             PageKind::Automations => tr!("自动化任务", "Scheduled automations").to_string(),
+            PageKind::AgentConfig => tr!("Agent 配置", "Agent setup").to_string(),
             PageKind::Templates => tr!("模板", "Templates").to_string(),
             PageKind::Prompts => tr!("提示词", "Prompts").to_string(),
             PageKind::Models => tr!("模型", "Models").to_string(),
@@ -4220,9 +5008,18 @@ impl OpenLiterature {
             PageKind::HuggingFace => "Hugging Face Daily Papers".to_string(),
             PageKind::PapersWithCode => "paper with code".to_string(),
             PageKind::Scholar => "Google Scholar".to_string(),
-            PageKind::Scopus => "ScienceDirect".to_string(),
+            PageKind::Scopus => "Scopus".to_string(),
             PageKind::CvfOpenAccess => "CVF Open Access".to_string(),
             PageKind::Arxiv => "arXiv".to_string(),
+            PageKind::OnlineSource(source) => source.name.to_string(),
+            PageKind::OnlineSources => tr!("在线文献库", "Online libraries").to_string(),
+            PageKind::Browser => self
+                .browser_titles
+                .get(&tab.id)
+                .filter(|title| !title.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| tr!("浏览器", "Browser").to_string()),
+            PageKind::BookmarkManager => tr!("书签", "Bookmarks").to_string(),
             PageKind::Settings => tr!("设置", "Settings").to_string(),
             PageKind::Trash => tr!("回收站", "Trash").to_string(),
             PageKind::Item(item_id) => self
@@ -4258,6 +5055,11 @@ impl OpenLiterature {
                 .and_then(|name| name.to_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| tr!("图片", "Image").to_string()),
+            PageKind::Office(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| tr!("文档", "Document").to_string()),
             PageKind::Pdf { path, .. } => path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -4285,6 +5087,7 @@ impl OpenLiterature {
             PageKind::Translate => "globe",
             PageKind::FullTranslate => "book-open",
             PageKind::Automations => "clock",
+            PageKind::AgentConfig => "plug",
             PageKind::Templates => "file-plus",
             PageKind::Prompts => "sparkles",
             PageKind::Models => "sparkles",
@@ -4298,12 +5101,27 @@ impl OpenLiterature {
             PageKind::Scopus => "globe",
             PageKind::CvfOpenAccess => "book-open",
             PageKind::Arxiv => "file-text",
+            PageKind::OnlineSource(source) => source.icon,
+            PageKind::OnlineSources => "globe",
+            PageKind::Browser => "globe",
+            PageKind::BookmarkManager => "star",
             PageKind::Settings => "settings",
             PageKind::Trash => "trash",
             PageKind::Item(_) => "book-open",
             PageKind::Note { .. } => "file-text",
             PageKind::Template(_) => "file-text",
             PageKind::Image(_) => "file",
+            PageKind::Office(ref path) => match path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "xlsx" | "xlsm" | "xls" => "table",
+                "pptx" | "pptm" | "ppt" => "columns",
+                _ => "file-text",
+            },
             PageKind::Pdf { .. } => "file-text",
             PageKind::Reading { .. } => "columns",
         }
@@ -5099,6 +5917,8 @@ impl OpenLiterature {
         self.cvf_error = None;
         self.arxiv_page = None;
         self.arxiv_error = None;
+        self.online_pages.clear();
+        self.online_errors.clear();
         for kind in [
             WebPageKind::Ccfddl,
             WebPageKind::Coolpaper,
@@ -5118,8 +5938,21 @@ impl OpenLiterature {
                 WebPageKind::Scopus => PageKind::Scopus,
                 WebPageKind::CvfOpenAccess => PageKind::CvfOpenAccess,
                 WebPageKind::Arxiv => PageKind::Arxiv,
+                WebPageKind::Source(_) => continue,
             };
             if self.tabs.iter().any(|tab| tab.kind == page_kind) {
+                self.create_web_page(kind, window, cx);
+            }
+        }
+        for source in online_sources::SOURCES.iter() {
+            let kind = WebPageKind::from_source(source);
+            if !matches!(kind, WebPageKind::Source(_)) {
+                continue;
+            }
+            let open = self.tabs.iter().any(
+                |tab| matches!(&tab.kind, PageKind::OnlineSource(open) if open.id == source.id),
+            );
+            if open {
                 self.create_web_page(kind, window, cx);
             }
         }
@@ -5293,6 +6126,7 @@ impl OpenLiterature {
                 self.filter = ViewFilter::All;
                 self.expanded_dirs.clear();
                 self.expanded_dirs.insert(self.library_root.clone());
+                self.expanded_item = None;
                 let items = self.library_root.join("items");
                 if items.is_dir() {
                     self.expanded_dirs.insert(items.clone());
@@ -8747,6 +9581,7 @@ impl OpenLiterature {
         self.selected = None;
         self.expanded_authors.clear();
         self.expanded_dirs.clear();
+        self.expanded_item = None;
         let items = path.join("items");
         self.expanded_dirs.insert(path.clone());
         if items.is_dir() {
@@ -9254,6 +10089,15 @@ impl OpenLiterature {
         }
     }
 
+    fn open_file_dialog_action(
+        &mut self,
+        _: &OpenFileDialog,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_file_to_open(cx);
+    }
+
     fn open_import_action(&mut self, _: &OpenImport, window: &mut Window, cx: &mut Context<Self>) {
         self.open_import(window, cx);
     }
@@ -9308,7 +10152,6 @@ impl OpenLiterature {
     #[cfg(target_os = "macos")]
     fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_section = SettingsSection::About;
-        self.acknowledge_update_notice(cx);
         self.open_settings(window, cx);
     }
 
@@ -9737,6 +10580,17 @@ impl OpenLiterature {
         cx: &mut Context<Self>,
     ) {
         match action {
+            TopMenuAction::Settings => self.open_settings(window, cx),
+            TopMenuAction::AutoDl => {
+                self.open_browser_url("https://www.autodl.com/login", window, cx);
+            }
+            TopMenuAction::Overleaf => {
+                self.open_browser_url("https://cn.overleaf.com/login", window, cx);
+            }
+            TopMenuAction::Browser => {
+                self.open_browser_tab(None, window, cx);
+            }
+            TopMenuAction::OpenFile => self.choose_file_to_open(cx),
             TopMenuAction::LibraryStats => self.open_library_stats_tab(cx),
             TopMenuAction::Graph => self.open_graph_tab(cx),
             TopMenuAction::CitationGraph => self.open_citation_graph_tab(cx),
@@ -9745,32 +10599,16 @@ impl OpenLiterature {
             TopMenuAction::ExportBib => self.open_bib_export_tab(cx),
             TopMenuAction::Translate => self.open_translate_tab(cx),
             TopMenuAction::FullTranslate => self.open_full_translate_tab(cx),
+            TopMenuAction::AgentConfig => self.open_agent_config_tab(cx),
             TopMenuAction::Automations => self.open_automations_tab(window, cx),
             TopMenuAction::Prompts => self.open_prompts_tab(cx),
             TopMenuAction::Skills => self.open_agent_tool_page(AgentToolPage::Skills, cx),
             TopMenuAction::Mcp => self.open_agent_tool_page(AgentToolPage::Mcp, cx),
             TopMenuAction::Models => self.open_agent_tool_page(AgentToolPage::Models, cx),
-            TopMenuAction::Coolpaper => {
-                self.open_web_page_tab(WebPageKind::Coolpaper, window, cx);
+            TopMenuAction::OnlineSource(source) => {
+                self.open_web_page_tab(WebPageKind::from_source(source), window, cx);
             }
-            TopMenuAction::HuggingFace => {
-                self.open_web_page_tab(WebPageKind::HuggingFace, window, cx);
-            }
-            TopMenuAction::PapersWithCode => {
-                self.open_web_page_tab(WebPageKind::PapersWithCode, window, cx);
-            }
-            TopMenuAction::Scholar => {
-                self.open_web_page_tab(WebPageKind::Scholar, window, cx);
-            }
-            TopMenuAction::Scopus => {
-                self.open_web_page_tab(WebPageKind::Scopus, window, cx);
-            }
-            TopMenuAction::CvfOpenAccess => {
-                self.open_web_page_tab(WebPageKind::CvfOpenAccess, window, cx);
-            }
-            TopMenuAction::Arxiv => {
-                self.open_web_page_tab(WebPageKind::Arxiv, window, cx);
-            }
+            TopMenuAction::OnlineSources => self.open_online_sources_tab(cx),
         }
     }
 
@@ -9940,6 +10778,10 @@ impl Render for OpenLiterature {
         if page_changed {
             cx.notify();
         }
+        // Any tab activation path (open_* helpers, tab clicks, closing tabs)
+        // funnels through the active tab, so syncing here keeps the sidebars
+        // collapsed only while the reading page is visible.
+        self.sync_sidebars_with_active_tab();
         let mut body = div()
             .relative()
             .flex()
@@ -9995,6 +10837,7 @@ impl Render for OpenLiterature {
             .on_action(cx.listener(Self::fs_confirm_action))
             .on_action(cx.listener(Self::fs_dismiss_action))
             .on_action(cx.listener(Self::open_import_action))
+            .on_action(cx.listener(Self::open_file_dialog_action))
             .on_action(cx.listener(Self::import_confirm_action))
             .on_action(cx.listener(Self::import_dismiss_action))
             .on_action(cx.listener(Self::open_note_action))
@@ -10055,6 +10898,9 @@ impl Render for OpenLiterature {
         }
         if self.open_top_menu.is_some() {
             root = root.child(self.render_top_menu(cx));
+        }
+        if self.bookmark_popup.is_some() {
+            root = root.child(self.render_bookmark_popup(window, cx));
         }
         if self.search_menu_open {
             root = root.child(self.render_search_menu(window, cx));
@@ -10122,7 +10968,6 @@ impl OpenLiterature {
         let idle_menu = self.open_top_menu.is_none();
         let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
         let overview_active = page_is(&PageKind::Library);
-        let settings_active = page_is(&PageKind::Settings);
         let menu_bar = div()
             .flex()
             .items_center()
@@ -10142,15 +10987,9 @@ impl OpenLiterature {
             .child(self.top_menu_button(TopMenu::Tools, cx))
             .child(self.top_menu_button(TopMenu::Agent, cx))
             .child(self.top_menu_button(TopMenu::Online, cx))
-            .child(self.menu_bar_button(
-                "open-settings",
-                tr!("设置", "Settings"),
-                settings_active,
-                cx,
-                |this, _, window, cx| {
-                    this.open_settings(window, cx);
-                },
-            ));
+            .child(self.top_menu_button(TopMenu::Open, cx))
+            .child(self.top_menu_button(TopMenu::Bookmarks, cx))
+            .child(self.top_menu_button(TopMenu::Settings, cx));
         // macOS keeps its native traffic lights in the top-left corner: leave
         // room for them and let the system own minimize/maximize/close. Windows
         // and Linux keep the fully custom titlebar with caption buttons.
@@ -10237,7 +11076,7 @@ impl OpenLiterature {
                     .child(ui::keycap(&search_shortcut)),
             )
             .child(div().flex().items_center().gap_1().pr(px(8.)).when(
-                update::badge_visible(self.update.phase, self.update_installed_notice.as_deref()),
+                update::badge_visible(self.update.phase),
                 |row| {
                     row.child(
                         div()
@@ -10258,7 +11097,6 @@ impl OpenLiterature {
                                 "Update — open About"
                             )))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.acknowledge_update_notice(cx);
                                 this.settings_section = SettingsSection::About;
                                 this.open_settings(window, cx);
                             }))
@@ -10545,6 +11383,12 @@ impl OpenLiterature {
             .get(&menu)
             .copied()
             .unwrap_or(px(300.));
+        if menu == TopMenu::Online {
+            return self.render_online_menu(anchor, cx).into_any_element();
+        }
+        if menu == TopMenu::Bookmarks {
+            return self.render_bookmarks_menu(anchor, cx).into_any_element();
+        }
         let mut panel = div()
             .id("top-menu")
             .occlude()
@@ -10588,6 +11432,579 @@ impl OpenLiterature {
             );
         }
         panel.into_any_element()
+    }
+
+    /// Enabled catalog entries in alphabetical order, then a separator and the
+    /// always-present edit row.
+    fn render_online_menu(&self, anchor: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let sources = self.online_sources.borrow().menu_sources();
+        let mut panel = div()
+            .id("online-menu")
+            .occlude()
+            .absolute()
+            .left(anchor)
+            .top(theme::TOP_BAR_H + px(2.))
+            .w(px(248.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_top_menu(cx);
+            }));
+        if sources.is_empty() {
+            panel = panel.child(
+                div()
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(theme::ui_text(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "尚未选择在线文献库，点下方「编辑」添加。",
+                        "No online libraries selected. Use Edit below to add some."
+                    )),
+            );
+        }
+        for &source in &sources {
+            panel = panel.child(
+                div()
+                    .id(ElementId::Name(format!("online-menu-{}", source.id).into()))
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_top_menu(cx);
+                        this.open_web_page_tab(WebPageKind::from_source(source), window, cx);
+                    }))
+                    .child(ui::icon(source.icon, 11., theme::colors().muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(theme::ui_text(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(source.name),
+                    ),
+            );
+        }
+        if !sources.is_empty() {
+            panel = panel.child(
+                div()
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .bg(rgb(theme::colors().border)),
+            );
+        }
+        panel.child(
+            div()
+                .id("online-menu-edit")
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_top_menu(cx);
+                    this.open_online_sources_tab(cx);
+                }))
+                .child(ui::icon("pencil", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(10.5))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("编辑", "Edit")),
+                ),
+        )
+    }
+
+    fn render_bookmarks_menu(&self, anchor: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let store = self.bookmarks.borrow();
+        let empty = store.is_empty();
+        let busy = self.bookmark_busy;
+        let mut panel = div()
+            .id("bookmarks-menu")
+            .occlude()
+            .absolute()
+            .left(anchor)
+            .top(theme::TOP_BAR_H + px(2.))
+            .w(px(272.))
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(6.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_top_menu(cx);
+            }));
+        if empty {
+            panel = panel.child(self.bookmark_menu_row(
+                "bookmarks-import",
+                "download",
+                tr!("导入浏览器书签…", "Import browser bookmarks…"),
+                cx,
+                |this, _window, cx| {
+                    this.close_top_menu(cx);
+                    this.import_browser_bookmarks(cx);
+                },
+            ));
+        } else {
+            let mut rows = div()
+                .id("bookmarks-menu-scroll")
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
+            rows = self.bookmark_menu_nodes(&store.bar, 0, rows, cx);
+            panel = panel.child(rows);
+            panel = panel.child(
+                div()
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .bg(rgb(theme::colors().border)),
+            );
+            panel = panel.child(self.bookmark_menu_row(
+                "bookmarks-sync",
+                "refresh",
+                if busy {
+                    tr!("正在同步…", "Syncing…")
+                } else {
+                    tr!("同步浏览器书签", "Sync browser bookmarks")
+                },
+                cx,
+                |this, _window, cx| {
+                    this.close_top_menu(cx);
+                    this.sync_browser_bookmarks(cx);
+                },
+            ));
+        }
+        panel.child(self.bookmark_menu_row(
+            "bookmarks-edit",
+            "pencil",
+            tr!("编辑书签", "Edit bookmarks"),
+            cx,
+            |this, _window, cx| {
+                this.close_top_menu(cx);
+                this.open_bookmark_manager_tab(cx);
+            },
+        ))
+    }
+
+    fn bookmark_menu_nodes(
+        &self,
+        nodes: &[bookmarks::BookmarkNode],
+        depth: usize,
+        mut rows: gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        for node in nodes {
+            let indent = 4.0 + depth as f32 * 14.;
+            if node.is_folder() {
+                let id = node.id.clone();
+                let expanded = self.bookmark_menu_expanded.contains(&node.id);
+                let title = if node.title.trim().is_empty() {
+                    tr!("未命名文件夹", "Untitled folder")
+                } else {
+                    node.title.as_str()
+                };
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(format!("bookmark-menu-folder-{id}").into()))
+                        .h(px(27.))
+                        .mx(px(4.))
+                        .pl(px(indent))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.bookmark_menu_expanded.insert(id.clone()) {
+                                this.bookmark_menu_expanded.remove(&id);
+                            }
+                            cx.notify();
+                        }))
+                        .child(ui::icon("folder", 11., theme::colors().muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(theme::ui_text(10.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(title.to_string()),
+                        )
+                        .child(ui::icon(
+                            if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            9.,
+                            theme::colors().faint,
+                        )),
+                );
+                if expanded {
+                    rows = self.bookmark_menu_nodes(&node.children, depth + 1, rows, cx);
+                }
+            } else {
+                let url = node.url.clone().unwrap_or_default();
+                let title = if node.title.trim().is_empty() {
+                    url.clone()
+                } else {
+                    node.title.clone()
+                };
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(format!("bookmark-menu-{}", node.id).into()))
+                        .h(px(27.))
+                        .mx(px(4.))
+                        .pl(px(indent))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_top_menu(cx);
+                            this.open_browser_url(&url, window, cx);
+                        }))
+                        .child(ui::icon("globe", 11., theme::colors().muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(theme::ui_text(10.5))
+                                .text_color(rgb(theme::colors().text))
+                                .child(title),
+                        ),
+                );
+            }
+        }
+        rows
+    }
+
+    fn bookmark_menu_row(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(28.))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .child(ui::icon(icon, 11., theme::colors().muted))
+            .child(
+                div()
+                    .text_size(theme::ui_text(10.5))
+                    .text_color(rgb(theme::colors().text))
+                    .child(label.to_string()),
+            )
+    }
+
+    fn render_bookmark_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if std::mem::take(&mut self.bookmark_popup_focus)
+            && let Some(popup) = &self.bookmark_popup
+        {
+            let handle = popup.title_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        let Some(popup) = &self.bookmark_popup else {
+            return div().into_any_element();
+        };
+        let anchor = popup.anchor;
+        let url = popup.url.clone();
+        let existing = popup.existing_id.is_some();
+        let selected = popup.folder.clone();
+        let title_input = popup.title_input.clone();
+        let options = self.bookmarks.borrow().folder_options();
+        let selected_label = options
+            .iter()
+            .find(|option| option.id == selected)
+            .map(|option| option.title.clone())
+            .unwrap_or_else(|| tr!("书签栏", "Bookmarks bar").to_string());
+        let width = 304.0;
+        let window_width = f32::from(window.bounds().size.width);
+        let window_height = f32::from(window.bounds().size.height);
+        let left =
+            (f32::from(anchor.x) - width + 30.0).clamp(8.0, (window_width - width - 8.0).max(8.0));
+        let top = (f32::from(anchor.y) + 12.0).min((window_height - 390.0).max(8.0));
+        let mut folders = div()
+            .id("bookmark-folder-list")
+            .max_h(px(148.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for option in options {
+            let id = option.id.clone();
+            let checked = id == selected;
+            let indent = 6.0 + option.depth as f32 * 12.0;
+            folders = folders.child(
+                div()
+                    .id(ElementId::Name(
+                        format!(
+                            "bookmark-folder-option-{}",
+                            id.clone().unwrap_or_else(|| "bar".to_string())
+                        )
+                        .into(),
+                    ))
+                    .h(px(25.))
+                    .pl(px(indent))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(popup) = &mut this.bookmark_popup {
+                            popup.folder = id.clone();
+                        }
+                        cx.notify();
+                    }))
+                    .child(ui::icon(
+                        if option.id.is_none() {
+                            "star"
+                        } else {
+                            "folder"
+                        },
+                        10.,
+                        if checked {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(if checked {
+                                theme::colors().accent
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(option.title),
+                    )
+                    .when(checked, |row| {
+                        row.child(ui::icon("check", 9., theme::colors().accent))
+                    }),
+            );
+        }
+        let mut buttons = div().flex().items_center().gap_2().pt(px(2.));
+        if existing {
+            buttons = buttons.child(
+                div()
+                    .id("bookmark-popup-remove")
+                    .h(px(27.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.remove_bookmark_popup(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().red))
+                            .child(tr!("移除", "Remove")),
+                    ),
+            );
+        }
+        buttons = buttons
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("bookmark-popup-cancel")
+                    .h(px(27.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bookmark_popup = None;
+                        this.bookmark_popup_focus = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("取消", "Cancel")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bookmark-popup-done")
+                    .h(px(27.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.commit_bookmark_popup(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("完成", "Done")),
+                    ),
+            );
+        let panel = div()
+            .id("bookmark-popup")
+            .w(px(width))
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(9.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(|_, _, _| {})
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon("star-filled", 13., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(11.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(if existing {
+                                tr!("编辑书签", "Edit bookmark")
+                            } else {
+                                tr!("添加书签", "Add bookmark")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("名称", "Name")),
+                    )
+                    .child(
+                        div()
+                            .h(px(28.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(title_input),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.5))
+                                    .text_color(rgb(theme::colors().faint))
+                                    .child(tr!("文件夹", "Folder")),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.5))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(selected_label),
+                            ),
+                    )
+                    .child(folders),
+            )
+            .child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .overflow_hidden()
+                    .child(url),
+            )
+            .child(buttons);
+        div()
+            .id("bookmark-popup-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000022))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.bookmark_popup = None;
+                this.bookmark_popup_focus = false;
+                cx.notify();
+            }))
+            .child(div().absolute().left(px(left)).top(px(top)).child(panel))
+            .into_any_element()
     }
 
     fn render_get_translation_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -11567,6 +12984,7 @@ impl OpenLiterature {
         collect_visible_entries(
             &self.library_root.join("items"),
             &self.expanded_dirs,
+            self.expanded_item.as_deref(),
             &mut entries,
         );
         entries
@@ -11601,6 +13019,15 @@ impl OpenLiterature {
             self.tree_anchor = Some(path.to_path_buf());
         }
         self.selected_dir = path.to_path_buf();
+        if !shift
+            && !ctrl
+            && path.is_dir()
+            && path.join("metadata.json").is_file()
+            && self.expanded_item.as_deref() != Some(path)
+        {
+            self.expanded_item = Some(path.to_path_buf());
+            self.tree_dirty = true;
+        }
         self.sync_agent_references(cx);
     }
 
@@ -11793,7 +13220,12 @@ impl OpenLiterature {
             {
                 rows.push(TreeRow::InlineCreate { depth: depth + 1 });
             }
-            if is_dir && !is_item && self.expanded_dirs.contains(&child) {
+            let expanded = if is_item {
+                self.expanded_item.as_deref() == Some(child.as_path())
+            } else {
+                self.expanded_dirs.contains(&child)
+            };
+            if is_dir && expanded {
                 self.collect_tree_rows(&child, depth + 1, item_map, rows);
             }
         }
@@ -11816,7 +13248,11 @@ impl OpenLiterature {
                     })
                 })
         });
-        let expanded = is_dir && !is_item && self.expanded_dirs.contains(&entry.path);
+        let expanded = if is_item {
+            self.expanded_item.as_deref() == Some(entry.path.as_path())
+        } else {
+            is_dir && self.expanded_dirs.contains(&entry.path)
+        };
         let selected = self.selected_dir == entry.path;
         let tree_selected = self.tree_selection.contains(&entry.path);
         let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
@@ -11865,7 +13301,7 @@ impl OpenLiterature {
                     cx,
                 );
             }))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.tree_menu = None;
                 let modifiers = event.modifiers();
                 let multi = modifiers.shift || modifiers.control;
@@ -11883,19 +13319,17 @@ impl OpenLiterature {
                     this.tree_dirty = true;
                     cx.notify();
                 } else {
-                    if is_image_path(&row_path) {
-                        this.open_image(row_path.clone(), cx);
-                    } else {
-                        cx.open_with_system(&row_path);
+                    let opened = this.open_workspace_file(row_path.clone(), window, cx);
+                    if !opened {
+                        this.set_status(
+                            if i18n::is_zh() {
+                                format!("已打开 {name_for_click}")
+                            } else {
+                                format!("Opened {name_for_click}")
+                            },
+                            cx,
+                        );
                     }
-                    this.set_status(
-                        if i18n::is_zh() {
-                            format!("已打开 {name_for_click}")
-                        } else {
-                            format!("Opened {name_for_click}")
-                        },
-                        cx,
-                    );
                 }
             }));
 
@@ -11951,7 +13385,7 @@ impl OpenLiterature {
             .min_w(px(0.))
             .flex_shrink_1()
             .rounded_sm();
-        if is_dir && !is_item {
+        if is_dir {
             content = content.child(ui::icon(
                 if expanded {
                     "chevron-down"
@@ -11965,9 +13399,13 @@ impl OpenLiterature {
             content = content.child(div().w(px(9.)));
         }
         let icon_name = if is_item {
-            "file-text"
+            "book-open"
         } else if is_dir {
             if expanded { "folder-open" } else { "folder" }
+        } else if is_image_path(&entry.path) {
+            "file"
+        } else if is_office_path(&entry.path) {
+            "file-text"
         } else {
             "file-text"
         };
@@ -12064,6 +13502,7 @@ impl OpenLiterature {
             || self.tag_menu.is_some()
             || self.tab_menu.is_some()
             || self.open_top_menu.is_some()
+            || self.bookmark_popup.is_some()
             || self.shortcut_recording.is_some()
             || self.panel_resize.is_some()
             || self.search_menu_open
@@ -12072,6 +13511,12 @@ impl OpenLiterature {
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some((item_id, path)) = self.pending_pdf_open.take() {
             self.open_pdf_path(item_id, path, window, cx);
+        }
+        if let Some(url) = self.pending_browser_url.take() {
+            self.open_browser_url(&url, window, cx);
+        }
+        if let Some(path) = self.pending_file_open.take() {
+            self.open_selected_file(path, window, cx);
         }
         let stats_entity = self.active_tab.and_then(|id| {
             self.tabs
@@ -12127,6 +13572,35 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let office_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Office { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let agent_config_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::AgentConfig { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let bookmark_manager_entity = self.active_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::BookmarkManager { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let browser_entity = self.active_tab.and_then(|id| self.browser_entity(id));
+        let active_browser_tab = self.active_tab.filter(|_| browser_entity.is_some());
         let active = self.active_tab.and_then(|id| {
             self.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                 let note = match &tab.content {
@@ -12175,6 +13649,10 @@ impl OpenLiterature {
             matches!(active.as_ref(), Some((PageKind::CvfOpenAccess, _, _, _, _))) && !overlays;
         let arxiv_visible =
             matches!(active.as_ref(), Some((PageKind::Arxiv, _, _, _, _))) && !overlays;
+        let active_online_source = active.as_ref().and_then(|(kind, _, _, _, _)| match kind {
+            PageKind::OnlineSource(source) => Some(source.id),
+            _ => None,
+        });
         if let Some(page) = &self.ccfddl_page {
             page.set_visible(ccfddl_visible);
         }
@@ -12198,6 +13676,21 @@ impl OpenLiterature {
         }
         if let Some(page) = &self.arxiv_page {
             page.set_visible(arxiv_visible);
+        }
+        for (id, page) in &self.online_pages {
+            page.set_visible(active_online_source == Some(*id) && !overlays);
+        }
+        let browser_tabs = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Browser { entity, .. }) => Some((tab.id, entity.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (id, entity) in browser_tabs {
+            let visible = Some(id) == active_browser_tab && !overlays;
+            entity.update(cx, |page, _| page.set_visible(visible));
         }
         let content: AnyElement = match active {
             Some((PageKind::Home, _, _, _, _)) => self.render_home_page(cx).into_any_element(),
@@ -12281,6 +13774,39 @@ impl OpenLiterature {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
+            Some((PageKind::AgentConfig, _, _, _, _)) => match agent_config_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::Browser, _, _, _, _)) => match browser_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some((PageKind::BookmarkManager, _, _, _, _)) => match bookmark_manager_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             Some((PageKind::Trash, _, _, _, _)) => self.render_trash_page(cx).into_any_element(),
             Some((PageKind::Settings, _, _, _, _)) => {
                 self.render_settings_page(cx).into_any_element()
@@ -12329,6 +13855,14 @@ impl OpenLiterature {
             Some((PageKind::Arxiv, _, _, _, _)) => self
                 .render_web_page(window, cx, arxiv_visible, WebPageKind::Arxiv)
                 .into_any_element(),
+            Some((PageKind::OnlineSource(source), _, _, _, _)) => {
+                let visible = active_online_source == Some(source.id) && !overlays;
+                self.render_web_page(window, cx, visible, WebPageKind::from_source(source))
+                    .into_any_element()
+            }
+            Some((PageKind::OnlineSources, _, _, _, _)) => {
+                self.render_online_sources_page(cx).into_any_element()
+            }
             Some((PageKind::Item(item_id), _, _, _, _)) => self
                 .render_item_page(item_id, window, cx)
                 .into_any_element(),
@@ -12351,6 +13885,17 @@ impl OpenLiterature {
             Some((PageKind::Image(path), _, _, _, _)) => {
                 self.render_image_page(path.as_path()).into_any_element()
             }
+            Some((PageKind::Office(_), _, _, _, _)) => match office_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             Some((PageKind::Pdf { .. }, _, Some(pdf), _, _)) => div()
                 .flex()
                 .flex_col()
@@ -13262,6 +14807,213 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    /// Edit page behind the last row of the Online menu. Every catalog entry
+    /// gets a checkbox; checked entries appear in the menu in alphabetical
+    /// order. The menu itself always keeps this page one click away.
+    fn render_online_sources_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.online_sources.clone();
+        let enabled = store.borrow().enabled.clone();
+        let total = online_sources::SOURCES.len();
+        let count = enabled.len();
+        let mut body = div().flex().flex_col().gap_5().max_w(px(980.));
+        for field in online_sources::OnlineField::ALL {
+            let mut cards = div().flex().flex_wrap().items_start().gap_2();
+            for source in online_sources::SOURCES
+                .iter()
+                .filter(|source| source.field == field)
+            {
+                let checked = enabled.iter().any(|id| id == source.id);
+                let id = source.id;
+                let toggle_store = store.clone();
+                cards = cards.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("online-source-{}", source.id).into(),
+                        ))
+                        .w(px(300.))
+                        .min_h(theme::ui_metric(62.))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .p(px(10.))
+                        .rounded(px(7.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .border_1()
+                        .border_color(rgb(if checked {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().border
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            {
+                                let mut store = toggle_store.borrow_mut();
+                                store.toggle(id);
+                                let _ = store.save();
+                            }
+                            this.close_top_menu(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(theme::ui_metric(15.))
+                                .mt(px(1.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .when(checked, |box_| box_.bg(rgb(theme::colors().accent)))
+                                .when(!checked, |box_| {
+                                    box_.border_1().border_color(rgb(theme::colors().muted))
+                                })
+                                .when(checked, |box_| {
+                                    box_.child(ui::icon("check", 9., theme::colors().bg))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(ui::icon(source.icon, 11., theme::colors().muted))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(theme::ui_text(11.))
+                                                .font_weight(theme::semibold())
+                                                .text_color(rgb(theme::colors().text_strong))
+                                                .child(source.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::ui_text(9.5))
+                                        .text_color(rgb(theme::colors().muted))
+                                        .child(source.description()),
+                                ),
+                        ),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icon(field.icon(), 12., theme::colors().accent))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(12.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(field.label()),
+                            ),
+                    )
+                    .child(cards),
+            );
+        }
+        let reset_store = store.clone();
+        div()
+            .id("online-sources-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(19.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("在线文献库", "Online libraries")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "勾选后显示在顶部菜单中，按名称排序；菜单末尾始终保留「编辑」。各站点页面内的「导入」按钮会把论文保存到当前书库。",
+                                        "Checked libraries appear in the menu sorted by name; Edit stays at the bottom. Use Import on a site to save papers into the current library."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(10.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(if i18n::is_zh() {
+                                        format!("已选 {count} / {total}")
+                                    } else {
+                                        format!("{count} of {total} selected")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("online-sources-reset")
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        {
+                                            let mut store = reset_store.borrow_mut();
+                                            *store = online_sources::OnlineSourceStore::default();
+                                            let _ = store.save();
+                                        }
+                                        this.close_top_menu(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(9.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("恢复默认", "Restore defaults")),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(div().h(px(16.)))
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_prompts_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let prompts_dir = self.library_root.join("prompts");
         let _ = fs::create_dir_all(&prompts_dir);
@@ -13624,6 +15376,16 @@ impl OpenLiterature {
         let url_focused = url_input
             .as_ref()
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let page_url = url_input
+            .as_ref()
+            .map(|input| input.read(cx).content().to_string())
+            .unwrap_or_default();
+        let bookmarked = !page_url.is_empty() && self.bookmarks.borrow().contains_url(&page_url);
+        let page_title = self
+            .web_page_titles
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| kind.display_name().to_string());
         let mut toolbar = div()
             .h(theme::TAB_BAR_H)
             .w_full()
@@ -13707,6 +15469,39 @@ impl OpenLiterature {
                     .child(div().flex_1().min_w(px(0.)).child(input)),
             );
         }
+        let star_url = page_url.clone();
+        toolbar = toolbar.child(self.icon_button_with_tooltip(
+            ElementId::Name(format!("{}-page-bookmark", kind.key()).into()),
+            if bookmarked { "star-filled" } else { "star" },
+            if bookmarked {
+                tr!("编辑书签", "Edit bookmark")
+            } else {
+                tr!("添加书签", "Add bookmark")
+            },
+            bookmarked,
+            cx,
+            move |this, event, _, cx| {
+                this.open_bookmark_popup(
+                    star_url.clone(),
+                    page_title.clone(),
+                    event.position(),
+                    cx,
+                );
+            },
+        ));
+        let external_url = page_url;
+        toolbar = toolbar.child(self.icon_button_with_tooltip(
+            ElementId::Name(format!("{}-page-open-external", kind.key()).into()),
+            "external-link",
+            tr!("在默认浏览器中打开", "Open in default browser"),
+            false,
+            cx,
+            move |_, _, _, cx| {
+                if ui::web_page::is_web_url(&external_url) {
+                    cx.open_url(&external_url);
+                }
+            },
+        ));
         toolbar
     }
 
@@ -13796,6 +15591,11 @@ impl OpenLiterature {
                         WebPageKind::Arxiv => tr!(
                             "arXiv 页面正在加载；检索或列表页的每篇论文旁会显示「导入」按钮。",
                             "arXiv is loading; search and listing pages will get an Import button for each paper."
+                        )
+                        .to_string(),
+                        WebPageKind::Source(_) => tr!(
+                            "页面正在加载；检索或列表页的论文旁会显示「导入」按钮。",
+                            "The page is loading; papers in search and listing pages will get an Import button."
                         )
                         .to_string(),
                     },
@@ -15008,8 +16808,8 @@ impl OpenLiterature {
                 continue;
             }
             actions = actions.child(action_button(id, label, icon, color).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.open_url(link.clone(), cx);
+                move |this, _, window, cx| {
+                    this.open_browser_url(&link, window, cx);
                 },
             )));
         }
@@ -15394,12 +17194,17 @@ impl OpenLiterature {
                     "pdf" => "file-text",
                     "md" => "file-text",
                     "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "file",
+                    "xlsx" | "xlsm" | "xls" => "table",
+                    "pptx" | "pptm" | "ppt" => "columns",
                     _ => "file",
                 };
                 let icon_color = match ext.as_str() {
                     "pdf" => theme::colors().red,
                     "md" => theme::colors().accent,
                     "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => theme::colors().green,
+                    "docx" | "docm" | "doc" => theme::colors().accent,
+                    "xlsx" | "xlsm" | "xls" => theme::colors().green,
+                    "pptx" | "pptm" | "ppt" => theme::colors().orange,
                     _ => theme::colors().muted,
                 };
                 let kind = match ext.as_str() {
@@ -15445,6 +17250,9 @@ impl OpenLiterature {
                                 }
                                 _ if is_image_path(&path_for_click) => {
                                     this.open_image(path_for_click.clone(), cx);
+                                }
+                                _ if is_office_path(&path_for_click) => {
+                                    this.open_office_view(path_for_click.clone(), cx);
                                 }
                                 _ => {
                                     cx.open_with_system(&path_for_click);
@@ -16951,9 +18759,6 @@ impl OpenLiterature {
                     .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = section;
-                        if section == SettingsSection::About {
-                            this.acknowledge_update_notice(cx);
-                        }
                         cx.notify();
                     }))
                     .child(ui::icon(
@@ -17176,13 +18981,6 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn acknowledge_update_notice(&mut self, cx: &mut Context<Self>) {
-        if self.update_installed_notice.take().is_some() {
-            update::clear_installed_notice();
-            cx.notify();
-        }
-    }
-
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.update.downloaded_path.clone() else {
             self.update.phase = update::UpdatePhase::Error;
@@ -17203,10 +19001,6 @@ impl OpenLiterature {
         self.persist_open_notes(cx);
         match update::install(&path) {
             Ok(quit) => {
-                if let Some(version) = self.update.latest.clone() {
-                    update::save_installed_notice(&version);
-                    self.update_installed_notice = Some(version);
-                }
                 if quit {
                     self.update.message = tr!(
                         "正在关闭应用并安装更新，完成后会自动重新打开…",
@@ -20757,6 +22551,31 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
+fn is_office_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "doc" | "xls" | "ppt"
+            )
+        })
+}
+
+/// App-data folder for annotations of a PDF opened from outside the library.
+/// The stable hash keeps each file's annotations separate without writing into
+/// the user's own folder.
+fn external_document_folder(path: &Path) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    crate::config::app_config_dir()
+        .join("external_documents")
+        .join(format!("{hash:016x}"))
+}
+
 /// Resolve where a sidebar drop lands. Rows inside the dragged item's current
 /// folder keep their normal target; the blank part of a row outside that folder
 /// means the library root, so users do not have to scroll to the empty space
@@ -20771,7 +22590,12 @@ fn tree_drop_target(root: &Path, source: &Path, row_path: &Path, row_target: &Pa
     row_target.to_path_buf()
 }
 
-fn collect_visible_entries(dir: &Path, expanded: &HashSet<PathBuf>, entries: &mut Vec<PathBuf>) {
+fn collect_visible_entries(
+    dir: &Path,
+    expanded: &HashSet<PathBuf>,
+    expanded_item: Option<&Path>,
+    entries: &mut Vec<PathBuf>,
+) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
@@ -20814,11 +22638,16 @@ fn collect_visible_entries(dir: &Path, expanded: &HashSet<PathBuf>, entries: &mu
     });
     for child in children {
         entries.push(child.clone());
-        if child.is_dir()
-            && child.join("metadata.json").is_file() == false
-            && expanded.contains(&child)
-        {
-            collect_visible_entries(&child, expanded, entries);
+        if child.is_dir() {
+            let is_item = child.join("metadata.json").is_file();
+            let expand = if is_item {
+                expanded_item == Some(child.as_path())
+            } else {
+                expanded.contains(&child)
+            };
+            if expand {
+                collect_visible_entries(&child, expanded, expanded_item, entries);
+            }
         }
     }
 }
@@ -20916,17 +22745,147 @@ mod shortcut_tests {
     }
 
     #[test]
-    fn tools_menu_contains_templates_and_ccfddl() {
+    fn workspace_file_types_cover_images_and_office_documents() {
+        for name in [
+            "cover.png",
+            "photo.JPG",
+            "scan.jpeg",
+            "plot.webp",
+            "figure.svg",
+        ] {
+            assert!(is_image_path(Path::new(name)), "{name}");
+        }
+        for name in [
+            "paper.docx",
+            "paper.docm",
+            "data.xlsx",
+            "data.xlsm",
+            "deck.pptx",
+            "deck.pptm",
+            "legacy.doc",
+            "legacy.xls",
+            "legacy.ppt",
+        ] {
+            assert!(is_office_path(Path::new(name)), "{name}");
+        }
+        assert!(!is_office_path(Path::new("notes.md")));
+        assert!(!is_image_path(Path::new("paper.pdf")));
+    }
+
+    #[test]
+    fn tools_menu_keeps_ccfddl_and_bib_export() {
         assert_eq!(
             TopMenu::Tools.actions(),
             &[
-                TopMenuAction::Templates,
+                TopMenuAction::AutoDl,
+                TopMenuAction::Overleaf,
                 TopMenuAction::Ccfddl,
                 TopMenuAction::ExportBib,
+            ]
+        );
+    }
+
+    #[test]
+    fn open_menu_has_browser_then_open_file() {
+        assert_eq!(
+            TopMenu::Open.actions(),
+            &[TopMenuAction::Browser, TopMenuAction::OpenFile]
+        );
+        assert_eq!(
+            TopMenuAction::OpenFile.label(),
+            tr!("打开文件", "Open file")
+        );
+    }
+
+    #[test]
+    fn external_documents_get_a_stable_per_path_folder() {
+        let first = external_document_folder(Path::new("/tmp/example/paper.pdf"));
+        assert_eq!(
+            first,
+            external_document_folder(Path::new("/tmp/example/paper.pdf"))
+        );
+        assert_ne!(
+            first,
+            external_document_folder(Path::new("/tmp/example/other.pdf"))
+        );
+        assert!(first.starts_with(crate::config::app_config_dir()));
+    }
+
+    #[test]
+    fn settings_menu_starts_with_settings_and_holds_page_settings() {
+        assert_eq!(
+            TopMenu::Settings.actions(),
+            &[
+                TopMenuAction::Settings,
+                TopMenuAction::Templates,
                 TopMenuAction::Translate,
                 TopMenuAction::FullTranslate,
             ]
         );
+    }
+
+    #[test]
+    fn online_menu_is_built_from_enabled_catalog_entries() {
+        // The popover is built at render time from the store, so the static
+        // action list is intentionally empty.
+        assert!(TopMenu::Online.actions().is_empty());
+        let store = online_sources::OnlineSourceStore::default();
+        let names: Vec<&str> = store.menu_sources().iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "arXiv",
+                "CVF Open Access",
+                "Google Scholar",
+                "Hugging Face Daily Papers",
+                "Papers.cool",
+                "Papers with Code",
+                "Scopus",
+            ]
+        );
+        let mut store = store;
+        store.toggle("pubmed");
+        store.toggle("nber");
+        let names: Vec<&str> = store.menu_sources().iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "arXiv",
+                "CVF Open Access",
+                "Google Scholar",
+                "Hugging Face Daily Papers",
+                "NBER",
+                "Papers.cool",
+                "Papers with Code",
+                "PubMed",
+                "Scopus",
+            ]
+        );
+        // The edit row is not part of the catalog; it is appended last and
+        // always present.
+        assert_eq!(TopMenuAction::OnlineSources.label(), tr!("编辑", "Edit"));
+        assert!(
+            store
+                .menu_sources()
+                .iter()
+                .all(|source| source.name != TopMenuAction::OnlineSources.label())
+        );
+    }
+
+    #[test]
+    fn agent_page_ids_resolve_catalog_sources() {
+        let openreview = online_sources::source("openreview").unwrap();
+        assert_eq!(
+            WebPageKind::from_key("OpenReview"),
+            Some(WebPageKind::Source(openreview))
+        );
+        assert_eq!(
+            WebPageKind::from_key("PubMed"),
+            Some(WebPageKind::Source(
+                online_sources::source("pubmed").unwrap()
+            ))
+        );
+        assert!(WebPageKind::from_key("not-a-library").is_none());
     }
 
     #[test]
@@ -21077,5 +23036,20 @@ mod shortcut_tests {
         let plain = ShortcutCombo::from_config("f", os).unwrap();
         assert!(!plain.modified());
         assert!(!plain.has_command_modifier());
+    }
+
+    #[test]
+    fn sidebars_only_collapse_while_a_reading_page_is_active() {
+        use ReadingSidebarSync::{Hide, None, Restore};
+        // Entering the reading page hides both sidebars once and remembers the
+        // previous state.
+        assert_eq!(reading_sidebar_sync(true, false), Hide);
+        // Staying on reading pages (or manually re-opening a sidebar) does not
+        // fight the user.
+        assert_eq!(reading_sidebar_sync(true, true), None);
+        // Switching to any other page restores the sidebars.
+        assert_eq!(reading_sidebar_sync(false, true), Restore);
+        // Normal pages with visible sidebars need no change.
+        assert_eq!(reading_sidebar_sync(false, false), None);
     }
 }

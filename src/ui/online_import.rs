@@ -1,8 +1,9 @@
-//! Google Scholar, Scopus, CVF Open Access and arXiv all expose enough
-//! metadata in their result markup to start an import from the list. The
-//! injected script decorates matching rows with `[导入OpenLiterature]` and posts
-//! the row's metadata to the app. arXiv rows post their identifier instead so
-//! the import uses the arXiv API.
+//! Google Scholar, Scopus, CVF Open Access and arXiv expose enough metadata
+//! in their result markup for a dedicated row parser. Every other catalog
+//! library uses the same script's generic adapter: article pages read their
+//! Highwire/Dublin Core tags, listing pages decorate paper-shaped links. All
+//! of them post `[导入OpenLiterature]` rows to the app, and arXiv rows post
+//! their identifier so the import uses the arXiv API.
 
 pub const SCHOLAR_URL: &str = "https://scholar.google.com/";
 pub const SCOPUS_URL: &str = "https://www.scopus.com/pages/home";
@@ -27,6 +28,29 @@ mod tests {
             "__openlitImportResult",
             "pdfUrl",
             "authors",
+            "source: source,",
+        ] {
+            assert!(SCRIPT.contains(marker), "missing {marker}");
+        }
+    }
+
+    #[test]
+    fn script_knows_every_catalog_source() {
+        // Keep the host mapping in sync with the catalog: a source whose host
+        // is missing would open the page without an import adapter.
+        for source in crate::online_sources::SOURCES.iter() {
+            assert!(
+                SCRIPT.contains(&format!("\"{}\"", source.id)),
+                "script does not map {}",
+                source.id
+            );
+        }
+        for marker in [
+            "articleMeta",
+            "paperLikeLink",
+            "addFloating",
+            "citation_pdf_url",
+            "openlit-web-floating",
         ] {
             assert!(SCRIPT.contains(marker), "missing {marker}");
         }
