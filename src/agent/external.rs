@@ -24,8 +24,14 @@ pub const CANCELLED: &str = "cancelled";
 #[derive(Clone, Debug)]
 pub enum ExternalEvent {
     Session(String),
+    /// A complete assistant message (headless CLIs report whole messages).
     Text(String),
+    /// A token-sized assistant delta streamed by an ACP agent.
+    TextDelta(String),
+    /// A complete reasoning block (headless CLIs).
     Reasoning(String),
+    /// A token-sized reasoning delta streamed by an ACP agent.
+    ReasoningDelta(String),
     ToolStart {
         id: String,
         name: String,
@@ -51,6 +57,17 @@ pub enum ExternalEvent {
 /// Run one turn to completion. `emit` is called from this blocking worker
 /// thread; the UI forwards events through a channel.
 pub fn run(
+    plan: &LaunchPlan,
+    cancel: Arc<AtomicBool>,
+    emit: impl FnMut(ExternalEvent),
+) -> Result<(), String> {
+    if plan.protocol == crate::agent::host::LaunchProtocol::Acp {
+        return crate::agent::acp::run(plan, cancel, emit);
+    }
+    run_headless(plan, cancel, emit)
+}
+
+fn run_headless(
     plan: &LaunchPlan,
     cancel: Arc<AtomicBool>,
     mut emit: impl FnMut(ExternalEvent),
@@ -90,7 +107,10 @@ pub fn run(
                     tail.push_str(&line);
                     tail.push('\n');
                     if tail.len() > 8_000 {
-                        let keep = tail.len() - 8_000;
+                        let mut keep = tail.len() - 8_000;
+                        while !tail.is_char_boundary(keep) {
+                            keep += 1;
+                        }
                         tail.drain(..keep);
                     }
                 }
@@ -185,7 +205,9 @@ fn parse_event(
     match engine {
         crate::agent::config::AgentEngine::ClaudeCode => parse_claude(value),
         crate::agent::config::AgentEngine::Codex => parse_codex(value),
-        crate::agent::config::AgentEngine::Builtin => Ok(Vec::new()),
+        // ACP turns are parsed by `agent::acp` from protocol notifications, not
+        // from a headless JSON stream.
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -671,9 +693,15 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plan = crate::agent::host::LaunchPlan {
             engine: crate::agent::config::AgentEngine::ClaudeCode,
+            protocol: crate::agent::host::LaunchProtocol::Headless,
             program: std::path::PathBuf::from("/bin/sh"),
             args: vec![script.display().to_string()],
             stdin: "hello".to_string(),
+            prompt: "hello".to_string(),
+            system_prompt: String::new(),
+            history: None,
+            permission: crate::agent::permissions::PermissionMode::WorkspaceWrite,
+            mcp: None,
             env: Vec::new(),
             cwd: dir.path().to_path_buf(),
             session_id: None,

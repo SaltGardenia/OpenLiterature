@@ -1,10 +1,11 @@
 //! Agent configuration page opened from the first Agent menu entry.
 //!
-//! Users pick between the built-in agent loop and a CLI agent installed on the
-//! machine. For host agents the page verifies the binary, optionally injects the
-//! literature tool set over MCP, and records the result. Nothing outside this
-//! app's own workspace configuration is modified: the MCP server is handed to
-//! the host CLI per turn.
+//! Users pick between the built-in agent loop, the two native CLI integrations
+//! (Claude Code, Codex) and every ACP-compatible platform from the reference
+//! catalog. The page verifies the binary, optionally injects the literature
+//! tool set over MCP, and records the result. Nothing outside this app's own
+//! workspace configuration is modified: the MCP server is handed to the host
+//! agent per turn (native config flags or ACP `session/new`).
 
 use std::path::PathBuf;
 
@@ -13,9 +14,8 @@ use gpui::{Context, Div, ElementId, Render, WeakEntity, Window, div, prelude::*,
 use crate::{
     agent::{
         config::{self as agent_config, AgentEngine},
-        host, mcp_server,
+        host,
         panel::AgentPanel,
-        permissions::PermissionMode,
     },
     i18n::tr,
     theme, ui,
@@ -59,10 +59,22 @@ impl AgentConfigPage {
             let infos = cx
                 .background_executor()
                 .spawn(async {
-                    AgentEngine::HOSTS
-                        .iter()
-                        .map(|engine| host::detect(*engine, true))
-                        .collect::<Vec<_>>()
+                    let engines: Vec<AgentEngine> = AgentEngine::all()
+                        .into_iter()
+                        .filter(|engine| engine.is_host())
+                        .collect();
+                    // Each probe spawns a host process, so run them side by
+                    // side instead of serializing 17 version checks.
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = engines
+                            .into_iter()
+                            .map(|engine| scope.spawn(move || host::detect(engine, true)))
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|handle| handle.join().ok())
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -149,108 +161,24 @@ impl AgentConfigPage {
         let root = self.root.clone();
         let include_tools = self.config.host_agent.include_library_tools;
         cx.spawn(async move |this, cx| {
-            let root_for_check = root.clone();
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    let info = host::detect(engine, true);
-                    let mut steps = Vec::new();
-                    if !info.available() {
-                        steps.push((
-                            false,
-                            info.error
-                                .clone()
-                                .unwrap_or_else(|| "主机 Agent 不可用".to_string()),
-                        ));
-                        return (info, steps, Err(()));
-                    }
-                    let version = info.version.clone().unwrap_or_default();
-                    steps.push((
-                        true,
-                        tr!(
-                            format!("已检测到 {} v{version}", info.label()),
-                            format!("Detected {} v{version}", info.label())
-                        ),
-                    ));
-                    steps.push((
-                        true,
-                        tr!(
-                            format!(
-                                "可执行文件：{}",
-                                info.path
-                                    .as_ref()
-                                    .map(|path| path.display().to_string())
-                                    .unwrap_or_default()
-                            ),
-                            format!(
-                                "Executable: {}",
-                                info.path
-                                    .as_ref()
-                                    .map(|path| path.display().to_string())
-                                    .unwrap_or_default()
-                            )
-                        ),
-                    ));
-                    if include_tools {
-                        match mcp_server::self_check(
-                            &root_for_check,
-                            PermissionMode::WorkspaceWrite,
-                        ) {
-                            Ok(count) => {
-                                steps.push((
-                                    true,
-                                    tr!(
-                                        format!("文献库 MCP 工具 {count} 个可用"),
-                                        format!("{count} library MCP tools available")
-                                    ),
-                                ));
-                            }
-                            Err(error) => {
-                                steps.push((
-                                    false,
-                                    tr!(
-                                        format!("文献库工具自检失败：{error}"),
-                                        format!("Library tool self-check failed: {error}")
-                                    ),
-                                ));
-                                return (info, steps, Err(()));
-                            }
-                        }
-                    } else {
-                        steps.push((
-                            true,
-                            tr!(
-                                "未启用文献库工具：主机 Agent 只使用自己的工具",
-                                "Library tools are off; the host agent uses its own tools"
-                            )
-                            .to_string(),
-                        ));
-                    }
-                    steps.push((
-                        true,
-                        tr!(
-                            format!("已启用 {}", info.label()),
-                            format!("{} is now the active agent", info.label())
-                        ),
-                    ));
-                    (info, steps, Ok(()))
-                })
+                .spawn(async move { host::setup(engine, &root, include_tools) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let (info, steps, result) = outcome;
                 if let Some(existing) = this
                     .infos
                     .iter_mut()
                     .find(|existing| existing.engine == engine)
                 {
-                    *existing = info.clone();
+                    *existing = outcome.info.clone();
                 } else {
-                    this.infos.push(info.clone());
+                    this.infos.push(outcome.info.clone());
                 }
-                this.setup_steps = steps;
+                this.setup_steps = outcome.steps;
                 this.setup_running = false;
                 this.setup_engine = None;
-                if result.is_ok() && info.available() {
+                if outcome.ok {
                     this.config.engine = engine;
                     this.config.host_agent.mark_configured(engine);
                     match this.persist_selection() {
@@ -276,7 +204,7 @@ impl AgentConfigPage {
                             ));
                         }
                     }
-                } else if let Some(error) = info.error {
+                } else if let Some(error) = outcome.info.error {
                     this.error = Some(error);
                 } else if this.error.is_none() {
                     this.error = Some(
@@ -293,10 +221,41 @@ impl AgentConfigPage {
         .detach();
     }
 
+    /// Status pill for one engine card.
+    fn status(&self, engine: AgentEngine) -> Option<(String, u32)> {
+        if !engine.is_host() {
+            return None;
+        }
+        match self.info(engine) {
+            Some(info) if info.available() => Some((
+                info.version
+                    .as_deref()
+                    .filter(|version| !version.is_empty())
+                    .map(|version| format!("v{version}"))
+                    .unwrap_or_else(|| tr!("已安装", "Installed").to_string()),
+                theme::colors().green,
+            )),
+            Some(info) if info.needs_adapter() => Some((
+                tr!("需要适配器", "Adapter needed").to_string(),
+                theme::colors().yellow,
+            )),
+            Some(_) => Some((
+                tr!("未检测到", "Not found").to_string(),
+                theme::colors().yellow,
+            )),
+            None if self.detecting => Some((
+                tr!("检测中…", "Detecting…").to_string(),
+                theme::colors().faint,
+            )),
+            None => None,
+        }
+    }
+
     fn render_engine_card(&self, engine: AgentEngine, cx: &mut Context<Self>) -> Div {
         let selected = self.selected_engine() == engine;
         let info = self.info(engine);
         let mut card = div()
+            .w(px(410.))
             .flex()
             .flex_col()
             .gap_2()
@@ -314,7 +273,9 @@ impl AgentConfigPage {
                 theme::colors().elevated
             }));
         let mut header = div()
-            .id(ElementId::Name(format!("agent-engine-{:?}", engine).into()))
+            .id(ElementId::Name(
+                format!("agent-engine-{}", engine.key()).into(),
+            ))
             .flex()
             .items_center()
             .gap_2()
@@ -354,28 +315,7 @@ impl AgentConfigPage {
             );
         }
         header = header.child(div().flex_1());
-        if engine.is_host() {
-            let (label, color) = match info {
-                Some(info) if info.available() => (
-                    info.version
-                        .as_deref()
-                        .map(|version| format!("v{version}"))
-                        .unwrap_or_else(|| tr!("已安装", "Installed").to_string()),
-                    theme::colors().green,
-                ),
-                Some(_) => (
-                    tr!("未检测到", "Not found").to_string(),
-                    theme::colors().yellow,
-                ),
-                None if self.detecting => (
-                    tr!("检测中…", "Detecting…").to_string(),
-                    theme::colors().faint,
-                ),
-                None => (
-                    tr!("未检测", "Not checked").to_string(),
-                    theme::colors().faint,
-                ),
-            };
+        if let Some((label, color)) = self.status(engine) {
             header = header.child(
                 div()
                     .text_size(theme::ui_text(9.))
@@ -391,9 +331,10 @@ impl AgentConfigPage {
                 .text_color(rgb(theme::colors().muted))
                 .child(engine.description()),
         );
-        if engine.is_host()
-            && let Some(info) = info
-        {
+        if !engine.is_host() {
+            return card;
+        }
+        if let Some(info) = info {
             if let Some(path) = &info.path {
                 card = card.child(
                     div()
@@ -403,7 +344,21 @@ impl AgentConfigPage {
                         .child(path.display().to_string()),
                 );
             }
-            if let Some(error) = &info.error {
+            // Only the selected card expands the detailed diagnostics; a grid
+            // of 17 cards would otherwise be dominated by error boxes.
+            if selected
+                && let Some(acp) = &info.acp_path
+                && info.path.as_ref() != Some(acp)
+            {
+                card = card.child(
+                    div()
+                        .text_size(theme::ui_text(8.5))
+                        .font_family(theme::MONO)
+                        .text_color(rgb(theme::colors().faint))
+                        .child(format!("ACP: {}", acp.display())),
+                );
+            }
+            if selected && let Some(error) = &info.error {
                 card = card.child(
                     div()
                         .p(px(8.))
@@ -412,12 +367,71 @@ impl AgentConfigPage {
                         .border_1()
                         .border_color(rgb(theme::colors().warning_border))
                         .text_size(theme::ui_text(9.))
+                        .line_height(theme::ui_text(14.))
                         .text_color(rgb(theme::colors().red))
                         .child(error.clone()),
                 );
             }
         }
+        if selected && !info.is_some_and(|info| info.available()) {
+            card = card.child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(13.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(
+                        format!("安装：{}", engine.install_hint()),
+                        format!("Install: {}", engine.install_hint())
+                    )),
+            );
+        }
+        if selected && let Some(login) = engine.login_command() {
+            card = card.child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!(format!("登录：{login}"), format!("Sign in: {login}"))),
+            );
+        }
         card
+    }
+
+    fn render_group(
+        &self,
+        title: &'static str,
+        subtitle: &'static str,
+        engines: Vec<AgentEngine>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut grid = div().flex().flex_wrap().gap_2();
+        for engine in engines {
+            grid = grid.child(self.render_engine_card(engine, cx));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(11.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(subtitle),
+                    ),
+            )
+            .child(grid)
     }
 
     fn render_host_setup(&self, cx: &mut Context<Self>) -> Div {
@@ -427,6 +441,9 @@ impl AgentConfigPage {
         }
         let include = self.config.host_agent.include_library_tools;
         let configured = self.config.host_agent.configured_for(engine);
+        let can_install = engine
+            .acp_template()
+            .is_some_and(|template| template.install_command.is_some());
         let mut section = div()
             .flex()
             .flex_col()
@@ -446,7 +463,10 @@ impl AgentConfigPage {
                             .text_size(theme::ui_text(11.))
                             .font_weight(theme::semibold())
                             .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("文献库工具", "Library tools")),
+                            .child(tr!(
+                                format!("{} 配置", engine.label()),
+                                format!("{} setup", engine.label())
+                            )),
                     )
                     .child(
                         div()
@@ -479,7 +499,10 @@ impl AgentConfigPage {
                         div()
                             .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().text))
-                            .child(tr!("加入 OpenLiterature 文献库工具", "Add OpenLiterature library tools")),
+                            .child(tr!(
+                                "加入 OpenLiterature 文献库工具",
+                                "Add OpenLiterature library tools"
+                            )),
                     )
                     .child(div().flex_1())
                     .child(
@@ -511,58 +534,74 @@ impl AgentConfigPage {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
-                            .id("agent-config-setup")
-                            .h(px(30.))
-                            .px(px(12.))
                             .flex()
                             .items_center()
-                            .rounded(px(6.))
-                            .bg(rgb(if self.setup_running {
-                                theme::colors().active
-                            } else {
-                                theme::colors().accent
-                            }))
-                            .when(!self.setup_running, |button| {
-                                button.cursor_pointer().hover(|style| style.opacity(0.9))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_setup(cx);
-                            }))
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_size(theme::ui_text(10.))
-                                    .font_weight(theme::semibold())
-                                    .text_color(rgb(if self.setup_running {
-                                        theme::colors().faint
+                                    .id("agent-config-setup")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .bg(rgb(if self.setup_running {
+                                        theme::colors().active
                                     } else {
-                                        theme::colors().bg
+                                        theme::colors().accent
                                     }))
-                                    .child(if self.setup_running {
-                                        tr!("正在配置…", "Configuring…")
-                                    } else if configured {
-                                        tr!("重新检测并配置", "Check and configure again")
+                                    .when(!self.setup_running, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .hover(|style| style.opacity(0.9))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_setup(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(10.))
+                                            .font_weight(theme::semibold())
+                                            .text_color(rgb(if self.setup_running {
+                                                theme::colors().faint
+                                            } else {
+                                                theme::colors().bg
+                                            }))
+                                            .child(if self.setup_running {
+                                                tr!("正在配置…", "Configuring…")
+                                            } else if configured {
+                                                tr!("重新检测并配置", "Check and configure again")
+                                            } else {
+                                                tr!("一键完成配置", "One-click setup")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.5))
+                                    .text_color(rgb(if configured {
+                                        theme::colors().green
                                     } else {
-                                        tr!("一键完成配置", "One-click setup")
+                                        theme::colors().faint
+                                    }))
+                                    .child(if configured {
+                                        tr!("已在本机验证", "Verified on this machine")
+                                    } else if can_install {
+                                        tr!(
+                                            "会先补齐缺失的 ACP 适配器（npm），再完成握手与工具自检",
+                                            "Installs the missing ACP adapter (npm), then runs the handshake and tool self-check"
+                                        )
+                                    } else {
+                                        tr!(
+                                            "只改本应用配置；主机 Agent 的全局配置保持不变",
+                                            "Only this app is changed; the host agent's global config stays untouched"
+                                        )
                                     }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(8.5))
-                            .text_color(rgb(if configured {
-                                theme::colors().green
-                            } else {
-                                theme::colors().faint
-                            }))
-                            .child(if configured {
-                                tr!("已在本机验证", "Verified on this machine")
-                            } else {
-                                tr!("修改只保存在本应用，不改动主机 Agent 的全局配置", "Only this app is changed; the host agent's global config stays untouched")
-                            }),
                     ),
             );
         if !self.setup_steps.is_empty() {
@@ -624,11 +663,33 @@ impl Render for AgentConfigPage {
                     .child(error.clone()),
             );
         }
-        let mut cards = div().flex().flex_col().gap_2();
-        cards = cards.child(self.render_engine_card(AgentEngine::Builtin, cx));
-        for engine in AgentEngine::HOSTS {
-            cards = cards.child(self.render_engine_card(engine, cx));
-        }
+        let builtin = self.render_group(
+            tr!("内置 Agent", "Built-in"),
+            tr!(
+                "使用本应用配置的模型与工具循环",
+                "Uses the models configured in this app"
+            ),
+            vec![AgentEngine::Builtin],
+            cx,
+        );
+        let native = self.render_group(
+            tr!("主机原生 CLI", "Native host CLIs"),
+            tr!(
+                "直接调用已登录的 Claude Code / Codex，无需适配器",
+                "Calls a signed-in Claude Code / Codex directly, no adapter"
+            ),
+            AgentEngine::native_hosts().collect(),
+            cx,
+        );
+        let acp = self.render_group(
+            tr!("ACP 兼容 Agent", "ACP-compatible agents"),
+            tr!(
+                "与参考项目一致的 15 个平台，统一通过 Agent Client Protocol 调用",
+                "The reference catalog's 15 platforms, all through the Agent Client Protocol"
+            ),
+            AgentEngine::acp_hosts().collect(),
+            cx,
+        );
         div()
             .id("agent-config-page")
             .flex()
@@ -671,7 +732,9 @@ impl Render for AgentConfigPage {
                                     )),
                             ),
                     )
-                    .child(cards)
+                    .child(builtin)
+                    .child(native)
+                    .child(acp)
                     .child(self.render_host_setup(cx))
                     .child(
                         div()
@@ -680,8 +743,8 @@ impl Render for AgentConfigPage {
                             .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().faint))
                             .child(tr!(
-                                "主机 Agent 仅在你发送消息时启动；对话记录仍保存在当前书库。未检测到 CLI 时，请先在终端安装并登录后点击“重新检测并配置”。",
-                                "Host agents start only when you send a message; transcripts stay in this library. If no CLI is found, install and sign in from a terminal, then run the setup again."
+                                "主机 Agent 仅在你发送消息时启动；对话记录仍保存在当前书库。工作区内修改模式下，主机 Agent 自带的写入与命令工具会被拒绝，请通过文献库工具修改书库。",
+                                "Host agents start only when you send a message; transcripts stay in this library. In workspace-write mode the agent's own write and shell tools are rejected; library changes go through the MCP tools."
                             )),
                     ),
             )

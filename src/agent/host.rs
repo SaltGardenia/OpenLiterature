@@ -2,10 +2,10 @@
 //!
 //! Claude Code and the official Codex CLI are ordinary user-level CLIs: they
 //! already own authentication and model selection. Instead of proxying their
-//! API, OpenLiterature runs a headless turn and streams its JSON output. When
-//! the user keeps the library tool switch on, a per-session MCP configuration
-//! points the host agent at `openliterature --mcp-serve`, so our literature
-//! tools stay available without editing the user's global agent config.
+//! API, OpenLiterature runs a headless turn and streams its JSON output. Every
+//! other agent in the reference catalog is launched over the Agent Client
+//! Protocol (`src/agent/acp.rs`), which also carries this library's MCP tools
+//! into the agent's session without editing its global configuration.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -20,7 +20,7 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    agent::{config::AgentEngine, mcp_server, permissions::PermissionMode},
+    agent::{catalog::AcpTemplate, config::AgentEngine, mcp_server, permissions::PermissionMode},
     i18n::tr,
 };
 
@@ -36,21 +36,26 @@ fn spec(engine: AgentEngine) -> Option<HostSpec> {
         AgentEngine::ClaudeCode => Some(HostSpec {
             program: "claude",
             marker: "Claude Code",
-            install_hint: "https://claude.com/claude-code",
+            install_hint: engine.install_hint(),
         }),
         AgentEngine::Codex => Some(HostSpec {
             program: "codex",
             marker: "codex-cli",
-            install_hint: "npm i -g @openai/codex",
+            install_hint: engine.install_hint(),
         }),
-        AgentEngine::Builtin => None,
+        AgentEngine::Acp(_) | AgentEngine::Builtin => None,
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct HostAgentInfo {
     pub engine: AgentEngine,
+    /// Host CLI checked for the installed badge (`claude`, `codex`, ...).
     pub path: Option<PathBuf>,
+    /// ACP entrypoint actually launched for ACP engines. It differs from
+    /// [`Self::path`] when the agent needs an adapter package
+    /// (`claude-agent-acp`, `codex-acp`, `pi-acp`, `zcode-acp-server`).
+    pub acp_path: Option<PathBuf>,
     pub version: Option<String>,
     /// Human-readable reason the engine cannot run, when [`Self::available`] is
     /// false.
@@ -59,7 +64,23 @@ pub struct HostAgentInfo {
 
 impl HostAgentInfo {
     pub fn available(&self) -> bool {
-        self.path.is_some() && self.error.is_none()
+        self.error.is_none()
+            && self.path.is_some()
+            && (!self.engine.is_acp() || self.acp_path.is_some())
+    }
+
+    /// Host CLI present but the ACP entrypoint missing: the one-click setup can
+    /// install the adapter package for these engines.
+    pub fn needs_adapter(&self) -> bool {
+        self.engine.is_acp() && self.path.is_some() && self.acp_path.is_none()
+    }
+
+    pub fn program(&self) -> Option<&Path> {
+        if self.engine.is_acp() {
+            self.acp_path.as_deref()
+        } else {
+            self.path.as_deref()
+        }
     }
 
     pub fn label(&self) -> &'static str {
@@ -70,6 +91,7 @@ impl HostAgentInfo {
         Self {
             engine,
             path: None,
+            acp_path: None,
             version: None,
             error: Some(error.into()),
         }
@@ -106,6 +128,9 @@ pub fn cached(engine: AgentEngine) -> Option<HostAgentInfo> {
 }
 
 fn detect_uncached(engine: AgentEngine) -> HostAgentInfo {
+    if let Some(template) = engine.acp_template() {
+        return detect_acp(engine, template);
+    }
     let Some(spec) = spec(engine) else {
         return HostAgentInfo::missing(engine, "内置 Agent 不经过主机检测");
     };
@@ -123,6 +148,7 @@ fn detect_uncached(engine: AgentEngine) -> HostAgentInfo {
                 return HostAgentInfo {
                     engine,
                     path: Some(path),
+                    acp_path: None,
                     version: Some(version),
                     error: None,
                 };
@@ -145,6 +171,83 @@ fn detect_uncached(engine: AgentEngine) -> HostAgentInfo {
         )
     });
     HostAgentInfo::missing(engine, message)
+}
+
+fn detect_acp(engine: AgentEngine, template: &'static AcpTemplate) -> HostAgentInfo {
+    let path = resolve_program(template.detect);
+    let acp_path = if template.command == template.detect {
+        path.clone()
+    } else {
+        resolve_program(template.command)
+    };
+    let version = path
+        .as_ref()
+        .and_then(|path| capture(path, &["--version"], Duration::from_secs(5)))
+        .and_then(|output| version_token(&output));
+    let Some(path) = path else {
+        return HostAgentInfo::missing(
+            engine,
+            tr!(
+                format!(
+                    "未检测到 {}。请先安装并登录（{}）。",
+                    template.name, template.install_hint
+                ),
+                format!(
+                    "{} was not found. Install and sign in first ({}).",
+                    template.name, template.install_hint
+                )
+            ),
+        );
+    };
+    if acp_path.is_none() {
+        let install = template
+            .install_command
+            .map(|command| format!("：{command}"))
+            .unwrap_or_default();
+        return HostAgentInfo {
+            engine,
+            path: Some(path),
+            acp_path: None,
+            version,
+            error: Some(tr!(
+                format!(
+                    "已检测到 {}，但缺少 ACP 入口 {}。点击一键完成配置安装适配器{}。",
+                    template.name, template.command, install
+                ),
+                format!(
+                    "{} is installed but its ACP entrypoint {} is missing. Run the one-click setup to install the adapter{}.",
+                    template.name, template.command, install
+                )
+            )),
+        };
+    }
+    HostAgentInfo {
+        engine,
+        path: Some(path),
+        acp_path,
+        version,
+        error: None,
+    }
+}
+
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    candidate_paths(program)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// First version-looking token in `--version` output. Agents format this
+/// differently (`2.1.128 (Claude Code)`, `opencode 1.2.3`, `v0.4.0`), so a
+/// leading `v` and surrounding punctuation are stripped.
+fn version_token(output: &str) -> Option<String> {
+    output
+        .split_whitespace()
+        .map(|token| token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric()))
+        .map(|token| token.strip_prefix('v').unwrap_or(token))
+        .find(|token| {
+            token.chars().next().is_some_and(|ch| ch.is_ascii_digit()) && token.contains('.')
+        })
+        .map(ToOwned::to_owned)
 }
 
 fn identify(engine: AgentEngine, spec: &HostSpec, output: &str) -> Result<String, String> {
@@ -178,6 +281,7 @@ fn identify(engine: AgentEngine, spec: &HostSpec, output: &str) -> Result<String
             .map(str::trim)
             .unwrap_or_default()
             .to_string(),
+        AgentEngine::Acp(_) => version_token(output).unwrap_or_default(),
         AgentEngine::Builtin => String::new(),
     };
     Ok(version)
@@ -366,12 +470,35 @@ pub fn capture(program: &Path, args: &[&str], timeout: Duration) -> Option<Strin
     Some(output)
 }
 
+/// How the spawned process is driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchProtocol {
+    /// Non-interactive JSON mode (`claude -p --output-format stream-json`,
+    /// `codex exec --json`).
+    Headless,
+    /// Agent Client Protocol over stdio.
+    Acp,
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchPlan {
     pub engine: AgentEngine,
+    pub protocol: LaunchProtocol,
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Prompt written to stdin for headless engines that read it.
     pub stdin: String,
+    /// Bare user request for an ACP turn. The ACP runner decides whether to
+    /// prepend [`Self::history`] after `session/load` succeeds or fails.
+    pub prompt: String,
+    pub system_prompt: String,
+    /// Transcript of the visible conversation, replayed into a fresh ACP
+    /// session when the agent cannot restore its own session.
+    pub history: Option<String>,
+    pub permission: PermissionMode,
+    /// Library MCP server, declared per session by native config flags or by
+    /// ACP `session/new`.
+    pub mcp: Option<McpCommand>,
     pub env: Vec<(String, String)>,
     pub cwd: PathBuf,
     /// Session id used for this turn, so the next turn can resume it.
@@ -384,6 +511,8 @@ pub struct TurnSpec<'a> {
     pub config_dir: &'a Path,
     pub prompt: &'a str,
     pub system_prompt: &'a str,
+    /// Transcript for ACP engines that cannot resume a session.
+    pub history: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub permission: PermissionMode,
     pub include_library_tools: bool,
@@ -392,7 +521,7 @@ pub struct TurnSpec<'a> {
 /// Build the argv and stdin for one host-agent turn.
 pub fn plan_turn(spec: &TurnSpec<'_>) -> Result<LaunchPlan, String> {
     let engine = spec.info.engine;
-    let program = spec.info.path.clone().ok_or_else(|| {
+    let program = spec.info.program().map(Path::to_path_buf).ok_or_else(|| {
         spec.info
             .error
             .clone()
@@ -406,14 +535,32 @@ pub fn plan_turn(spec: &TurnSpec<'_>) -> Result<LaunchPlan, String> {
     match engine {
         AgentEngine::ClaudeCode => plan_claude(spec, program, mcp),
         AgentEngine::Codex => plan_codex(spec, program, mcp),
+        AgentEngine::Acp(template) => plan_acp(spec, template, program, mcp),
         AgentEngine::Builtin => Err("内置 Agent 不需要启动计划".to_string()),
     }
 }
 
-struct McpCommand {
-    executable: PathBuf,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
+#[derive(Clone, Debug)]
+pub struct McpCommand {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl McpCommand {
+    /// Stdio MCP server description for ACP `session/new` / `session/load`.
+    pub fn acp_server(&self) -> serde_json::Value {
+        json!({
+            "name": "openliterature",
+            "command": self.executable.display().to_string(),
+            "args": self.args,
+            "env": self
+                .env
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect::<Vec<_>>(),
+        })
+    }
 }
 
 fn mcp_command(spec: &TurnSpec<'_>) -> Result<McpCommand, String> {
@@ -507,9 +654,15 @@ fn plan_claude(
     }
     Ok(LaunchPlan {
         engine: AgentEngine::ClaudeCode,
+        protocol: LaunchProtocol::Headless,
         program,
         args,
         stdin: spec.prompt.to_string(),
+        prompt: spec.prompt.to_string(),
+        system_prompt: spec.system_prompt.to_string(),
+        history: spec.history.map(ToOwned::to_owned),
+        permission: spec.permission,
+        mcp: None,
         env: Vec::new(),
         cwd: spec.library_root.to_path_buf(),
         session_id,
@@ -610,9 +763,41 @@ fn plan_codex(
     });
     Ok(LaunchPlan {
         engine: AgentEngine::Codex,
+        protocol: LaunchProtocol::Headless,
         program,
         args,
         stdin: String::new(),
+        prompt: spec.prompt.to_string(),
+        system_prompt: spec.system_prompt.to_string(),
+        history: spec.history.map(ToOwned::to_owned),
+        permission: spec.permission,
+        mcp: None,
+        env: Vec::new(),
+        cwd: spec.library_root.to_path_buf(),
+        session_id: spec.session_id.map(ToOwned::to_owned),
+    })
+}
+
+/// ACP engines launch the template's entrypoint with ACP stdio arguments.
+/// Everything else (MCP servers, system prompt, cwd, session id) travels in the
+/// protocol handshake, so no agent-global configuration is written.
+fn plan_acp(
+    spec: &TurnSpec<'_>,
+    template: &'static AcpTemplate,
+    program: PathBuf,
+    mcp: Option<McpCommand>,
+) -> Result<LaunchPlan, String> {
+    Ok(LaunchPlan {
+        engine: spec.info.engine,
+        protocol: LaunchProtocol::Acp,
+        program,
+        args: template.args.iter().map(|arg| (*arg).to_string()).collect(),
+        stdin: String::new(),
+        prompt: spec.prompt.to_string(),
+        system_prompt: spec.system_prompt.to_string(),
+        history: spec.history.map(ToOwned::to_owned),
+        permission: spec.permission,
+        mcp,
         env: Vec::new(),
         cwd: spec.library_root.to_path_buf(),
         session_id: spec.session_id.map(ToOwned::to_owned),
@@ -665,12 +850,15 @@ pub fn spawn(plan: &LaunchPlan) -> Result<std::process::Child, String> {
         .args(&plan.args)
         .current_dir(&plan.cwd)
         // Codex takes the prompt as an argument and warns when an idle stdin
-        // pipe is attached; only pipe stdin when the plan actually writes to it.
-        .stdin(if plan.stdin.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
+        // pipe is attached; only pipe stdin for plans that write to it. ACP
+        // always needs the JSON-RPC pipe.
+        .stdin(
+            if plan.stdin.is_empty() && plan.protocol == LaunchProtocol::Headless {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            },
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(path) = child_path(&plan.program) {
@@ -715,6 +903,316 @@ pub fn terminate(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Outcome of the Agent configuration page's one-click setup.
+pub struct SetupOutcome {
+    pub info: HostAgentInfo,
+    pub steps: Vec<(bool, String)>,
+    pub ok: bool,
+}
+
+/// Verify a host engine end to end: binary, ACP entrypoint (installing the
+/// adapter first when the catalog knows how), the library MCP tool list, and a
+/// real ACP handshake that creates a session.
+pub fn setup(engine: AgentEngine, root: &Path, include_tools: bool) -> SetupOutcome {
+    let mut steps = Vec::new();
+    let mut info = detect(engine, true);
+    if !info.available()
+        && let Some(template) = engine.acp_template()
+        && let Some(command) = template.install_command
+        && (info.path.is_some() || template.command == template.detect)
+    {
+        steps.push((
+            true,
+            tr!(
+                format!("正在安装缺失的 ACP 组件：{command}"),
+                format!("Installing the missing ACP component: {command}")
+            ),
+        ));
+        match run_install(command, Duration::from_secs(300)) {
+            Ok(tail) => {
+                steps.push((
+                    true,
+                    tr!(
+                        format!("安装命令已执行：{tail}"),
+                        format!("Install command finished: {tail}")
+                    ),
+                ));
+                info = detect(engine, true);
+            }
+            Err(error) => steps.push((false, error)),
+        }
+    }
+    if !info.available() {
+        steps.push((
+            false,
+            info.error
+                .clone()
+                .unwrap_or_else(|| tr!("Agent 不可用", "Agent unavailable").to_string()),
+        ));
+        return SetupOutcome {
+            info,
+            steps,
+            ok: false,
+        };
+    }
+    steps.push((
+        true,
+        match info.version.as_deref() {
+            Some(version) if !version.is_empty() => tr!(
+                format!("已检测到 {} v{version}", info.label()),
+                format!("Detected {} v{version}", info.label())
+            ),
+            _ => tr!(
+                format!("已检测到 {}", info.label()),
+                format!("Detected {}", info.label())
+            ),
+        },
+    ));
+    if let Some(path) = &info.path {
+        steps.push((
+            true,
+            tr!(
+                format!("主程序：{}", path.display()),
+                format!("Host binary: {}", path.display())
+            ),
+        ));
+    }
+    if let Some(path) = &info.acp_path {
+        steps.push((
+            true,
+            tr!(
+                format!("ACP 入口：{}", path.display()),
+                format!("ACP entrypoint: {}", path.display())
+            ),
+        ));
+    }
+    if include_tools {
+        match mcp_server::self_check(root, PermissionMode::WorkspaceWrite) {
+            Ok(count) => steps.push((
+                true,
+                tr!(
+                    format!("文献库 MCP 工具 {count} 个可用"),
+                    format!("{count} library MCP tools available")
+                ),
+            )),
+            Err(error) => {
+                steps.push((
+                    false,
+                    tr!(
+                        format!("文献库工具自检失败：{error}"),
+                        format!("Library tool self-check failed: {error}")
+                    ),
+                ));
+                return SetupOutcome {
+                    info,
+                    steps,
+                    ok: false,
+                };
+            }
+        }
+    } else {
+        steps.push((
+            true,
+            tr!(
+                "未启用文献库工具：主机 Agent 只使用自己的工具",
+                "Library tools are off; the host agent uses its own tools"
+            )
+            .to_string(),
+        ));
+    }
+    if engine.is_acp() {
+        let config_dir = crate::config::app_config_dir();
+        let plan = plan_turn(&TurnSpec {
+            info: &info,
+            library_root: root,
+            config_dir: &config_dir,
+            prompt: "",
+            system_prompt: "",
+            history: None,
+            session_id: None,
+            permission: PermissionMode::WorkspaceWrite,
+            include_library_tools: include_tools,
+        });
+        match plan {
+            Ok(plan) => match crate::agent::acp::probe(&plan, Duration::from_secs(45)) {
+                Ok(report) => steps.push((
+                    true,
+                    tr!(
+                        format!(
+                            "ACP 握手成功：{} v{}（协议 v{}，会话已创建，耗时 {} ms）",
+                            report.agent,
+                            report.version,
+                            report.protocol_version,
+                            report.elapsed_ms
+                        ),
+                        format!(
+                            "ACP handshake OK: {} v{} (protocol v{}, session created, {} ms)",
+                            report.agent,
+                            report.version,
+                            report.protocol_version,
+                            report.elapsed_ms
+                        )
+                    ),
+                )),
+                Err(error) => {
+                    steps.push((
+                        false,
+                        tr!(
+                            format!("ACP 握手失败：{error}"),
+                            format!("ACP handshake failed: {error}")
+                        ),
+                    ));
+                    return SetupOutcome {
+                        info,
+                        steps,
+                        ok: false,
+                    };
+                }
+            },
+            Err(error) => {
+                steps.push((false, error));
+                return SetupOutcome {
+                    info,
+                    steps,
+                    ok: false,
+                };
+            }
+        }
+    }
+    steps.push((
+        true,
+        tr!(
+            format!("已启用 {}", info.label()),
+            format!("{} is now the active agent", info.label())
+        ),
+    ));
+    SetupOutcome {
+        info,
+        steps,
+        ok: true,
+    }
+}
+
+/// Run a catalog install command through the user's shell with the same
+/// enriched PATH used for host launches, capturing the tail of its output.
+fn run_install(command: &str, timeout: Duration) -> Result<String, String> {
+    // A login shell loads the user's profile, which is where nvm/volta/pnpm
+    // put `npm`; a GUI app otherwise starts with launchd's minimal PATH.
+    let mut builder = if cfg!(windows) {
+        let mut builder = Command::new("cmd");
+        builder.args(["/C", command]);
+        builder
+    } else {
+        let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let mut builder = Command::new(shell);
+        builder.args(["-lc", command]);
+        builder
+    };
+    builder
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = child_path(Path::new("")) {
+        builder.env("PATH", path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        builder.process_group(0);
+    }
+    hide_console(&mut builder);
+    let mut child = builder.spawn().map_err(|error| {
+        tr!(
+            format!("无法启动安装命令：{error}"),
+            format!("Could not start the install command: {error}")
+        )
+    })?;
+    let output = std::sync::Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(spawn_output_reader(stdout, output.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(spawn_output_reader(stderr, output.clone()));
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                terminate(&mut child);
+                return Err(tr!(
+                    format!("安装命令超时（{} 秒）", timeout.as_secs()),
+                    format!("The install command timed out after {}s", timeout.as_secs())
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => {
+                terminate(&mut child);
+                return Err(format!("安装命令失败：{error}"));
+            }
+        }
+    };
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let text = output
+        .lock()
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(600)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if !status.success() {
+        return Err(tr!(
+            format!("安装命令退出码 {}：{tail}", status.code().unwrap_or(-1)),
+            format!(
+                "The install command exited with {}: {tail}",
+                status.code().unwrap_or(-1)
+            )
+        ));
+    }
+    Ok(if tail.is_empty() {
+        tr!("无输出", "no output").to_string()
+    } else {
+        tail
+    })
+}
+
+fn spawn_output_reader(
+    mut pipe: impl Read + Send + 'static,
+    output: std::sync::Arc<Mutex<String>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if let Ok(mut text) = output.lock() {
+                        text.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                        if text.len() > 16_000 {
+                            // Trim at a char boundary: install output can be
+                            // localized and must not panic on a split glyph.
+                            let mut keep = text.len() - 16_000;
+                            while !text.is_char_boundary(keep) {
+                                keep += 1;
+                            }
+                            text.drain(..keep);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +1221,7 @@ mod tests {
         HostAgentInfo {
             engine,
             path: Some(PathBuf::from("/bin/echo")),
+            acp_path: Some(PathBuf::from("/bin/echo")),
             version: Some("1.2.3".into()),
             error: None,
         }
@@ -755,6 +1254,7 @@ mod tests {
             config_dir: dir.path(),
             prompt: "总结这篇论文",
             system_prompt: "你是文献助手",
+            history: None,
             session_id: Some("11111111-2222-3333-4444-555555555555"),
             permission: PermissionMode::WorkspaceWrite,
             include_library_tools: true,
@@ -782,6 +1282,7 @@ mod tests {
                 config_dir: dir.path(),
                 prompt: "hi",
                 system_prompt: "",
+                history: None,
                 session_id: None,
                 permission: PermissionMode::ReadOnly,
                 include_library_tools: false,
@@ -801,6 +1302,7 @@ mod tests {
             config_dir: dir.path(),
             prompt: "hi",
             system_prompt: "",
+            history: None,
             session_id: None,
             permission: PermissionMode::ReadOnly,
             include_library_tools: true,
@@ -833,6 +1335,7 @@ mod tests {
             config_dir: dir.path(),
             prompt: "again",
             system_prompt: "",
+            history: None,
             session_id: Some("01a2b238-c130-7ec0-8477-5074af1dbfc7"),
             permission: PermissionMode::WorkspaceWrite,
             include_library_tools: true,
@@ -865,6 +1368,7 @@ mod tests {
             config_dir: dir.path(),
             prompt: "hi",
             system_prompt: "",
+            history: None,
             session_id: None,
             permission: PermissionMode::ReadOnly,
             include_library_tools: false,
@@ -887,6 +1391,7 @@ mod tests {
             config_dir: dir.path(),
             prompt: "hi",
             system_prompt: "",
+            history: None,
             session_id: None,
             permission: PermissionMode::WorkspaceWrite,
             include_library_tools: true,
@@ -901,6 +1406,7 @@ mod tests {
             config_dir: dir.path(),
             prompt: "hi",
             system_prompt: "",
+            history: None,
             session_id: None,
             permission: PermissionMode::FullAccess,
             include_library_tools: false,
@@ -911,5 +1417,81 @@ mod tests {
                 .contains(&"--dangerously-skip-permissions".to_string())
         );
         assert!(!full.args.contains(&"--disallowedTools".to_string()));
+    }
+
+    #[test]
+    fn acp_plan_launches_the_catalog_entrypoint_with_session_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = AgentEngine::from_key("qodercli");
+        let info = HostAgentInfo {
+            engine,
+            path: Some(PathBuf::from("/opt/qodercli")),
+            acp_path: Some(PathBuf::from("/opt/qodercli")),
+            version: Some("0.9.1".into()),
+            error: None,
+        };
+        let plan = plan_turn(&TurnSpec {
+            info: &info,
+            library_root: dir.path(),
+            config_dir: dir.path(),
+            prompt: "总结",
+            system_prompt: "系统提示",
+            history: Some("用户：之前的问题"),
+            session_id: Some("session-1"),
+            permission: PermissionMode::WorkspaceWrite,
+            include_library_tools: true,
+        })
+        .unwrap();
+        assert_eq!(plan.protocol, LaunchProtocol::Acp);
+        assert_eq!(plan.program, PathBuf::from("/opt/qodercli"));
+        assert_eq!(plan.args, vec!["--acp".to_string()]);
+        assert!(plan.stdin.is_empty());
+        assert_eq!(plan.prompt, "总结");
+        assert_eq!(plan.system_prompt, "系统提示");
+        assert_eq!(plan.history.as_deref(), Some("用户：之前的问题"));
+        assert_eq!(plan.session_id.as_deref(), Some("session-1"));
+        let mcp = plan.mcp.expect("mcp");
+        let server = mcp.acp_server();
+        assert_eq!(server["name"], "openliterature");
+        assert_eq!(server["args"][0], "--mcp-serve");
+        assert_eq!(server["args"][2], dir.path().display().to_string());
+        assert_eq!(server["env"][0]["name"], "OPENLITERATURE_CONFIG_DIR");
+
+        let without = plan_turn(&TurnSpec {
+            info: &info,
+            library_root: dir.path(),
+            config_dir: dir.path(),
+            prompt: "hi",
+            system_prompt: "",
+            history: None,
+            session_id: None,
+            permission: PermissionMode::ReadOnly,
+            include_library_tools: false,
+        })
+        .unwrap();
+        assert!(without.mcp.is_none());
+    }
+
+    #[test]
+    fn acp_detection_separates_host_cli_from_adapter() {
+        assert_eq!(
+            version_token("claude-agent-acp 0.3.1"),
+            Some("0.3.1".into())
+        );
+        assert_eq!(version_token("opencode v1.2.3"), Some("1.2.3".into()));
+        assert_eq!(version_token("codex-cli 0.44.0"), Some("0.44.0".into()));
+        assert_eq!(version_token("no version here"), None);
+
+        let engine = AgentEngine::from_key("claude-acp");
+        let info = HostAgentInfo {
+            engine,
+            path: Some(PathBuf::from("/bin/claude")),
+            acp_path: None,
+            version: Some("2.0.1".into()),
+            error: Some("missing adapter".into()),
+        };
+        assert!(!info.available());
+        assert!(info.needs_adapter());
+        assert_eq!(info.program(), None);
     }
 }
