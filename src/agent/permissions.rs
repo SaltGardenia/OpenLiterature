@@ -162,6 +162,14 @@ impl PermissionMode {
         }
     }
 
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "read" => Self::ReadOnly,
+            "danger-full-access" | "full" | "full-access" => Self::FullAccess,
+            _ => Self::WorkspaceWrite,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadOnly => tr!("只读", "Read Only"),
