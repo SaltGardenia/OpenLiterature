@@ -1851,6 +1851,11 @@ struct OpenLiterature {
     selected: Option<i64>,
     show_sidebar: bool,
     show_details: bool,
+    /// Both sidebars were auto-hidden because the split reading page needs the
+    /// width. The pre-reading state is restored as soon as the active tab is
+    /// not a reading page; manual toggles while reading stay untouched.
+    sidebars_hidden_for_reading: bool,
+    reading_sidebar_restore: Option<(bool, bool)>,
     sidebar_width: f32,
     agent_width: f32,
     panel_resize: Option<PanelResize>,
@@ -2265,6 +2270,25 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
+/// Visibility change required when the active page enters or leaves the split
+/// reading page. Manual toggles while a reading page is already active are not
+/// overridden (`None`), so expanding a sidebar by hand stays expanded until the
+/// user navigates away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingSidebarSync {
+    None,
+    Hide,
+    Restore,
+}
+
+fn reading_sidebar_sync(reading: bool, hidden_for_reading: bool) -> ReadingSidebarSync {
+    match (reading, hidden_for_reading) {
+        (true, false) => ReadingSidebarSync::Hide,
+        (false, true) => ReadingSidebarSync::Restore,
+        _ => ReadingSidebarSync::None,
+    }
+}
+
 impl OpenLiterature {
     fn new(
         loaded: Option<data::LoadedLibrary>,
@@ -2613,6 +2637,8 @@ impl OpenLiterature {
             selected,
             show_sidebar: true,
             show_details: true,
+            sidebars_hidden_for_reading: false,
+            reading_sidebar_restore: None,
             sidebar_width: f32::from(theme::SIDEBAR_W),
             agent_width: 400.0,
             panel_resize: None,
@@ -4315,8 +4341,7 @@ impl OpenLiterature {
             )
         }) {
             self.active_tab = Some(tab.id);
-            self.show_sidebar = false;
-            self.show_details = false;
+            self.sync_sidebars_with_active_tab();
             self.search_menu_open = false;
             cx.notify();
             return;
@@ -4384,6 +4409,40 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Whether the active tab is the split reading page.
+    fn active_tab_is_reading(&self) -> bool {
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .is_some_and(|tab| matches!(tab.kind, PageKind::Reading { .. }))
+    }
+
+    /// Keep sidebar visibility in sync with the active page kind. The reading
+    /// page auto-hides both sidebars and remembers the state the user had;
+    /// every other page restores it. Because this keys off the active tab, any
+    /// way of leaving the reading page (tab click, close, keyboard) brings the
+    /// sidebars back, not just closing the last reading tab.
+    fn sync_sidebars_with_active_tab(&mut self) {
+        match reading_sidebar_sync(
+            self.active_tab_is_reading(),
+            self.sidebars_hidden_for_reading,
+        ) {
+            ReadingSidebarSync::Hide => {
+                self.reading_sidebar_restore = Some((self.show_sidebar, self.show_details));
+                self.show_sidebar = false;
+                self.show_details = false;
+                self.sidebars_hidden_for_reading = true;
+            }
+            ReadingSidebarSync::Restore => {
+                let (sidebar, details) =
+                    self.reading_sidebar_restore.take().unwrap_or((true, true));
+                self.show_sidebar = sidebar;
+                self.show_details = details;
+                self.sidebars_hidden_for_reading = false;
+            }
+            ReadingSidebarSync::None => {}
+        }
+    }
+
     /// Open the split reading page: the PDF on the left and the item's
     /// Markdown note on the right. Both sidebars step aside so the panes get
     /// the full width; the usual toggles bring them back.
@@ -4412,8 +4471,6 @@ impl OpenLiterature {
             .clone()
             .or_else(|| item.notes.iter().find_map(|note| note.path.clone()))
             .unwrap_or_else(|| item.folder.join("notes.md"));
-        self.show_sidebar = false;
-        self.show_details = false;
         // A PDF tab and the reading page must not hold two separate PDF states:
         // annotating in one would overwrite the other's stale copy. Move the
         // open reader into the split page instead.
@@ -4443,6 +4500,7 @@ impl OpenLiterature {
                 }
         }) {
             self.active_tab = Some(tab.id);
+            self.sync_sidebars_with_active_tab();
             self.search_menu_open = false;
             cx.notify();
             return;
@@ -4510,6 +4568,7 @@ impl OpenLiterature {
             }),
         });
         self.active_tab = Some(id);
+        self.sync_sidebars_with_active_tab();
         self.search_menu_open = false;
         cx.notify();
     }
@@ -4613,7 +4672,6 @@ impl OpenLiterature {
             self.shortcut_capture = None;
         }
         self.browser_titles.remove(&id);
-        let closed_reading = matches!(&tab.content, Some(TabContent::Reading { .. }));
         match tab.content {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
@@ -4635,18 +4693,6 @@ impl OpenLiterature {
             | Some(TabContent::Office { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
-        }
-        // Entering the split page hid both sidebars for width. Once the last
-        // reading tab is gone the user is back in the normal library layout, so
-        // restore the sidebars they were using before.
-        if closed_reading
-            && !self
-                .tabs
-                .iter()
-                .any(|tab| matches!(&tab.content, Some(TabContent::Reading { .. })))
-        {
-            self.show_sidebar = true;
-            self.show_details = true;
         }
         if self.tab_menu.as_ref().is_some_and(|menu| menu.tab_id == id) {
             self.tab_menu = None;
@@ -4672,6 +4718,7 @@ impl OpenLiterature {
                 self.select_tree_item(item_id, cx);
             }
         }
+        self.sync_sidebars_with_active_tab();
         cx.notify();
     }
 
@@ -10529,6 +10576,10 @@ impl Render for OpenLiterature {
         if page_changed {
             cx.notify();
         }
+        // Any tab activation path (open_* helpers, tab clicks, closing tabs)
+        // funnels through the active tab, so syncing here keeps the sidebars
+        // collapsed only while the reading page is visible.
+        self.sync_sidebars_with_active_tab();
         let mut body = div()
             .relative()
             .flex()
@@ -22361,5 +22412,20 @@ mod shortcut_tests {
         let plain = ShortcutCombo::from_config("f", os).unwrap();
         assert!(!plain.modified());
         assert!(!plain.has_command_modifier());
+    }
+
+    #[test]
+    fn sidebars_only_collapse_while_a_reading_page_is_active() {
+        use ReadingSidebarSync::{Hide, None, Restore};
+        // Entering the reading page hides both sidebars once and remembers the
+        // previous state.
+        assert_eq!(reading_sidebar_sync(true, false), Hide);
+        // Staying on reading pages (or manually re-opening a sidebar) does not
+        // fight the user.
+        assert_eq!(reading_sidebar_sync(true, true), None);
+        // Switching to any other page restores the sidebars.
+        assert_eq!(reading_sidebar_sync(false, true), Restore);
+        // Normal pages with visible sidebars need no change.
+        assert_eq!(reading_sidebar_sync(false, false), None);
     }
 }
