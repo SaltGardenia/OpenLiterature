@@ -12,6 +12,7 @@ mod config;
 mod data;
 mod i18n;
 mod net;
+mod office;
 mod pdf;
 mod pdf_full_translate;
 mod pdf_ocr;
