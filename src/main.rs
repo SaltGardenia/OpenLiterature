@@ -13,6 +13,7 @@ mod data;
 mod i18n;
 mod net;
 mod office;
+mod online_sources;
 mod pdf;
 mod pdf_full_translate;
 mod pdf_ocr;
