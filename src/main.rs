@@ -6,6 +6,7 @@
 mod agent;
 mod app;
 mod assets;
+mod bookmarks;
 mod coco_translate;
 mod config;
 mod data;
