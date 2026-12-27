@@ -11,7 +11,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -19,7 +19,7 @@ const SECTION_LABEL = {
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -95,10 +95,10 @@ export default function HomePage() {
         <div className="app-home-head" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <img src={iconPng} alt="" width="52" height="52" style={{ width: 52, height: 52, borderRadius: 12 }} />
           <div>
-            <h2 style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}>
+            <h2 style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 26.4, fontWeight: 600, lineHeight: 1.2 }}>
               OpenLiterature
             </h2>
-            <p style={{ ...MONO, margin: '2px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 10.5 }}>
+            <p style={{ ...MONO, margin: '2px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 13.7 }}>
               {t('本地优先的文献工作区', 'A local-first literature workspace')}
             </p>
           </div>
@@ -111,13 +111,13 @@ export default function HomePage() {
             [stats.withPdf, t('含 PDF', 'PDFS')],
           ].map(([value, label]) => (
             <div key={label} style={{ display: 'flex', alignItems: 'baseline', gap: 7 }}>
-              <b style={{ color: 'var(--text-strong, #141418)', fontSize: 20, fontWeight: 600 }}>{formatCount(value)}</b>
-              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>{label}</span>
+              <b style={{ color: 'var(--text-strong, #141418)', fontSize: 24, fontWeight: 600 }}>{formatCount(value)}</b>
+              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>{label}</span>
             </div>
           ))}
         </div>
 
-        <p style={{ ...MONO, margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 9.5 }}>{state.settings.libraryPath}</p>
+        <p style={{ ...MONO, margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 12.4 }}>{state.settings.libraryPath}</p>
 
         <div className="app-home-actions" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           {actions.map((action) => (
@@ -156,8 +156,8 @@ export default function HomePage() {
                 <Icon name={action.icon} size={14} />
               </span>
               <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11.5, fontWeight: 600 }}>{action.title}</strong>
-                <em style={{ color: 'var(--muted, #6e6e78)', fontSize: 9.5, fontStyle: 'normal' }}>{action.detail}</em>
+                <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 15, fontWeight: 600 }}>{action.title}</strong>
+                <em style={{ color: 'var(--muted, #6e6e78)', fontSize: 12.4, fontStyle: 'normal' }}>{action.detail}</em>
               </span>
             </button>
           ))}
@@ -192,14 +192,14 @@ export default function HomePage() {
                     minWidth: 0,
                     overflow: 'hidden',
                     color: 'var(--text, #33333a)',
-                    fontSize: 11,
+                    fontSize: 14.3,
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                   }}
                 >
                   {item.title}
                 </span>
-                <em style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5, fontStyle: 'normal' }}>{item.year || '—'}</em>
+                <em style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 11.1, fontStyle: 'normal' }}>{item.year || '—'}</em>
               </button>
             ))}
           </div>
@@ -282,13 +282,13 @@ export function StartPage() {
               GETTING STARTED
             </span>
             <h1 style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 20, fontWeight: 600 }}>{t('开始', 'Start')}</h1>
-            <p style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 11 }}>
+            <p style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 14.3 }}>
               {t('先选择书库的存储路径，确认后即可开始使用。', 'Choose where your library lives, then confirm to start.')}
             </p>
           </div>
         </div>
 
-        <p style={{ margin: 0, color: 'var(--text, #33333a)', fontSize: 10.5, lineHeight: 1.7 }}>
+        <p style={{ margin: 0, color: 'var(--text, #33333a)', fontSize: 13.7, lineHeight: 1.7 }}>
           {t(
             '每篇文献对应一个独立文件夹，包含论文 PDF、Obsidian 风格的 notes.md 和 images/ 附件目录。书库数据库与全部资料都在你选择的路径下。',
             'Each paper gets its own folder with the PDF, an Obsidian-friendly notes.md and an images/ attachment directory. The index and all files stay under the path you choose.',
@@ -308,7 +308,7 @@ export function StartPage() {
               onKeyDown={(event) => {
                 if (event.key === 'Enter') confirm()
               }}
-              style={{ flex: 1, minWidth: 0, height: 30, padding: 0, border: 0, background: 'transparent', color: 'var(--text, #33333a)', fontFamily: '"Lilex", ui-monospace, monospace', fontSize: 10.5, outline: 'none' }}
+              style={{ flex: 1, minWidth: 0, height: 30, padding: 0, border: 0, background: 'transparent', color: 'var(--text, #33333a)', fontFamily: '"Lilex", ui-monospace, monospace', fontSize: 13.7, outline: 'none' }}
               aria-label={t('书库路径', 'Library path')}
             />
           </div>
@@ -329,7 +329,7 @@ export function StartPage() {
               borderRadius: 6,
               background: 'color-mix(in srgb, var(--red, #c44545) 7%, transparent)',
               color: 'var(--red, #c44545)',
-              fontSize: 10,
+              fontSize: 13,
             }}
           >
             <Icon name="info" size={12} />
@@ -342,14 +342,14 @@ export function StartPage() {
             <Icon name="check" size={12} />
             {t('使用这个文件夹', 'Use this folder')}
           </button>
-          <span style={{ ...HINT, fontSize: 8.5 }}>
+          <span style={{ ...HINT, fontSize: 11.1 }}>
             {t('输入相对路径可查看错误提示；确认后会关闭开始页。', 'Relative paths show an error; confirming closes the start page.')}
           </span>
         </div>
 
         <div style={{ borderTop: '1px solid var(--border-soft, #e9e9ef)', paddingTop: 10 }}>
           <span style={{ ...SECTION_LABEL, display: 'block', marginBottom: 4 }}>{t('文件夹结构', 'FOLDER LAYOUT')}</span>
-          <code style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.8 }}>
+          <code style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.8 }}>
             library.json · items/&lt;key&gt;/paper.pdf · notes.md · images/ · templates/ · prompts/
           </code>
         </div>

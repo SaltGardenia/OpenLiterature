@@ -14,7 +14,7 @@ const CARD = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: 'var(--mono, ui-monospace, monospace)',
-  fontSize: 8.5,
+  fontSize: 11.1,
   letterSpacing: '0.08em',
   textTransform: 'uppercase',
 }
@@ -22,7 +22,7 @@ const SECTION_LABEL = {
 const CARD_TITLE = {
   margin: 0,
   color: 'var(--text, #3a3a41)',
-  fontSize: 12,
+  fontSize: 15.6,
   fontWeight: 600,
 }
 
@@ -56,12 +56,12 @@ function initials(name) {
 function ChartTitle({ children, badge, hint }) {
   return (
     <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 12 }}>
-      <span style={{ ...CARD_TITLE, fontSize: 12.5 }}>{children}</span>
+      <span style={{ ...CARD_TITLE, fontSize: 16.3 }}>{children}</span>
       {badge !== undefined && badge !== null && (
-        <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>{badge}</span>
+        <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>{badge}</span>
       )}
       {hint && (
-        <span style={{ marginLeft: 'auto', color: 'var(--muted, #6e6e78)', fontSize: 9 }}>{hint}</span>
+        <span style={{ marginLeft: 'auto', color: 'var(--muted, #6e6e78)', fontSize: 11.7 }}>{hint}</span>
       )}
     </div>
   )
@@ -342,13 +342,13 @@ export default function StatsPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text, #3a3a41)', fontSize: 26, lineHeight: 1.2, fontWeight: 600 }}>
             {t('文献库统计', 'Library analytics')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 680, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 680, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '从资产覆盖、阅读状态、年度产出、主题结构到笔记深度与双链关系，快速判断本地书库的研究密度与缺口。',
               'Asset coverage, reading state, yearly output, topic structure, note depth and backlinks — a compact health check for the local library.',
             )}
           </p>
-          <div style={{ ...MONO, display: 'flex', flexWrap: 'wrap', gap: 12, color: 'var(--faint, #9b9ba5)', fontSize: 8.5, marginTop: 2 }}>
+          <div style={{ ...MONO, display: 'flex', flexWrap: 'wrap', gap: 12, color: 'var(--faint, #9b9ba5)', fontSize: 11.1, marginTop: 2 }}>
             <span>{formatCount(view.total)} {t('篇文献', 'papers')}</span>
             <span>{formatCount(view.links)} {t('条双链', 'links')}</span>
             <span>{formatCount(view.noteChars)} {t('字笔记', 'note chars')}</span>
@@ -376,10 +376,10 @@ export default function StatsPage() {
           </svg>
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 3 }}>
             <span style={{ ...SECTION_LABEL }}>{t('资料完整度', 'LIBRARY SCORE')}</span>
-            <span style={{ color: 'var(--text, #3a3a41)', fontSize: 12.5, fontWeight: 600 }}>
+            <span style={{ color: 'var(--text, #3a3a41)', fontSize: 16.3, fontWeight: 600 }}>
               {t('评分', 'Score')} {view.score} / 100
             </span>
-            <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 9.5 }}>
+            <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 12.4 }}>
               · {formatCount(view.total)} {t('篇样本', 'papers sampled')}
             </span>
           </div>
@@ -417,16 +417,16 @@ export default function StatsPage() {
                   border: `1px solid ${active ? 'var(--accent, #2f6fdd)' : 'var(--border, #dcdce2)'}`,
                   background: active ? 'var(--accent, #2f6fdd)' : 'var(--panel, #ffffff)',
                   color: active ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                  fontSize: 9.5,
+                  fontSize: 12.4,
                   cursor: 'pointer',
                 }}
               >
                 {t(entry.zh, entry.en)}
-                <span style={{ ...MONO, fontSize: 8, opacity: 0.7 }}>{count}</span>
+                <span style={{ ...MONO, fontSize: 10.4, opacity: 0.7 }}>{count}</span>
               </button>
             )
           })}
-          <span style={{ marginLeft: 'auto', ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+          <span style={{ marginLeft: 'auto', ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
             {t('按当前范围实时重算', 'Recomputed for this scope')}
           </span>
         </div>
@@ -447,7 +447,7 @@ export default function StatsPage() {
                   {kpi.value}
                 </strong>
               </div>
-              <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.4 }}>{kpi.sub}</span>
+              <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.4 }}>{kpi.sub}</span>
             </div>
           ))}
         </div>
@@ -462,11 +462,11 @@ export default function StatsPage() {
                 const value = percent(row.value, view.total)
                 return (
                   <div key={row.id} style={{ display: 'grid', gridTemplateColumns: '86px minmax(0, 1fr) 44px', alignItems: 'center', gap: 8 }}>
-                    <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 9.5 }}>{row.label}</span>
+                    <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 12.4 }}>{row.label}</span>
                     <span style={{ height: 6, borderRadius: 999, background: 'var(--bg, #f7f7f9)', overflow: 'hidden' }}>
                       <span style={{ display: 'block', width: `${value}%`, height: '100%', borderRadius: 999, background: 'var(--accent, #2f6fdd)', opacity: row.opacity }} />
                     </span>
-                    <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5, textAlign: 'right' }}>
+                    <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 11.1, textAlign: 'right' }}>
                       {formatCount(row.value)} · {value}%
                     </span>
                   </div>
@@ -505,15 +505,15 @@ export default function StatsPage() {
                     borderRadius: 4,
                     background: 'transparent',
                     color: 'var(--text, #3a3a41)',
-                    fontSize: 9.5,
+                    fontSize: 12.4,
                     textAlign: 'left',
                     cursor: 'pointer',
                   }}
                 >
                   <i style={{ width: 7, height: 7, borderRadius: 999, background: row.color, flex: '0 0 auto' }} />
                   <span style={{ flex: 1 }}>{row.label}</span>
-                  <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{row.count}</span>
-                  <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8, width: 30, textAlign: 'right' }}>{row.share}%</span>
+                  <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{row.count}</span>
+                  <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 10.4, width: 30, textAlign: 'right' }}>{row.share}%</span>
                 </button>
               ))}
             </div>
@@ -607,7 +607,7 @@ export default function StatsPage() {
                 </circle>
               ))}
             </svg>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 6, color: 'var(--faint, #9b9ba5)', fontSize: 8, ...MONO }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 6, color: 'var(--faint, #9b9ba5)', fontSize: 10.4, ...MONO }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 <i style={{ width: 8, height: 8, borderRadius: 2, background: 'var(--accent, #2f6fdd)', display: 'inline-block' }} />
                 {t('当年新增', 'Added that year')}
@@ -624,7 +624,7 @@ export default function StatsPage() {
               {t('主题标签分布', 'Topic tags')}
             </ChartTitle>
             {tagRows.length === 0 ? (
-              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>{t('还没有标签。', 'No tags yet.')}</p>
+              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>{t('还没有标签。', 'No tags yet.')}</p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                 {tagRows.map((row) => (
@@ -649,11 +649,11 @@ export default function StatsPage() {
                     <span style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
                       <span style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: `${(row.count / Math.max(1, tagRows[0].count)) * 100}%`, background: `${row.color}14`, borderRadius: 4 }} />
                       <i style={{ width: 7, height: 7, borderRadius: 2, background: row.color, position: 'relative', flex: '0 0 auto' }} />
-                      <span style={{ position: 'relative', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text, #3a3a41)', fontSize: 10 }}>
+                      <span style={{ position: 'relative', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text, #3a3a41)', fontSize: 13 }}>
                         {row.tag}
                       </span>
                     </span>
-                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8.5, textAlign: 'right' }}>{row.count}</span>
+                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.1, textAlign: 'right' }}>{row.count}</span>
                   </button>
                 ))}
               </div>
@@ -666,7 +666,7 @@ export default function StatsPage() {
             {t('标签 × 年份矩阵', 'Tag by year matrix')}
           </ChartTitle>
           {heatmap.rows.length === 0 || heatmap.years.length === 0 ? (
-            <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>{t('暂无足够数据绘制矩阵。', 'Not enough data for the matrix.')}</p>
+            <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>{t('暂无足够数据绘制矩阵。', 'Not enough data for the matrix.')}</p>
           ) : (
             <>
               <div style={{ overflowX: 'auto' }}>
@@ -731,7 +731,7 @@ export default function StatsPage() {
                   })}
                 </svg>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, marginTop: 6, color: 'var(--faint, #9b9ba5)', fontSize: 7.5, ...MONO }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, marginTop: 6, color: 'var(--faint, #9b9ba5)', fontSize: 9.8, ...MONO }}>
                 <span>{t('低', 'LOW')}</span>
                 {[0.14, 0.32, 0.5, 0.68, 0.86].map((opacity) => (
                   <i key={opacity} style={{ width: 12, height: 8, borderRadius: 2, background: 'var(--accent, #2f6fdd)', opacity }} />
@@ -748,7 +748,7 @@ export default function StatsPage() {
               {t('笔记深度 × 双链连接', 'Note depth × connections')}
             </ChartTitle>
             {scatter.points.length === 0 ? (
-              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>{t('当前范围没有条目。', 'No papers in this scope.')}</p>
+              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>{t('当前范围没有条目。', 'No papers in this scope.')}</p>
             ) : (
               <svg
                 viewBox={`0 0 ${scatter.W} ${scatter.H}`}
@@ -862,7 +862,7 @@ export default function StatsPage() {
                 const meta = statusMeta(key)
                 const count = scopedItems.filter((item) => item.status === key).length
                 return (
-                  <span key={key} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+                  <span key={key} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                     <i style={{ width: 6, height: 6, borderRadius: 999, background: meta.color, opacity: count ? 1 : 0.25 }} />
                     {t(meta.zh, meta.en)} {count}
                   </span>
@@ -876,7 +876,7 @@ export default function StatsPage() {
               {t('高频作者', 'Frequent authors')}
             </ChartTitle>
             {authorRows.length === 0 ? (
-              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>{t('还没有作者信息。', 'No author data yet.')}</p>
+              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>{t('还没有作者信息。', 'No author data yet.')}</p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 {authorRows.map((row) => (
@@ -909,19 +909,19 @@ export default function StatsPage() {
                         background: 'var(--bg, #f7f7f9)',
                         border: '1px solid var(--border, #dcdce2)',
                         color: 'var(--muted, #6e6e78)',
-                        fontSize: 7,
+                        fontSize: 9.1,
                         flex: '0 0 auto',
                       }}
                     >
                       {initials(row.name)}
                     </span>
-                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text, #3a3a41)', fontSize: 9.5 }}>
+                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text, #3a3a41)', fontSize: 12.4 }}>
                       {row.name}
                     </span>
                     <span style={{ width: 54, height: 4, borderRadius: 999, background: 'var(--bg, #f7f7f9)', overflow: 'hidden', flex: '0 0 auto' }}>
                       <span style={{ display: 'block', width: `${(row.count / Math.max(1, authorRows[0].count)) * 100}%`, height: '100%', background: 'var(--accent, #2f6fdd)', opacity: 0.62 }} />
                     </span>
-                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8, width: 22, textAlign: 'right' }}>{row.count}</span>
+                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 10.4, width: 22, textAlign: 'right' }}>{row.count}</span>
                   </button>
                 ))}
               </div>
@@ -934,7 +934,7 @@ export default function StatsPage() {
             {t('高投入文献', 'Most-invested papers')}
           </ChartTitle>
           {invested.length === 0 ? (
-            <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>{t('当前范围没有条目。', 'No papers in this scope.')}</p>
+            <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>{t('当前范围没有条目。', 'No papers in this scope.')}</p>
           ) : (
             <div>
               <div
@@ -945,7 +945,7 @@ export default function StatsPage() {
                   gap: 8,
                   padding: '4px 6px',
                   color: 'var(--faint, #9b9ba5)',
-                  fontSize: 7.5,
+                  fontSize: 9.8,
                   borderBottom: '1px solid var(--border, #dcdce2)',
                 }}
               >
@@ -979,20 +979,20 @@ export default function StatsPage() {
                       cursor: 'pointer',
                     }}
                   >
-                    <span style={{ ...MONO, color: index === 0 ? 'var(--accent, #2f6fdd)' : 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
+                    <span style={{ ...MONO, color: index === 0 ? 'var(--accent, #2f6fdd)' : 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>
                       {String(index + 1).padStart(2, '0')}
                     </span>
                     <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
                       <i style={{ width: 6, height: 6, borderRadius: 999, background: meta.color, flex: '0 0 auto' }} />
                       <i style={{ width: 4, height: 13, borderRadius: 1, background: typeColor(row.item.type), flex: '0 0 auto' }} />
-                      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 10 }}>
+                      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 }}>
                         {row.item.title}
                       </span>
-                      <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8, flex: '0 0 auto' }}>{row.item.year}</span>
+                      <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 10.4, flex: '0 0 auto' }}>{row.item.year}</span>
                     </span>
-                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8.5, textAlign: 'right' }}>{formatCount(row.chars)}</span>
-                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8.5, textAlign: 'right' }}>{row.links}</span>
-                    <span style={{ ...MONO, color: 'var(--text, #3a3a41)', fontSize: 8.5, textAlign: 'right' }}>{row.score}</span>
+                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.1, textAlign: 'right' }}>{formatCount(row.chars)}</span>
+                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.1, textAlign: 'right' }}>{row.links}</span>
+                    <span style={{ ...MONO, color: 'var(--text, #3a3a41)', fontSize: 11.1, textAlign: 'right' }}>{row.score}</span>
                     <span style={{ height: 5, borderRadius: 999, background: 'var(--bg, #f7f7f9)', overflow: 'hidden' }}>
                       <span style={{ display: 'block', width: `${(row.score / maxInvested) * 100}%`, height: '100%', background: 'var(--accent, #2f6fdd)', opacity: 0.72 }} />
                     </span>

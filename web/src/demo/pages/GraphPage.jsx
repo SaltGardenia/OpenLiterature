@@ -13,7 +13,7 @@ const CARD = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: 'var(--mono, ui-monospace, monospace)',
-  fontSize: 8.5,
+  fontSize: 11.1,
   letterSpacing: '0.08em',
   textTransform: 'uppercase',
 }
@@ -194,7 +194,7 @@ function layoutGraph(nodes, edges, forces) {
 function Toggle({ checked, onChange, label }) {
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-      <span style={{ flex: 1, color: 'var(--text, #3a3a41)', fontSize: 9.5 }}>{label}</span>
+      <span style={{ flex: 1, color: 'var(--text, #3a3a41)', fontSize: 12.4 }}>{label}</span>
       <button
         type="button"
         className={`app-graph-toggle ${checked ? 'on' : ''}`}
@@ -232,8 +232,8 @@ function Slider({ label, value, display, min, max, step, onChange }) {
   return (
     <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
       <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 9 }}>{label}</span>
-        <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{display}</span>
+        <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 11.7 }}>{label}</span>
+        <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{display}</span>
       </span>
       <input
         type="range"
@@ -388,7 +388,7 @@ export default function GraphPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text, #3a3a41)', fontSize: 26, lineHeight: 1.2, fontWeight: 600 }}>
             {t('双链关系图', 'Backlink graph')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 700, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 700, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '节点是文献，连线来自笔记与元数据中的双向链接。节点大小按连接数，颜色按阅读状态；点击节点打开条目。',
               'Nodes are papers, edges come from wikilinks and metadata. Size follows degree, colour follows reading state; click a node to open it.',
@@ -396,7 +396,7 @@ export default function GraphPage() {
           </p>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
-          <div style={{ ...MONO, display: 'flex', alignItems: 'center', gap: 10, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
+          <div style={{ ...MONO, display: 'flex', alignItems: 'center', gap: 10, color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>
             <span>{formatCount(layout.length)} {t('个节点', 'NODES')}</span>
             <span>·</span>
             <span>{formatCount(activeGraph.edges.length)} {t('组双链', 'PAIRS')}</span>
@@ -445,12 +445,12 @@ export default function GraphPage() {
                     border: `1px solid ${active ? 'var(--accent, #2f6fdd)' : 'var(--border, #dcdce2)'}`,
                     background: active ? 'var(--accent, #2f6fdd)' : 'var(--panel, #ffffff)',
                     color: active ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                    fontSize: 9.5,
+                    fontSize: 12.4,
                     cursor: 'pointer',
                   }}
                 >
                   {entry.label}
-                  <span style={{ ...MONO, fontSize: 8, opacity: 0.72 }}>{entry.count}</span>
+                  <span style={{ ...MONO, fontSize: 10.4, opacity: 0.72 }}>{entry.count}</span>
                 </button>
               )
             })}
@@ -463,7 +463,7 @@ export default function GraphPage() {
           <section className="app-card" style={{ ...CARD, padding: 12 }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, marginBottom: 8 }}>
               <span style={{ ...SECTION_LABEL }}>{t('中心节点', 'CENTERS')}</span>
-              <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+              <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                 {t('按连接数', 'BY DEGREE')}
               </span>
             </div>
@@ -489,19 +489,19 @@ export default function GraphPage() {
                       cursor: 'pointer',
                     }}
                   >
-                    <span style={{ ...MONO, width: 16, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+                    <span style={{ ...MONO, width: 16, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                       {String(index + 1).padStart(2, '0')}
                     </span>
                     <i style={{ width: 7, height: 7, borderRadius: 999, background: meta.color, flex: '0 0 auto' }} />
-                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 9.5 }}>
+                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.4 }}>
                       {node.title}
                     </span>
-                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8, flex: '0 0 auto' }}>{node.degree}</span>
+                    <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 10.4, flex: '0 0 auto' }}>{node.degree}</span>
                   </button>
                 )
               })}
               {centers.length === 0 && (
-                <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 9.5 }}>{t('当前筛选没有节点。', 'No nodes in this filter.')}</p>
+                <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 12.4 }}>{t('当前筛选没有节点。', 'No nodes in this filter.')}</p>
               )}
             </div>
           </section>
@@ -509,17 +509,17 @@ export default function GraphPage() {
           <section className="app-card" style={{ ...CARD, padding: 12, flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, marginBottom: 8 }}>
               <span style={{ ...SECTION_LABEL }}>{t('连接明细', 'CONNECTIONS')}</span>
-              <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+              <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                 {focusConnections.length}
               </span>
             </div>
             {focusNode ? (
               <>
                 <div style={{ padding: '7px 8px', borderRadius: 6, background: 'var(--bg, #f7f7f9)', marginBottom: 8 }}>
-                  <div style={{ color: 'var(--text, #3a3a41)', fontSize: 10.5, fontWeight: 600, lineHeight: 1.45 }}>
+                  <div style={{ color: 'var(--text, #3a3a41)', fontSize: 13.7, fontWeight: 600, lineHeight: 1.45 }}>
                     {focusNode.title}
                   </div>
-                  <div style={{ ...MONO, display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+                  <div style={{ ...MONO, display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                     <span>{focusNode.year || '—'}</span>
                     <span>·</span>
                     <span>{focusNode.degree} {t('条连接', 'links')}</span>
@@ -547,25 +547,25 @@ export default function GraphPage() {
                         cursor: 'pointer',
                       }}
                     >
-                      <span style={{ ...MONO, width: 12, color: entry.outgoing ? 'var(--accent, #2f6fdd)' : 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+                      <span style={{ ...MONO, width: 12, color: entry.outgoing ? 'var(--accent, #2f6fdd)' : 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                         {entry.outgoing ? '→' : '←'}
                       </span>
                       <i style={{ width: 5, height: 5, borderRadius: 999, background: statusMeta(entry.node.status).color, flex: '0 0 auto' }} />
-                      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 9 }}>
+                      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11.7 }}>
                         {entry.node.title}
                       </span>
-                      <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>{entry.node.degree}</span>
+                      <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>{entry.node.degree}</span>
                     </button>
                   ))}
                   {focusConnections.length === 0 && (
-                    <p style={{ margin: '4px 2px 0', color: 'var(--faint, #9b9ba5)', fontSize: 9 }}>
+                    <p style={{ margin: '4px 2px 0', color: 'var(--faint, #9b9ba5)', fontSize: 11.7 }}>
                       {t('该节点在当前范围内没有连接。', 'This node has no connections in the current scope.')}
                     </p>
                   )}
                 </div>
               </>
             ) : (
-              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 9.5 }}>
+              <p style={{ margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 12.4 }}>
                 {t('点击图谱中的节点查看连接。', 'Select a node in the graph to inspect its links.')}
               </p>
             )}
@@ -702,7 +702,7 @@ export default function GraphPage() {
             >
               −
             </button>
-            <span style={{ ...MONO, minWidth: 38, textAlign: 'center', color: 'var(--muted, #6e6e78)', fontSize: 8.5 }}>
+            <span style={{ ...MONO, minWidth: 38, textAlign: 'center', color: 'var(--muted, #6e6e78)', fontSize: 11.1 }}>
               {Math.round(zoom * 100)}%
             </span>
             <button
@@ -861,7 +861,7 @@ export default function GraphPage() {
                   borderRadius: 5,
                   background: 'var(--bg, #f7f7f9)',
                   color: 'var(--muted, #6e6e78)',
-                  fontSize: 9,
+                  fontSize: 11.7,
                   cursor: 'pointer',
                 }}
               >
@@ -876,7 +876,7 @@ export default function GraphPage() {
               const count = layout.filter((node) => node.status === key).length
               if (!count) return null
               return (
-                <span key={key} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+                <span key={key} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                   <i style={{ width: 6, height: 6, borderRadius: 999, background: meta.color }} />
                   {t(meta.zh, meta.en)} {count}
                 </span>
@@ -884,7 +884,7 @@ export default function GraphPage() {
             })}
           </div>
 
-          <span style={{ ...MONO, position: 'absolute', right: 12, bottom: 10, color: 'var(--faint, #9b9ba5)', fontSize: 7.5, pointerEvents: 'none' }}>
+          <span style={{ ...MONO, position: 'absolute', right: 12, bottom: 10, color: 'var(--faint, #9b9ba5)', fontSize: 9.8, pointerEvents: 'none' }}>
             {t('滚轮缩放 · 拖动空白平移 · 点击节点打开', 'Wheel to zoom · drag to pan · click to open')}
           </span>
 
@@ -904,13 +904,13 @@ export default function GraphPage() {
                 zIndex: 2,
               }}
             >
-              <div style={{ color: 'var(--text, #3a3a41)', fontSize: 10, fontWeight: 600, lineHeight: 1.4 }}>
+              <div style={{ color: 'var(--text, #3a3a41)', fontSize: 13, fontWeight: 600, lineHeight: 1.4 }}>
                 {hoverNode.title}
               </div>
-              <div style={{ color: 'var(--muted, #6e6e78)', fontSize: 8.5, marginTop: 2 }}>
+              <div style={{ color: 'var(--muted, #6e6e78)', fontSize: 11.1, marginTop: 2 }}>
                 {creatorLine({ creators: hoverNode.creators, creatorCount: hoverNode.creatorCount }, state.language, 3)}
               </div>
-              <div style={{ ...MONO, display: 'flex', gap: 8, marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+              <div style={{ ...MONO, display: 'flex', gap: 8, marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                 <span>{hoverNode.year || '—'}</span>
                 <span>{hoverNode.degree} {t('条连接', 'links')}</span>
                 <span style={{ color: statusMeta(hoverNode.status).color }}>{t(statusMeta(hoverNode.status).zh, statusMeta(hoverNode.status).en)}</span>

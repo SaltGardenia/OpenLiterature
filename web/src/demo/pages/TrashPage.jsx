@@ -10,7 +10,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -25,7 +25,7 @@ const CARD = {
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -68,7 +68,7 @@ export default function TrashPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 24, lineHeight: 1.2, fontWeight: 600 }}>
             {t('回收站', 'Trash')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 660, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 660, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '删除的条目、文件夹和文件会在这里保留 7 天，到期后自动永久删除。',
               'Deleted entries, folders and files stay here for 7 days, then are permanently deleted.',
@@ -88,14 +88,14 @@ export default function TrashPage() {
           )}
           {confirmEmpty && (
             <>
-              <span style={{ color: 'var(--red, #c44545)', fontSize: 9.5 }}>{t('确定清空？', 'Clear all?')}</span>
-              <button type="button" className="app-btn" style={{ height: 27, fontSize: 10 }} onClick={() => setConfirmEmpty(false)}>
+              <span style={{ color: 'var(--red, #c44545)', fontSize: 12.4 }}>{t('确定清空？', 'Clear all?')}</span>
+              <button type="button" className="app-btn" style={{ height: 27, fontSize: 13 }} onClick={() => setConfirmEmpty(false)}>
                 {t('取消', 'Cancel')}
               </button>
               <button
                 type="button"
                 className="app-btn danger"
-                style={{ height: 27, fontSize: 10 }}
+                style={{ height: 27, fontSize: 13 }}
                 onClick={() => {
                   dispatch({ type: 'EMPTY_TRASH' })
                   setConfirmEmpty(false)
@@ -138,7 +138,7 @@ export default function TrashPage() {
             <p style={{ margin: 0, fontSize: 14, fontWeight: 600, color: 'var(--text-strong, #141418)' }}>
               {t('回收站是空的', 'Trash is empty')}
             </p>
-            <span style={{ fontSize: 10 }}>
+            <span style={{ fontSize: 13 }}>
               {t('删除条目、文件夹或文件后，可以在这里恢复。', 'Deleted entries, folders or files can be restored here.')}
             </span>
           </div>
@@ -183,21 +183,21 @@ export default function TrashPage() {
                           minWidth: 0,
                           overflow: 'hidden',
                           color: 'var(--text-strong, #141418)',
-                          fontSize: 11.5,
+                          fontSize: 15,
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
                         }}
                       >
                         {entry.name}
                       </strong>
-                      <span className="app-pill" style={{ height: 19, padding: '0 6px', color: meta.color, fontSize: 8 }}>
+                      <span className="app-pill" style={{ height: 19, padding: '0 6px', color: meta.color, fontSize: 10.4 }}>
                         {meta.label}
                       </span>
                     </div>
-                    <span style={{ ...MONO, overflow: 'hidden', color: 'var(--faint, #9b9ba5)', fontSize: 8.5, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <span style={{ ...MONO, overflow: 'hidden', color: 'var(--faint, #9b9ba5)', fontSize: 11.1, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {entry.path || '—'}
                     </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', color: 'var(--muted, #6e6e78)', fontSize: 8.5 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', color: 'var(--muted, #6e6e78)', fontSize: 11.1 }}>
                       <span style={MONO}>{formatBytes(entry.size || 0)}</span>
                       <span>·</span>
                       <span>{relativeTime(formatStamp(entry.deletedAt), state.language)}</span>
@@ -219,14 +219,14 @@ export default function TrashPage() {
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: '0 0 auto' }}>
                     {confirming ? (
                       <>
-                        <span style={{ color: 'var(--red, #c44545)', fontSize: 9 }}>{t('永久删除？', 'Delete forever?')}</span>
-                        <button type="button" className="app-btn" style={{ height: 26, fontSize: 9.5 }} onClick={() => setConfirmId(null)}>
+                        <span style={{ color: 'var(--red, #c44545)', fontSize: 11.7 }}>{t('永久删除？', 'Delete forever?')}</span>
+                        <button type="button" className="app-btn" style={{ height: 26, fontSize: 12.4 }} onClick={() => setConfirmId(null)}>
                           {t('取消', 'Cancel')}
                         </button>
                         <button
                           type="button"
                           className="app-btn danger"
-                          style={{ height: 26, fontSize: 9.5 }}
+                          style={{ height: 26, fontSize: 12.4 }}
                           onClick={() => {
                             dispatch({ type: 'DELETE_TRASH', id: entry.id })
                             setConfirmId(null)
@@ -241,7 +241,7 @@ export default function TrashPage() {
                         <button
                           type="button"
                           className="app-btn"
-                          style={{ height: 27, fontSize: 10 }}
+                          style={{ height: 27, fontSize: 13 }}
                           onClick={() => dispatch({ type: 'RESTORE_TRASH', id: entry.id })}
                         >
                           <Icon name="arrow-up" size={10} />
@@ -250,7 +250,7 @@ export default function TrashPage() {
                         <button
                           type="button"
                           className="app-btn danger"
-                          style={{ height: 27, fontSize: 10 }}
+                          style={{ height: 27, fontSize: 13 }}
                           onClick={() => setConfirmId(entry.id)}
                         >
                           <Icon name="trash" size={10} />
