@@ -33,6 +33,9 @@ pub struct ColumnPref {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
+    /// Color theme id from `theme::THEMES`, for example `light`, `one-dark` or
+    /// `gruvbox-dark`. Older configs fall back to the default light theme.
+    pub theme: String,
     /// Interface and reading font family. `IBM Plex Sans` is bundled.
     pub font_family: String,
     /// Application UI base size. Mirrors ZCode's 14px default and 12–20px
@@ -47,6 +50,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            theme: "light".to_string(),
             font_family: crate::theme::SANS.to_string(),
             ui_font_size: crate::theme::UI_FONT_DEFAULT,
             font_size: 15.0,
@@ -1092,11 +1096,13 @@ mod tests {
     }
 
     #[test]
-    fn older_workspace_configs_get_default_ui_font_size() {
+    fn older_workspace_configs_get_default_ui_settings() {
         let mut value = serde_json::to_value(Config::default()).unwrap();
         value["ui"].as_object_mut().unwrap().remove("ui_font_size");
+        value["ui"].as_object_mut().unwrap().remove("theme");
         let config: Config = serde_json::from_value(value).unwrap();
         assert_eq!(config.ui.ui_font_size, 14.0);
+        assert_eq!(config.ui.theme, "light");
     }
 
     fn provider_with_key(id: &str, api_key: &str) -> crate::agent::config::ProviderConfig {

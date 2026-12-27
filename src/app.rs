@@ -2352,6 +2352,15 @@ impl OpenLiterature {
         let network = net::load();
         update::remove_legacy_installed_notice();
         theme::apply_ui_config(&ui);
+        gpui_component::Theme::change(
+            if theme::is_light_mode() {
+                gpui_component::ThemeMode::Light
+            } else {
+                gpui_component::ThemeMode::Dark
+            },
+            Some(window),
+            cx,
+        );
         let component_font_size = px(ui.ui_font_size);
         gpui_component::Theme::update(cx, |theme| {
             theme.font_size = component_font_size;
@@ -5292,6 +5301,15 @@ impl OpenLiterature {
         self.sync_secret_saved_identity =
             (!identity.trim().is_empty() && config::has_sync_secret(&identity)).then_some(identity);
         theme::apply_ui_config(&self.ui);
+        gpui_component::Theme::change(
+            if theme::is_light_mode() {
+                gpui_component::ThemeMode::Light
+            } else {
+                gpui_component::ThemeMode::Dark
+            },
+            None,
+            cx,
+        );
         let component_font_size = px(self.ui.ui_font_size);
         gpui_component::Theme::update(cx, |theme| {
             theme.font_size = component_font_size;
@@ -7379,10 +7397,11 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn set_theme(&mut self, light: bool, window: &mut Window, cx: &mut Context<Self>) {
-        theme::set_light_mode(light);
+    fn set_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let choice = theme::set_theme(id);
+        self.ui.theme = choice.id.to_string();
         gpui_component::Theme::change(
-            if light {
+            if choice.light {
                 gpui_component::ThemeMode::Light
             } else {
                 gpui_component::ThemeMode::Dark
@@ -7391,18 +7410,22 @@ impl OpenLiterature {
             cx,
         );
         apply_windows_titlebar_theme(window);
-        self.set_status(
-            if light {
-                tr!("已切换到亮色主题", "Switched to light theme")
-            } else {
-                tr!("已切换到暗色主题", "Switched to dark theme")
-            },
-            cx,
-        );
+        if let Err(error) = config::save_ui(&self.ui) {
+            self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+        } else {
+            self.set_status(
+                tr!(
+                    format!("已切换到 {} 主题", choice.name()),
+                    format!("Switched to {} theme", choice.name())
+                ),
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_theme(!theme::is_light_mode(), window, cx);
+        self.set_theme(theme::toggle_theme_id(), window, cx);
     }
 
     fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
@@ -14004,13 +14027,13 @@ impl OpenLiterature {
                     .min_w(px(0.))
                     .overflow_hidden()
                     .bg(rgb(if active {
-                        theme::colors().bg
+                        theme::colors().tab_active
                     } else {
                         theme::colors().panel_alt
                     }))
                     .hover(move |style| {
                         style.bg(rgb(if active {
-                            theme::colors().bg
+                            theme::colors().tab_active
                         } else {
                             theme::colors().hover
                         }))
@@ -19815,7 +19838,6 @@ impl OpenLiterature {
     }
 
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let light = theme::is_light_mode();
         let chinese = i18n::is_zh();
         let option = |id: &'static str,
                       icon_name: &'static str,
@@ -20068,71 +20090,78 @@ impl OpenLiterature {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .children(theme::FONT_SCHEMES.iter().map(
-                                |(family, label, detail)| {
-                                    let active = self.ui.font_family == *family;
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!("font-scheme-{family}").into(),
-                                        ))
-                                        .w(px(236.))
-                                        .h(theme::ui_metric(48.))
-                                        .flex()
-                                        .flex_col()
-                                        .justify_center()
-                                        .gap_1()
-                                        .px(px(10.))
-                                        .rounded(px(6.))
-                                        .bg(rgb(if active {
-                                            theme::colors().selection
-                                        } else {
-                                            theme::colors().panel_alt
-                                        }))
-                                        .border_1()
-                                        .border_color(rgb(if active {
-                                            theme::colors().accent
-                                        } else {
-                                            theme::colors().border
-                                        }))
-                                        .cursor_pointer()
-                                        .hover(|style| {
-                                            style.border_color(rgb(theme::colors().accent))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.choose_ui_font(family, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(theme::ui_text(11.5))
-                                                        .font_family((*family).to_string())
-                                                        .font_weight(theme::semibold())
-                                                        .text_color(rgb(
-                                                            theme::colors().text_strong,
-                                                        ))
-                                                        .child(*label),
-                                                )
-                                                .child(div().flex_1())
-                                                .when(active, |row| {
-                                                    row.child(ui::icon(
-                                                        "check",
-                                                        11.,
-                                                        theme::colors().accent,
+                            .children(theme::FONT_SCHEMES.iter().map(|scheme| {
+                                let family = scheme.family;
+                                let detail = scheme.detail();
+                                let active = self.ui.font_family == family;
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("font-scheme-{family}").into(),
+                                    ))
+                                    .w(px(220.))
+                                    .h(theme::ui_metric(48.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(if active {
+                                        theme::colors().selection
+                                    } else {
+                                        theme::colors().panel_alt
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.border_color(rgb(theme::colors().accent))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.choose_ui_font(family, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::ui_text(11.5))
+                                                    .font_family(family.to_string())
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(
+                                                        theme::colors().text_strong,
                                                     ))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme::ui_text(8.5))
-                                                .text_color(rgb(theme::colors().muted))
-                                                .child(*detail),
-                                        )
-                                },
-                            )),
+                                                    .child(scheme.label),
+                                            )
+                                            .child(div().flex_1())
+                                            .when(active, |row| {
+                                                row.child(ui::icon(
+                                                    "check",
+                                                    11.,
+                                                    theme::colors().accent,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(detail),
+                                    )
+                            })),
+                    )
+                    .child(
+                        hint(tr!(
+                            "界面与阅读共用所选字体；系统字体需本机已安装，缺失时会回退到内置的 IBM Plex Sans 与中文字体。",
+                            "The interface and reading view share the selected family. System fonts must be installed; missing families fall back to the bundled IBM Plex Sans and CJK fonts."
+                        )
+                        .to_string()),
                     )
                     .child(ui::divider())
                     .child(ui::section_label(tr!("阅读排版", "READING TYPOGRAPHY")))
@@ -20454,50 +20483,130 @@ impl OpenLiterature {
                     .to_string()));
             }
             SettingsSection::Appearance => {
+                let active_theme_id = theme::active_theme().id;
                 content = content
                     .child(heading(
                         tr!("外观", "Appearance"),
                         tr!(
-                            "选择适合阅读与写作的界面明暗。",
-                            "Pick the interface tone that suits reading and writing."
+                            "选择配色主题，设置会立即应用到整个工作区。",
+                            "Choose a color theme; changes apply across the workspace immediately."
                         ),
                     ))
                     .child(ui::section_label(tr!("主题", "THEME")))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
-                            .child(
-                                option(
-                                    "theme-light",
-                                    "sun",
-                                    tr!("亮色", "Light"),
-                                    tr!("明亮、低对比度的编辑界面", "Bright, low-contrast workspace"),
-                                    light,
-                                    light,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_theme(true, window, cx);
-                                })),
-                            )
-                            .child(
-                                option(
-                                    "theme-dark",
-                                    "moon",
-                                    tr!("暗色", "Dark"),
-                                    tr!("适合长时间阅读的深色界面", "Dark surface for long reading sessions"),
-                                    !light,
-                                    !light,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_theme(false, window, cx);
-                                })),
-                            ),
+                            .children(theme::THEMES.iter().map(|choice| {
+                                let theme_id = choice.id;
+                                let name = choice.name();
+                                let palette = choice.palette;
+                                let active = active_theme_id == theme_id;
+                                let appearance = if choice.light {
+                                    tr!("亮色", "Light")
+                                } else {
+                                    tr!("暗色", "Dark")
+                                };
+                                let source = if choice.source == "Zed" {
+                                    "Zed"
+                                } else {
+                                    tr!("内置", "Built-in")
+                                };
+                                let swatch = |color: u32, border: u32| {
+                                    div()
+                                        .size(px(16.))
+                                        .rounded(px(3.))
+                                        .bg(rgb(color))
+                                        .border_1()
+                                        .border_color(rgb(border))
+                                };
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("theme-{theme_id}").into(),
+                                    ))
+                                    .w(px(220.))
+                                    .h(theme::ui_metric(88.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(palette.bg))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(move |style| {
+                                        style.border_color(rgb(palette.accent))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_theme(theme_id, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::ui_text(10.5))
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(palette.text_strong))
+                                                    .child(name),
+                                            )
+                                            .child(div().flex_1())
+                                            .when(active, |row| {
+                                                row.child(ui::icon(
+                                                    "check",
+                                                    11.,
+                                                    palette.accent,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(swatch(
+                                                palette.panel_alt,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(
+                                                palette.tab_active,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(palette.accent, palette.border))
+                                            .child(swatch(
+                                                palette.text_strong,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(
+                                                palette.orange,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(
+                                                palette.cyan,
+                                                palette.border,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(palette.muted))
+                                            .child(format!("{source} · {appearance}")),
+                                    )
+                            })),
                     )
                     .child(
                         hint(tr!(
-                            "主题会立即应用到书库、笔记、PDF 与右侧 Agent。",
-                            "The theme applies immediately to the library, notes, PDFs and the agent sidebar."
+                            "主题会同时应用到书库、笔记、PDF、图表与右侧 Agent；暗色主题会自动切换 Markdown 与 PDF 的深色渲染。",
+                            "The theme applies to the library, notes, PDFs, graphs and the agent sidebar; dark themes also switch Markdown and PDF rendering."
                         )
                         .to_string()),
                     );
