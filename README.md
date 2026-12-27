@@ -32,11 +32,11 @@
 | [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)         | Agent 架构         |
 | [zcode](https://github.com/zai-org/ZCode)                                   | UI设计             |
 | [zed](https://github.com/zed-industries/zed)                                | UI设计             |
-| [zotero-cocotranslate](https://github.com/iftechio/zotero-cocotranslate)    | 划词翻译             |
+| [zotero-cocotranslate](https://github.com/iftechio/zotero-cocotranslate)    | 全文翻译（椰子翻译）       |
 | [zotero-cita](https://github.com/zotero-cita/zotero-cita)                   | 引用关系图            |
 | [zotero-better-bibtex](https://github.com/retorquere/zotero-better-bibtex)  | BibTeX 导出        |
-| [zotero-youyayi](https://github.com/Agoniedi/zotero-youyayi)                | 全文翻译             |
-| [zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) | 全文翻译             |
+| [zotero-youyayi](https://github.com/Agoniedi/zotero-youyayi)                | 全文翻译（鸭译）         |
+| [zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) | 划词翻译             |
 
 ### 性能与资源占用
 
