@@ -293,6 +293,12 @@
   color: currentColor;
 }
 
+/* Icon spans must never inherit the flexible width of neighbouring text
+   spans, such as the search-result row's flex rule. */
+.app-app .app-icon {
+  flex: none;
+}
+
 .app-icon svg {
   width: 100%;
   height: 100%;
@@ -953,7 +959,7 @@
   color: var(--accent);
 }
 
-.app-tab > span {
+.app-tab > span:not(.app-icon) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
