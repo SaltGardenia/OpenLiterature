@@ -1004,11 +1004,11 @@ enum SettingsSection {
 impl SettingsSection {
     const ALL: [Self; 7] = [
         Self::General,
-        Self::Shortcuts,
         Self::Appearance,
         Self::Library,
         Self::Sync,
         Self::Network,
+        Self::Shortcuts,
         Self::About,
     ];
 
