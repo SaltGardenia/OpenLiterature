@@ -11,7 +11,7 @@ const MONO = {
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -339,6 +339,10 @@ const SITE_STYLE = {
   },
 }
 
+function siteStyle(site) {
+  return SITE_STYLE[site] || SITE_STYLE.paperswithcode
+}
+
 function daysUntil(date) {
   const then = new Date(`${date}T23:59:59`).getTime()
   if (!Number.isFinite(then)) return 0
@@ -435,7 +439,7 @@ function ImportButton({ paper }) {
         borderRadius: 4,
         background: imported ? 'rgba(0,0,0,.04)' : 'transparent',
         color: imported ? '#8a8a94' : 'inherit',
-        fontSize: 9,
+        fontSize: 11.7,
         lineHeight: 1.2,
         cursor: imported ? 'default' : 'pointer',
         whiteSpace: 'nowrap',
@@ -447,7 +451,7 @@ function ImportButton({ paper }) {
 }
 
 function SiteHeader({ site, t }) {
-  const style = SITE_STYLE[site]
+  const style = siteStyle(site)
   if (site === 'ccfddl') {
     return (
       <div style={{ background: style.dark, color: '#fff' }}>
@@ -455,12 +459,12 @@ function SiteHeader({ site, t }) {
           <strong style={{ fontSize: 17, letterSpacing: '-0.02em' }}>CCFDDL</strong>
           <span style={{ width: 1, height: 16, background: 'rgba(255,255,255,.3)' }} />
           {[t('会议截止日期', 'Deadlines'), t('期刊', 'Journals'), t('关于', 'About')].map((label, index) => (
-            <span key={label} style={{ color: index === 0 ? '#fff' : 'rgba(255,255,255,.62)', fontSize: 10.5 }}>
+            <span key={label} style={{ color: index === 0 ? '#fff' : 'rgba(255,255,255,.62)', fontSize: 13.7 }}>
               {label}
             </span>
           ))}
           <span style={{ flex: 1 }} />
-          <span style={{ ...MONO, color: 'rgba(255,255,255,.6)', fontSize: 9 }}>2027</span>
+          <span style={{ ...MONO, color: 'rgba(255,255,255,.6)', fontSize: 11.7 }}>2027</span>
         </div>
       </div>
     )
@@ -470,14 +474,14 @@ function SiteHeader({ site, t }) {
       <div style={{ borderBottom: '1px solid #e2ebe4', background: '#fff' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 16, maxWidth: 1040, margin: '0 auto', padding: '12px 22px' }}>
           <strong style={{ color: style.dark, fontSize: 17, letterSpacing: '-0.02em' }}>CoolPaper</strong>
-          <span style={{ ...MONO, color: style.accent, fontSize: 8.5, border: `1px solid ${style.accent}44`, borderRadius: 3, padding: '2px 4px' }}>
+          <span style={{ ...MONO, color: style.accent, fontSize: 11.1, border: `1px solid ${style.accent}44`, borderRadius: 3, padding: '2px 4px' }}>
             DAILY
           </span>
           <span style={{ flex: 1 }} />
           {[t('论文', 'Papers'), t('每日', 'Daily'), t('收藏', 'Saved')].map((label, index) => (
-            <span key={label} style={{ color: index === 0 ? style.accent : style.muted, fontSize: 10.5 }}>{label}</span>
+            <span key={label} style={{ color: index === 0 ? style.accent : style.muted, fontSize: 13.7 }}>{label}</span>
           ))}
-          <span style={{ width: 160, height: 24, border: '1px solid #dbe4dc', borderRadius: 4, color: '#9aa9a0', fontSize: 9, display: 'flex', alignItems: 'center', padding: '0 7px' }}>
+          <span style={{ width: 160, height: 24, border: '1px solid #dbe4dc', borderRadius: 4, color: '#9aa9a0', fontSize: 11.7, display: 'flex', alignItems: 'center', padding: '0 7px' }}>
             {t('搜索论文…', 'Search papers…')}
           </span>
         </div>
@@ -492,10 +496,10 @@ function SiteHeader({ site, t }) {
             HF
           </span>
           <strong style={{ color: style.dark, fontSize: 16 }}>Hugging Face</strong>
-          <span style={{ color: style.muted, fontSize: 10.5 }}>{t('每日论文', 'Daily Papers')}</span>
+          <span style={{ color: style.muted, fontSize: 13.7 }}>{t('每日论文', 'Daily Papers')}</span>
           <span style={{ flex: 1 }} />
           {['Models', 'Datasets', 'Spaces', 'Papers'].map((label) => (
-            <span key={label} style={{ color: label === 'Papers' ? style.dark : style.muted, fontSize: 10 }}>{label}</span>
+            <span key={label} style={{ color: label === 'Papers' ? style.dark : style.muted, fontSize: 13 }}>{label}</span>
           ))}
         </div>
       </div>
@@ -504,13 +508,13 @@ function SiteHeader({ site, t }) {
   return (
     <div style={{ background: style.dark, color: '#fff' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 16, maxWidth: 1040, margin: '0 auto', padding: '12px 22px' }}>
-        <strong style={{ fontSize: 16, letterSpacing: '-0.02em' }}>Papers with Code</strong>
+        <strong style={{ fontSize: 16, letterSpacing: '-0.02em' }}>{WEB_SITES[site]?.display || 'Papers with Code'}</strong>
         <span style={{ width: 1, height: 15, background: 'rgba(255,255,255,.25)' }} />
         {[t('论文', 'Papers'), t('代码', 'Code'), t('排行榜', 'Leaderboards'), t('数据集', 'Datasets')].map((label, index) => (
-          <span key={label} style={{ color: index === 0 ? '#fff' : 'rgba(255,255,255,.6)', fontSize: 10 }}>{label}</span>
+          <span key={label} style={{ color: index === 0 ? '#fff' : 'rgba(255,255,255,.6)', fontSize: 13 }}>{label}</span>
         ))}
         <span style={{ flex: 1 }} />
-        <span style={{ color: 'rgba(255,255,255,.55)', fontSize: 9 }}>{t('演示快照', 'Demo snapshot')}</span>
+        <span style={{ color: 'rgba(255,255,255,.55)', fontSize: 11.7 }}>{t('演示快照', 'Demo snapshot')}</span>
       </div>
     </div>
   )
@@ -518,7 +522,7 @@ function SiteHeader({ site, t }) {
 
 function PaperRow({ paper, site, onOpen }) {
   const { state, t } = useDemo()
-  const style = SITE_STYLE[site]
+  const style = siteStyle(site)
   const summary = t(paper.summaryZh, paper.summaryEn)
   return (
     <article
@@ -544,7 +548,7 @@ function PaperRow({ paper, site, onOpen }) {
               border: 0,
               background: 'transparent',
               color: style.ink,
-              fontSize: 12.5,
+              fontSize: 16.3,
               fontWeight: 600,
               lineHeight: 1.4,
               textAlign: 'left',
@@ -555,42 +559,42 @@ function PaperRow({ paper, site, onOpen }) {
           </button>
           <ImportButton paper={paper} />
         </div>
-        <div style={{ marginTop: 3, color: style.muted, fontSize: 9 }}>
+        <div style={{ marginTop: 3, color: style.muted, fontSize: 11.7 }}>
           {authorsLine(paper, state.language)}
           <span style={{ margin: '0 5px' }}>·</span>
           {paper.date}
           <span style={{ margin: '0 5px' }}>·</span>
           <span style={{ ...MONO, color: style.accent }}>{paper.arxiv ? `arXiv:${paper.arxiv}` : paper.venue}</span>
         </div>
-        <p style={{ margin: '6px 0 0', color: style.ink, fontSize: 10, lineHeight: 1.65 }}>{summary}</p>
+        <p style={{ margin: '6px 0 0', color: style.ink, fontSize: 13, lineHeight: 1.65 }}>{summary}</p>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 7, flexWrap: 'wrap' }}>
           {paper.tags.map((tag) => (
-            <span key={tag} style={{ ...MONO, padding: '2px 5px', borderRadius: 3, border: `1px solid ${style.accent}33`, background: style.soft, color: style.accent, fontSize: 8 }}>
+            <span key={tag} style={{ ...MONO, padding: '2px 5px', borderRadius: 3, border: `1px solid ${style.accent}33`, background: style.soft, color: style.accent, fontSize: 10.4 }}>
               {tag}
             </span>
           ))}
           {paper.task && (
-            <span style={{ padding: '2px 6px', borderRadius: 999, background: style.soft, color: style.accent, fontSize: 8 }}>
+            <span style={{ padding: '2px 6px', borderRadius: 999, background: style.soft, color: style.accent, fontSize: 10.4 }}>
               {paper.task}
             </span>
           )}
           <span style={{ flex: 1 }} />
           {paper.code && (
-            <span style={{ ...MONO, color: style.muted, fontSize: 8 }}>
+            <span style={{ ...MONO, color: style.muted, fontSize: 10.4 }}>
               code · {state.language === 'zh' ? '已开源' : 'available'}
             </span>
           )}
           {paper.votes > 0 && (
-            <span style={{ ...MONO, display: 'flex', alignItems: 'center', gap: 3, color: style.muted, fontSize: 8 }}>
+            <span style={{ ...MONO, display: 'flex', alignItems: 'center', gap: 3, color: style.muted, fontSize: 10.4 }}>
               <Icon name="arrow-up" size={9} />
               {formatCount(paper.votes)}
             </span>
           )}
           {paper.comments > 0 && (
-            <span style={{ ...MONO, color: style.muted, fontSize: 8 }}>{formatCount(paper.comments)} {t('评论', 'comments')}</span>
+            <span style={{ ...MONO, color: style.muted, fontSize: 10.4 }}>{formatCount(paper.comments)} {t('评论', 'comments')}</span>
           )}
           {paper.stars > 0 && (
-            <span style={{ ...MONO, color: style.muted, fontSize: 8 }}>★ {formatCount(paper.stars)}</span>
+            <span style={{ ...MONO, color: style.muted, fontSize: 10.4 }}>★ {formatCount(paper.stars)}</span>
           )}
         </div>
       </div>
@@ -600,7 +604,7 @@ function PaperRow({ paper, site, onOpen }) {
 
 function SiteList({ site, filter, setFilter, onOpen }) {
   const { t, state } = useDemo()
-  const style = SITE_STYLE[site]
+  const style = siteStyle(site)
   const chinese = state.language === 'zh'
   const filters = useMemo(() => {
     if (site === 'ccfddl') return CCF_AREAS
@@ -617,12 +621,12 @@ function SiteList({ site, filter, setFilter, onOpen }) {
         <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, marginBottom: 12 }}>
           <div>
             <h2 style={{ margin: 0, color: style.ink, fontSize: 22, letterSpacing: '-0.02em' }}>{chinese ? '计算机学术会议截止日期' : 'Computer science conference deadlines'}</h2>
-            <p style={{ margin: '4px 0 0', color: style.muted, fontSize: 10 }}>
+            <p style={{ margin: '4px 0 0', color: style.muted, fontSize: 13 }}>
               {chinese ? 'CCF 推荐会议 · 2027 投稿季 · 数据为演示快照' : 'CCF recommended venues · 2027 season · demo snapshot'}
             </p>
           </div>
           <span style={{ flex: 1 }} />
-          <span style={{ ...MONO, color: style.muted, fontSize: 9 }}>{conferences.length} {chinese ? '个会议' : 'venues'}</span>
+          <span style={{ ...MONO, color: style.muted, fontSize: 11.7 }}>{conferences.length} {chinese ? '个会议' : 'venues'}</span>
         </div>
         <div style={{ display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' }}>
           {CCF_AREAS.map((area) => {
@@ -638,7 +642,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
                   border: `1px solid ${selected ? style.accent : '#d8e0ec'}`,
                   background: selected ? style.accent : '#fff',
                   color: selected ? '#fff' : style.muted,
-                  fontSize: 9.5,
+                  fontSize: 12.4,
                   cursor: 'pointer',
                 }}
               >
@@ -648,7 +652,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
           })}
         </div>
         <div style={{ border: '1px solid #dce4f0', borderRadius: 7, overflow: 'hidden', background: '#fff' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '40px 1.2fr 1.5fr 76px 92px 82px 54px', gap: 8, padding: '8px 12px', background: '#eaf0f9', color: style.muted, fontSize: 8.5 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '40px 1.2fr 1.5fr 76px 92px 82px 54px', gap: 8, padding: '8px 12px', background: '#eaf0f9', color: style.muted, fontSize: 11.1 }}>
             <span>{chinese ? '等级' : 'RANK'}</span>
             <span>{chinese ? '会议' : 'VENUE'}</span>
             <span>{chinese ? '全称' : 'FULL NAME'}</span>
@@ -669,26 +673,26 @@ function SiteList({ site, filter, setFilter, onOpen }) {
                   alignItems: 'center',
                   padding: '9px 12px',
                   borderTop: '1px solid #edf1f7',
-                  fontSize: 9.5,
+                  fontSize: 12.4,
                   color: style.ink,
                 }}
               >
-                <span style={{ ...MONO, color: entry.rank === 'CCF-A' ? style.accent : style.muted, fontSize: 8.5 }}>{entry.rank}</span>
-                <strong style={{ fontSize: 10.5 }}>{entry.name}</strong>
-                <span style={{ overflow: 'hidden', color: style.muted, fontSize: 8.5, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.full}</span>
-                <span style={{ color: style.muted, fontSize: 8.5 }}>{entry.area}</span>
-                <span style={{ ...MONO, fontSize: 8.5 }}>{monthDay(entry.deadline)}</span>
-                <span style={{ ...MONO, color: style.muted, fontSize: 8.5 }}>{monthDay(entry.notify)}</span>
-                <span style={{ ...MONO, color: days < 30 ? '#c44545' : style.accent, fontSize: 8.5, textAlign: 'right' }}>{days} {chinese ? '天' : 'd'}</span>
+                <span style={{ ...MONO, color: entry.rank === 'CCF-A' ? style.accent : style.muted, fontSize: 11.1 }}>{entry.rank}</span>
+                <strong style={{ fontSize: 13.7 }}>{entry.name}</strong>
+                <span style={{ overflow: 'hidden', color: style.muted, fontSize: 11.1, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.full}</span>
+                <span style={{ color: style.muted, fontSize: 11.1 }}>{entry.area}</span>
+                <span style={{ ...MONO, fontSize: 11.1 }}>{monthDay(entry.deadline)}</span>
+                <span style={{ ...MONO, color: style.muted, fontSize: 11.1 }}>{monthDay(entry.notify)}</span>
+                <span style={{ ...MONO, color: days < 30 ? '#c44545' : style.accent, fontSize: 11.1, textAlign: 'right' }}>{days} {chinese ? '天' : 'd'}</span>
               </div>
             )
           })}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '18px 0 8px' }}>
-          <span style={{ ...MONO, color: style.muted, fontSize: 8.5, letterSpacing: '0.08em' }}>{chinese ? '相关论文' : 'RELATED PAPERS'}</span>
+          <span style={{ ...MONO, color: style.muted, fontSize: 11.1, letterSpacing: '0.08em' }}>{chinese ? '相关论文' : 'RELATED PAPERS'}</span>
           <span style={{ flex: 1 }} />
-          <span style={{ color: style.muted, fontSize: 8.5 }}>{chinese ? '演示数据，不请求 ccfddl.com' : 'Demo data, no request to ccfddl.com'}</span>
+          <span style={{ color: style.muted, fontSize: 11.1 }}>{chinese ? '演示数据，不请求 ccfddl.com' : 'Demo data, no request to ccfddl.com'}</span>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
           {CCF_PAPERS.map((paper) => <PaperRow key={paper.id} paper={paper} site={site} onOpen={onOpen} />)}
@@ -711,12 +715,12 @@ function SiteList({ site, filter, setFilter, onOpen }) {
         <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12 }}>
           <div>
             <h2 style={{ margin: 0, color: style.ink, fontSize: 21 }}>{chinese ? '每日论文推荐' : 'Daily paper picks'}</h2>
-            <p style={{ margin: '3px 0 0', color: style.muted, fontSize: 9.5 }}>
+            <p style={{ margin: '3px 0 0', color: style.muted, fontSize: 12.4 }}>
               {chinese ? '按热度与新鲜度排序 · 2026 年 12 月 25 日' : 'Ranked by momentum and freshness · Dec 25, 2026'}
             </p>
           </div>
           <span style={{ flex: 1 }} />
-          <span style={{ ...MONO, color: style.muted, fontSize: 8.5 }}>{papers.length} {chinese ? '篇' : 'papers'}</span>
+          <span style={{ ...MONO, color: style.muted, fontSize: 11.1 }}>{papers.length} {chinese ? '篇' : 'papers'}</span>
         </div>
         <div style={{ display: 'flex', gap: 6, margin: '10px 0' }}>
           {filters.map((entry) => {
@@ -732,7 +736,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
                   border: `1px solid ${selected ? style.accent : '#d9e6dc'}`,
                   background: selected ? style.accent : '#fff',
                   color: selected ? '#fff' : style.muted,
-                  fontSize: 9,
+                  fontSize: 11.7,
                   cursor: 'pointer',
                 }}
               >
@@ -744,7 +748,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {papers.map((paper, index) => (
             <div key={paper.id} style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-              <span style={{ ...MONO, width: 26, paddingTop: 13, color: index < 3 ? style.accent : '#b3c2b8', fontSize: 11, textAlign: 'right' }}>
+              <span style={{ ...MONO, width: 26, paddingTop: 13, color: index < 3 ? style.accent : '#b3c2b8', fontSize: 14.3, textAlign: 'right' }}>
                 {String(index + 1).padStart(2, '0')}
               </span>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -767,7 +771,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
           </button>
           <div>
             <h2 style={{ margin: 0, color: style.ink, fontSize: 20 }}>{chinese ? '每日论文' : 'Daily papers'}</h2>
-            <p style={{ margin: '2px 0 0', color: style.muted, fontSize: 9.5 }}>2026-12-25 · {papers.length} {chinese ? '篇精选' : 'curated papers'}</p>
+            <p style={{ margin: '2px 0 0', color: style.muted, fontSize: 12.4 }}>2026-12-25 · {papers.length} {chinese ? '篇精选' : 'curated papers'}</p>
           </div>
           <button type="button" style={{ border: '1px solid #e6dfcd', background: '#fff', borderRadius: 4, width: 24, height: 24, color: style.muted }}>
             <Icon name="chevron-right" size={10} />
@@ -796,20 +800,20 @@ function SiteList({ site, filter, setFilter, onOpen }) {
             >
               <div style={{ width: 44, flex: '0 0 auto', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2, border: '1px solid #ece5d4', borderRadius: 6, background: '#fffdf5', height: 46 }}>
                 <Icon name="arrow-up" size={10} />
-                <span style={{ ...MONO, color: style.ink, fontSize: 9 }}>{formatCount(paper.votes)}</span>
+                <span style={{ ...MONO, color: style.ink, fontSize: 11.7 }}>{formatCount(paper.votes)}</span>
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
                   <button
                     type="button"
                     onClick={() => onOpen(paper)}
-                    style={{ flex: 1, minWidth: 0, padding: 0, border: 0, background: 'transparent', color: style.ink, fontSize: 12, fontWeight: 600, lineHeight: 1.4, textAlign: 'left', cursor: 'pointer' }}
+                    style={{ flex: 1, minWidth: 0, padding: 0, border: 0, background: 'transparent', color: style.ink, fontSize: 15.6, fontWeight: 600, lineHeight: 1.4, textAlign: 'left', cursor: 'pointer' }}
                   >
                     {paper.title}
                   </button>
                   <ImportButton paper={paper} />
                 </div>
-                <div style={{ marginTop: 3, color: style.muted, fontSize: 9 }}>
+                <div style={{ marginTop: 3, color: style.muted, fontSize: 11.7 }}>
                   {authorsLine(paper, state.language)}
                   <span style={{ margin: '0 5px' }}>·</span>
                   <span style={{ ...MONO, color: style.accent }}>arXiv:{paper.arxiv}</span>
@@ -818,7 +822,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
                   style={{
                     margin: '6px 0 0',
                     color: style.ink,
-                    fontSize: 9.8,
+                    fontSize: 12.7,
                     lineHeight: 1.6,
                     display: '-webkit-box',
                     WebkitLineClamp: 2,
@@ -830,9 +834,9 @@ function SiteList({ site, filter, setFilter, onOpen }) {
                 </p>
                 <div style={{ display: 'flex', gap: 5, marginTop: 6, flexWrap: 'wrap' }}>
                   {paper.tags.map((tag) => (
-                    <span key={tag} style={{ ...MONO, padding: '2px 5px', borderRadius: 3, background: style.soft, color: style.accent, fontSize: 7.5 }}>{tag}</span>
+                    <span key={tag} style={{ ...MONO, padding: '2px 5px', borderRadius: 3, background: style.soft, color: style.accent, fontSize: 9.8 }}>{tag}</span>
                   ))}
-                  {paper.comments > 0 && <span style={{ ...MONO, color: style.muted, fontSize: 7.5, marginLeft: 'auto' }}>{paper.comments} {chinese ? '条评论' : 'comments'}</span>}
+                  {paper.comments > 0 && <span style={{ ...MONO, color: style.muted, fontSize: 9.8, marginLeft: 'auto' }}>{paper.comments} {chinese ? '条评论' : 'comments'}</span>}
                 </div>
               </div>
             </div>
@@ -848,10 +852,10 @@ function SiteList({ site, filter, setFilter, onOpen }) {
       <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12 }}>
         <div>
           <h2 style={{ margin: 0, color: style.ink, fontSize: 21 }}>{chinese ? '论文、代码与排行榜' : 'Papers, code and leaderboards'}</h2>
-          <p style={{ margin: '3px 0 0', color: style.muted, fontSize: 9.5 }}>{chinese ? '按任务浏览 · 2026 年 12 月' : 'Browse by task · December 2026'}</p>
+          <p style={{ margin: '3px 0 0', color: style.muted, fontSize: 12.4 }}>{chinese ? '按任务浏览 · 2026 年 12 月' : 'Browse by task · December 2026'}</p>
         </div>
         <span style={{ flex: 1 }} />
-        <span style={{ ...MONO, color: style.muted, fontSize: 8.5 }}>{papers.length} {chinese ? '篇' : 'papers'}</span>
+        <span style={{ ...MONO, color: style.muted, fontSize: 11.1 }}>{papers.length} {chinese ? '篇' : 'papers'}</span>
       </div>
       <div style={{ display: 'flex', gap: 6, margin: '10px 0', flexWrap: 'wrap' }}>
         {filters.map((entry) => {
@@ -867,7 +871,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
                 border: `1px solid ${selected ? style.accent : '#e2dff5'}`,
                 background: selected ? style.accent : '#fff',
                 color: selected ? '#fff' : style.muted,
-                fontSize: 9,
+                fontSize: 11.7,
                 cursor: 'pointer',
               }}
             >
@@ -880,8 +884,8 @@ function SiteList({ site, filter, setFilter, onOpen }) {
         {papers.map((paper) => (
           <div key={paper.id} style={{ display: 'flex', gap: 10 }}>
             <div style={{ width: 56, flex: '0 0 auto', paddingTop: 12, textAlign: 'center' }}>
-              <div style={{ ...MONO, color: style.ink, fontSize: 10 }}>★ {formatCount(paper.stars)}</div>
-              <div style={{ color: style.muted, fontSize: 7.5 }}>{chinese ? 'stars' : 'stars'}</div>
+              <div style={{ ...MONO, color: style.ink, fontSize: 13 }}>★ {formatCount(paper.stars)}</div>
+              <div style={{ color: style.muted, fontSize: 9.8 }}>{chinese ? 'stars' : 'stars'}</div>
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
               <PaperRow paper={paper} site={site} onOpen={onOpen} />
@@ -895,7 +899,7 @@ function SiteList({ site, filter, setFilter, onOpen }) {
 
 function PaperDetail({ paper, site, onBack }) {
   const { dispatch, t, state } = useDemo()
-  const style = SITE_STYLE[site]
+  const style = siteStyle(site)
   const chinese = state.language === 'zh'
   const externalNotice = () =>
     dispatch({
@@ -908,7 +912,7 @@ function PaperDetail({ paper, site, onBack }) {
       <button
         type="button"
         onClick={onBack}
-        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, border: 0, background: 'transparent', color: style.accent, fontSize: 9.5, cursor: 'pointer', padding: 0 }}
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, border: 0, background: 'transparent', color: style.accent, fontSize: 12.4, cursor: 'pointer', padding: 0 }}
       >
         <Icon name="arrow-left" size={10} />
         {chinese ? '返回列表' : 'Back to list'}
@@ -918,38 +922,38 @@ function PaperDetail({ paper, site, onBack }) {
           <h2 style={{ flex: 1, minWidth: 0, margin: 0, color: style.ink, fontSize: 21, lineHeight: 1.35 }}>{paper.title}</h2>
           <ImportButton paper={paper} />
         </div>
-        <div style={{ marginTop: 6, color: style.muted, fontSize: 10 }}>
+        <div style={{ marginTop: 6, color: style.muted, fontSize: 13 }}>
           {paper.authors.join(', ')}
         </div>
         <div style={{ display: 'flex', gap: 6, marginTop: 9, flexWrap: 'wrap' }}>
           {paper.tags.map((tag) => (
-            <span key={tag} style={{ ...MONO, padding: '2px 6px', borderRadius: 3, background: style.soft, color: style.accent, fontSize: 8 }}>{tag}</span>
+            <span key={tag} style={{ ...MONO, padding: '2px 6px', borderRadius: 3, background: style.soft, color: style.accent, fontSize: 10.4 }}>{tag}</span>
           ))}
-          {paper.task && <span className="app-pill" style={{ height: 20, fontSize: 8 }}>{paper.task}</span>}
-          <span style={{ ...MONO, color: style.muted, fontSize: 8, marginLeft: 'auto' }}>{paper.date} · {paper.venue}</span>
+          {paper.task && <span className="app-pill" style={{ height: 20, fontSize: 10.4 }}>{paper.task}</span>}
+          <span style={{ ...MONO, color: style.muted, fontSize: 10.4, marginLeft: 'auto' }}>{paper.date} · {paper.venue}</span>
         </div>
 
         <hr style={{ border: 0, height: 1, background: 'rgba(0,0,0,.08)', margin: '14px 0' }} />
-        <div style={{ ...MONO, color: style.muted, fontSize: 8, letterSpacing: '0.08em', marginBottom: 5 }}>{chinese ? '摘要' : 'ABSTRACT'}</div>
-        <p style={{ margin: 0, color: style.ink, fontSize: 10.5, lineHeight: 1.75 }}>{paper.abstract}</p>
+        <div style={{ ...MONO, color: style.muted, fontSize: 10.4, letterSpacing: '0.08em', marginBottom: 5 }}>{chinese ? '摘要' : 'ABSTRACT'}</div>
+        <p style={{ margin: 0, color: style.ink, fontSize: 13.7, lineHeight: 1.75 }}>{paper.abstract}</p>
 
-        <div style={{ ...MONO, color: style.muted, fontSize: 8, letterSpacing: '0.08em', margin: '14px 0 5px' }}>{chinese ? '一句话总结' : 'TL;DR'}</div>
-        <p style={{ margin: 0, color: style.ink, fontSize: 10.5, lineHeight: 1.7 }}>{t(paper.summaryZh, paper.summaryEn)}</p>
+        <div style={{ ...MONO, color: style.muted, fontSize: 10.4, letterSpacing: '0.08em', margin: '14px 0 5px' }}>{chinese ? '一句话总结' : 'TL;DR'}</div>
+        <p style={{ margin: 0, color: style.ink, fontSize: 13.7, lineHeight: 1.7 }}>{t(paper.summaryZh, paper.summaryEn)}</p>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 16, flexWrap: 'wrap' }}>
-          <button type="button" className="app-btn" onClick={externalNotice} style={{ height: 28, fontSize: 10 }} title={chinese ? '演示：不会打开外部页面' : 'Demo: external pages stay closed'}>
+          <button type="button" className="app-btn" onClick={externalNotice} style={{ height: 28, fontSize: 13 }} title={chinese ? '演示：不会打开外部页面' : 'Demo: external pages stay closed'}>
             <Icon name="external-link" size={10} />
             arXiv
           </button>
           {paper.code && (
-            <button type="button" className="app-btn" onClick={externalNotice} style={{ height: 28, fontSize: 10 }}>
+            <button type="button" className="app-btn" onClick={externalNotice} style={{ height: 28, fontSize: 13 }}>
               <Icon name="code" size={10} />
               Code
             </button>
           )}
-          <span style={{ ...MONO, color: style.muted, fontSize: 8 }}>{paper.arxiv ? `arXiv:${paper.arxiv}` : ''}</span>
+          <span style={{ ...MONO, color: style.muted, fontSize: 10.4 }}>{paper.arxiv ? `arXiv:${paper.arxiv}` : ''}</span>
           <span style={{ flex: 1 }} />
-          <span style={{ color: style.muted, fontSize: 8.5 }}>{chinese ? '模拟页面，内容仅用于演示' : 'Simulated page, demo content only'}</span>
+          <span style={{ color: style.muted, fontSize: 11.1 }}>{chinese ? '模拟页面，内容仅用于演示' : 'Simulated page, demo content only'}</span>
         </div>
       </div>
     </div>
@@ -967,6 +971,7 @@ export default function WebPage({ tab }) {
   const [address, setAddress] = useState(baseUrl)
   const [loading, setLoading] = useState(false)
   const [filter, setFilter] = useState('全部')
+  const [starred, setStarred] = useState(false)
 
   useEffect(() => {
     setHistory([{ type: 'list' }])
@@ -1032,7 +1037,7 @@ export default function WebPage({ tab }) {
     <div className="app-page app-web-page" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: 'var(--bg, #f5f5f8)' }}>
       <div
         className="app-library-head app-web-toolbar"
-        style={{ display: 'flex', alignItems: 'center', gap: 4, height: 38, padding: '0 8px', borderBottom: '1px solid var(--border, #d9d9e0)', background: 'var(--panel, #fbfbfc)', flex: '0 0 auto' }}
+        style={{ display: 'flex', alignItems: 'center', gap: 4, height: 35, padding: '0 8px', borderBottom: '1px solid var(--border, #d9d9e0)', background: 'var(--panel, #fbfbfc)', flex: '0 0 auto' }}
       >
         <button
           type="button"
@@ -1091,19 +1096,37 @@ export default function WebPage({ tab }) {
               background: 'transparent',
               color: 'var(--text, #33333a)',
               fontFamily: '"Lilex", ui-monospace, monospace',
-              fontSize: 9.5,
+              fontSize: 12.4,
               outline: 'none',
             }}
           />
-          <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{web?.display || site}</span>
         </form>
-        {loading && (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
-            <span className="app-spinner" />
-            {t('加载中', 'Loading')}
-          </span>
-        )}
-        <span style={{ ...MONO, marginLeft: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{url.replace(/^https?:\/\//, '').slice(0, 40)}</span>
+        <button
+          type="button"
+          className="app-icon-button"
+          aria-label={t('添加书签', 'Add bookmark')}
+          title={t('添加书签', 'Add bookmark')}
+          onClick={() => {
+            setStarred((value) => !value)
+            dispatch({
+              type: 'NOTICE',
+              text: starred ? t('已取消书签', 'Bookmark removed') : t('已添加书签', 'Bookmark added'),
+              kind: 'success',
+            })
+          }}
+          style={{ color: starred ? 'var(--accent)' : 'var(--muted)' }}
+        >
+          <Icon name={starred ? 'star-filled' : 'star'} size={13} />
+        </button>
+        <button
+          type="button"
+          className="app-icon-button"
+          aria-label={t('在系统浏览器中打开', 'Open in system browser')}
+          title={t('在系统浏览器中打开', 'Open in system browser')}
+          onClick={() => dispatch({ type: 'NOTICE', text: t('演示：不会打开外部浏览器', 'Demo: external browser is not opened'), kind: 'info' })}
+        >
+          <Icon name="external-link" size={13} />
+        </button>
       </div>
 
       <div
@@ -1112,7 +1135,7 @@ export default function WebPage({ tab }) {
           flex: 1,
           minHeight: 0,
           overflowY: 'auto',
-          background: SITE_STYLE[site].bg,
+          background: siteStyle(site).bg,
           opacity: loading ? 0.55 : 1,
           transition: 'opacity .14s ease',
         }}
@@ -1123,7 +1146,7 @@ export default function WebPage({ tab }) {
         ) : (
           <SiteList site={site} filter={filter} setFilter={setFilter} onOpen={pushPaper} />
         )}
-        <div style={{ padding: '0 22px 16px', textAlign: 'center', color: SITE_STYLE[site].muted, fontSize: 8.5 }}>
+        <div style={{ padding: '0 22px 16px', textAlign: 'center', color: siteStyle(site).muted, fontSize: 11.1 }}>
           {t('这是 OpenLiterature 的本地模拟页面，不加载真实站点。', 'This is a local OpenLiterature mock page; the real site is not loaded.')}
           <span style={{ margin: '0 6px' }}>·</span>
           {web?.url}

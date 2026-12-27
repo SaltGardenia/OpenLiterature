@@ -38,12 +38,12 @@ const C = {
     margin: 0,
     color: 'var(--accent, #2f6fdd)',
     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-    fontSize: 8.5,
+    fontSize: 11.1,
     letterSpacing: '0.09em',
     textTransform: 'uppercase',
   },
   title: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 26, lineHeight: 1.2, fontWeight: 600 },
-  sub: { margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 },
+  sub: { margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 },
   actions: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' },
   grid: {
     flex: 1,
@@ -68,12 +68,12 @@ const C = {
   },
   cardHead: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
   cardTitle: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 13, fontWeight: 600 },
-  cardSub: { margin: '4px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 9.5, lineHeight: 1.55 },
-  small: { color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.5 },
-  hint: { color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.5 },
-  hintWarn: { color: 'var(--yellow, #9a7417)', fontSize: 9, lineHeight: 1.5 },
-  field: { display: 'flex', flexDirection: 'column', gap: 6, color: 'var(--text, #33333a)', fontSize: 10 },
-  fieldLabel: { color: 'var(--text-strong, #141418)', fontSize: 10, fontWeight: 500 },
+  cardSub: { margin: '4px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 12.4, lineHeight: 1.55 },
+  small: { color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.5 },
+  hint: { color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.5 },
+  hintWarn: { color: 'var(--yellow, #9a7417)', fontSize: 11.7, lineHeight: 1.5 },
+  field: { display: 'flex', flexDirection: 'column', gap: 6, color: 'var(--text, #33333a)', fontSize: 13 },
+  fieldLabel: { color: 'var(--text-strong, #141418)', fontSize: 13, fontWeight: 500 },
   input: {
     width: '100%',
     minHeight: 30,
@@ -82,7 +82,7 @@ const C = {
     borderRadius: 6,
     background: 'var(--elevated, #ffffff)',
     color: 'var(--text, #33333a)',
-    fontSize: 10.5,
+    fontSize: 13.7,
     lineHeight: 1.55,
     resize: 'vertical',
   },
@@ -113,14 +113,14 @@ const C = {
     color: 'var(--accent, #2f6fdd)',
   },
   choiceCopy: { display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 },
-  choiceTitle: { color: 'var(--text-strong, #141418)', fontSize: 11, fontWeight: 600 },
+  choiceTitle: { color: 'var(--text-strong, #141418)', fontSize: 14.3, fontWeight: 600 },
   serviceFoot: {
     display: 'flex',
     alignItems: 'center',
     gap: 10,
     paddingTop: 2,
     color: 'var(--faint, #9b9ba5)',
-    fontSize: 8.5,
+    fontSize: 11.1,
     lineHeight: 1.5,
   },
   sourceStrip: {
@@ -137,7 +137,7 @@ const C = {
   sourceTitle: {
     overflow: 'hidden',
     color: 'var(--text-strong, #141418)',
-    fontSize: 10,
+    fontSize: 13,
     fontWeight: 600,
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
@@ -146,21 +146,21 @@ const C = {
     overflow: 'hidden',
     color: 'var(--faint, #9b9ba5)',
     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-    fontSize: 8,
+    fontSize: 10.4,
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
   switchList: { display: 'flex', flexDirection: 'column', gap: 10 },
   switchField: { display: 'flex', alignItems: 'center', gap: 12 },
   switchCopy: { display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 },
-  switchCopyTitle: { color: 'var(--text-strong, #141418)', fontSize: 10.5, fontWeight: 500 },
+  switchCopyTitle: { color: 'var(--text-strong, #141418)', fontSize: 13.7, fontWeight: 500 },
   progressHead: {
     display: 'flex',
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: 10,
     color: 'var(--muted, #6e6e78)',
-    fontSize: 9.5,
+    fontSize: 12.4,
   },
   progressTrack: {
     height: 8,
@@ -183,8 +183,8 @@ const C = {
     padding: '11px 12px',
     borderRadius: 8,
   },
-  resultHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: 'var(--green, #35894a)', fontSize: 9 },
-  resultMeta: { color: 'var(--muted, #6e6e78)', fontSize: 8.5 },
+  resultHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: 'var(--green, #35894a)', fontSize: 11.7 },
+  resultMeta: { color: 'var(--muted, #6e6e78)', fontSize: 11.1 },
   fileList: { display: 'flex', flexDirection: 'column', gap: 6, margin: 0, padding: 0, listStyle: 'none' },
   fileRow: {
     display: 'flex',
@@ -196,8 +196,8 @@ const C = {
     background: 'var(--elevated, #ffffff)',
   },
   fileMeta: { display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 },
-  fileName: { color: 'var(--text-strong, #141418)', fontSize: 10, fontWeight: 600 },
-  fileSub: { color: 'var(--faint, #9b9ba5)', fontSize: 8.5 },
+  fileName: { color: 'var(--text-strong, #141418)', fontSize: 13, fontWeight: 600 },
+  fileSub: { color: 'var(--faint, #9b9ba5)', fontSize: 11.1 },
   sample: { display: 'grid', gap: 8 },
   samplePane: {
     display: 'flex',
@@ -217,19 +217,19 @@ const C = {
     overflow: 'hidden',
     color: 'var(--faint, #9b9ba5)',
     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-    fontSize: 8,
+    fontSize: 10.4,
     letterSpacing: '0.06em',
     textOverflow: 'ellipsis',
     textTransform: 'uppercase',
     whiteSpace: 'nowrap',
   },
-  sampleText: { margin: 0, color: 'var(--text, #33333a)', fontSize: 9.5, lineHeight: 1.7 },
+  sampleText: { margin: 0, color: 'var(--text, #33333a)', fontSize: 12.4, lineHeight: 1.7 },
   sampleFoot: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
     color: 'var(--faint, #9b9ba5)',
-    fontSize: 8.5,
+    fontSize: 11.1,
     lineHeight: 1.5,
   },
   empty: {
@@ -280,7 +280,7 @@ function Choice({ active, onClick, disabled = false, children, style }) {
       className={`app-pill app-choice-pill ${active ? 'active' : ''}`}
       aria-pressed={active}
       disabled={disabled}
-      style={{ height: 27, fontSize: 9.5, ...style }}
+      style={{ height: 27, fontSize: 12.4, ...style }}
       onClick={onClick}
     >
       {active && <Icon name="check" size={9} />}
@@ -560,7 +560,7 @@ export default function FullTranslatePage() {
                   {t(`${pageCount} 页`, `${pageCount} pages`)}
                 </small>
               </div>
-              <span className="app-pill small" style={{ height: 21, fontSize: 8.5 }}>{t('源文件', 'Source')}</span>
+              <span className="app-pill small" style={{ height: 21, fontSize: 11.1 }}>{t('源文件', 'Source')}</span>
             </div>
           </Card>
 
@@ -743,7 +743,7 @@ export default function FullTranslatePage() {
                   <span style={C.resultMeta}>
                     {full.result.pages} {t('页', 'pages')} · {targetLabel(full.result.target, t)}
                   </span>
-                  <em style={{ marginLeft: 'auto', fontStyle: 'normal', color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
+                  <em style={{ marginLeft: 'auto', fontStyle: 'normal', color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>
                     {formatStamp(full.result.finishedAt)}
                   </em>
                 </div>
@@ -819,7 +819,7 @@ export default function FullTranslatePage() {
                   'YouyaYi aligns paragraphs between source and translation; the demo shows one abstract passage.',
                 )}
               </span>
-              <span className="app-pill small" style={{ height: 21, fontSize: 8.5 }}>
+              <span className="app-pill small" style={{ height: 21, fontSize: 11.1 }}>
                 {full.layout === 'alternate' ? t('逐页交替', 'Page by page') : t('同页对照', 'Same page')}
               </span>
             </div>

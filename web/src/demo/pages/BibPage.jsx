@@ -13,7 +13,7 @@ const CARD = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: 'var(--mono, ui-monospace, monospace)',
-  fontSize: 8.5,
+  fontSize: 11.1,
   letterSpacing: '0.08em',
   textTransform: 'uppercase',
 }
@@ -162,7 +162,7 @@ function KeyInput({ value, onCommit }) {
         background: 'var(--bg, #f7f7f9)',
         color: 'var(--text, #3a3a41)',
         fontFamily: 'var(--mono, monospace)',
-        fontSize: 8.5,
+        fontSize: 11.1,
         outline: 'none',
       }}
     />
@@ -365,7 +365,7 @@ export default function BibPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text, #3a3a41)', fontSize: 26, lineHeight: 1.2, fontWeight: 600 }}>
             {t('导出 BibTeX', 'Export BibTeX')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 700, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 700, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '按公式生成引用键、固定个别条目，并实时预览与书库同步的 .bib 文件。',
               'Generate citation keys from a formula, pin individual entries, and preview the .bib file live.',
@@ -374,7 +374,7 @@ export default function BibPage() {
         </div>
 
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          <span style={{ ...MONO, display: 'inline-flex', alignItems: 'center', gap: 6, height: 25, padding: '0 9px', borderRadius: 999, border: '1px solid var(--border, #dcdce2)', background: 'var(--panel, #ffffff)', color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+          <span style={{ ...MONO, display: 'inline-flex', alignItems: 'center', gap: 6, height: 25, padding: '0 9px', borderRadius: 999, border: '1px solid var(--border, #dcdce2)', background: 'var(--panel, #ffffff)', color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
             {formatCount(entries.length)} {t('条', 'entries')}
             <span>·</span>
             {t('固定', 'pinned')} {formatCount(pinnedCount)}
@@ -395,7 +395,7 @@ export default function BibPage() {
               border: '1px solid var(--border, #dcdce2)',
               background: 'var(--panel, #ffffff)',
               color: 'var(--text, #3a3a41)',
-              fontSize: 9.5,
+              fontSize: 12.4,
               cursor: code ? 'pointer' : 'default',
               opacity: code ? 1 : 0.5,
             }}
@@ -417,7 +417,7 @@ export default function BibPage() {
               border: '1px solid var(--accent, #2f6fdd)',
               background: 'var(--accent, #2f6fdd)',
               color: 'var(--bg, #f7f7f9)',
-              fontSize: 9.5,
+              fontSize: 12.4,
               cursor: code ? 'pointer' : 'default',
               opacity: code ? 1 : 0.5,
             }}
@@ -434,8 +434,8 @@ export default function BibPage() {
           style={{ ...CARD, width: 320, flex: '0 0 320px', minHeight: 0, overflowY: 'auto', padding: 14 }}
         >
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, marginBottom: 10 }}>
-            <span style={{ color: 'var(--text, #3a3a41)', fontSize: 12, fontWeight: 600 }}>{t('导出设置', 'Export settings')}</span>
-            <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+            <span style={{ color: 'var(--text, #3a3a41)', fontSize: 15.6, fontWeight: 600 }}>{t('导出设置', 'Export settings')}</span>
+            <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
               {bib.scope === 'filter' ? filterLabel : bib.scope === 'selected' ? state.selectedId?.slice(0, 18) || '—' : t('全库', 'Library')}
             </span>
           </div>
@@ -463,12 +463,12 @@ export default function BibPage() {
                     border: `1px solid ${active ? 'var(--accent, #2f6fdd)' : 'var(--border, #dcdce2)'}`,
                     background: active ? 'var(--accent, #2f6fdd)' : 'var(--panel, #ffffff)',
                     color: active ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                    fontSize: 9,
+                    fontSize: 11.7,
                     cursor: 'pointer',
                   }}
                 >
                   {entry.label}
-                  <span style={{ ...MONO, fontSize: 7.5, opacity: 0.72 }}>{scopeCounts[entry.id]}</span>
+                  <span style={{ ...MONO, fontSize: 9.8, opacity: 0.72 }}>{scopeCounts[entry.id]}</span>
                 </button>
               )
             })}
@@ -489,7 +489,7 @@ export default function BibPage() {
               background: 'var(--bg, #f7f7f9)',
               color: 'var(--text, #3a3a41)',
               fontFamily: 'var(--mono, monospace)',
-              fontSize: 9,
+              fontSize: 11.7,
               outline: 'none',
               boxSizing: 'border-box',
             }}
@@ -513,7 +513,7 @@ export default function BibPage() {
                     background: active ? 'var(--bg, #f7f7f9)' : 'var(--panel, #ffffff)',
                     color: active ? 'var(--accent, #2f6fdd)' : 'var(--muted, #6e6e78)',
                     fontFamily: 'var(--mono, monospace)',
-                    fontSize: 7.5,
+                    fontSize: 9.8,
                     textAlign: 'left',
                     cursor: 'pointer',
                   }}
@@ -524,7 +524,7 @@ export default function BibPage() {
               )
             })}
           </div>
-          <p style={{ margin: '7px 0 12px', color: 'var(--faint, #9b9ba5)', fontSize: 8, lineHeight: 1.5 }}>
+          <p style={{ margin: '7px 0 12px', color: 'var(--faint, #9b9ba5)', fontSize: 10.4, lineHeight: 1.5 }}>
             {t('修改公式只影响自动生成的键；已固定的键保持不变。', 'Changing the formula only regenerates automatic keys; pinned keys stay fixed.')}
           </p>
 
@@ -540,7 +540,7 @@ export default function BibPage() {
               ['keywords', t('关键词', 'Keywords')],
             ].map(([key, label]) => (
               <div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 2px' }}>
-                <span style={{ flex: 1, color: 'var(--text, #3a3a41)', fontSize: 9.5 }}>{label}</span>
+                <span style={{ flex: 1, color: 'var(--text, #3a3a41)', fontSize: 12.4 }}>{label}</span>
                 <Switch checked={Boolean(bib[key])} label={label} onChange={(value) => toggleOption(key, value)} />
               </div>
             ))}
@@ -561,7 +561,7 @@ export default function BibPage() {
               background: 'var(--bg, #f7f7f9)',
               color: 'var(--text, #3a3a41)',
               fontFamily: 'var(--mono, monospace)',
-              fontSize: 9,
+              fontSize: 11.7,
               outline: 'none',
               boxSizing: 'border-box',
             }}
@@ -569,15 +569,15 @@ export default function BibPage() {
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0 5px' }}>
             <div style={{ flex: 1 }}>
-              <div style={{ color: 'var(--text, #3a3a41)', fontSize: 9.5 }}>{t('随书库自动更新', 'Keep updated')}</div>
-              <div style={{ color: 'var(--faint, #9b9ba5)', fontSize: 7.5, marginTop: 1 }}>
+              <div style={{ color: 'var(--text, #3a3a41)', fontSize: 12.4 }}>{t('随书库自动更新', 'Keep updated')}</div>
+              <div style={{ color: 'var(--faint, #9b9ba5)', fontSize: 9.8, marginTop: 1 }}>
                 {bib.autoUpdate ? t('状态变化时重写导出文件', 'Rewrite the file when the library changes') : t('默认关闭，按需手动导出', 'Off by default; export on demand')}
               </div>
             </div>
             <Switch checked={bib.autoUpdate} label={t('随书库自动更新', 'Keep updated')} onChange={toggleAuto} />
           </div>
 
-          <div style={{ marginTop: 10, padding: '8px 9px', borderRadius: 6, background: 'var(--bg, #f7f7f9)', color: 'var(--faint, #9b9ba5)', fontSize: 7.8, lineHeight: 1.6, wordBreak: 'break-all' }}>
+          <div style={{ marginTop: 10, padding: '8px 9px', borderRadius: 6, background: 'var(--bg, #f7f7f9)', color: 'var(--faint, #9b9ba5)', fontSize: 10.1, lineHeight: 1.6, wordBreak: 'break-all' }}>
             <div style={{ ...SECTION_LABEL, marginBottom: 3 }}>{t('导出目标', 'TARGET')}</div>
             {target}
             <div style={{ marginTop: 4 }}>
@@ -592,12 +592,12 @@ export default function BibPage() {
         <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
           <section className="app-card app-bib-table-card" style={{ ...CARD, flex: 1, minHeight: 220, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', borderBottom: '1px solid var(--border, #dcdce2)', flexWrap: 'wrap' }}>
-              <span style={{ color: 'var(--text, #3a3a41)', fontSize: 10.5, fontWeight: 600 }}>{t('条目与引用键', 'Entries and citation keys')}</span>
-              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+              <span style={{ color: 'var(--text, #3a3a41)', fontSize: 13.7, fontWeight: 600 }}>{t('条目与引用键', 'Entries and citation keys')}</span>
+              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                 {t('点击键可直接编辑', 'Click a key to edit')}
               </span>
               {duplicateKeys.size > 0 && (
-                <span style={{ color: 'var(--yellow, #9a7417)', fontSize: 8 }}>
+                <span style={{ color: 'var(--yellow, #9a7417)', fontSize: 10.4 }}>
                   {t(`${duplicateKeys.size} 个重复键`, `${duplicateKeys.size} duplicate keys`)}
                 </span>
               )}
@@ -608,7 +608,7 @@ export default function BibPage() {
                     value={bib.search}
                     placeholder={t('筛选标题、作者、引用键…', 'Filter title, author, key…')}
                     onChange={(event) => dispatch({ type: 'SET_BIB', patch: { search: event.target.value } })}
-                    style={{ width: 160, border: 0, outline: 0, background: 'transparent', color: 'var(--text, #3a3a41)', fontSize: 8.5 }}
+                    style={{ width: 160, border: 0, outline: 0, background: 'transparent', color: 'var(--text, #3a3a41)', fontSize: 11.1 }}
                   />
                 </label>
                 <button
@@ -638,7 +638,7 @@ export default function BibPage() {
                     borderBottom: '1px solid var(--border, #dcdce2)',
                     background: 'var(--panel, #ffffff)',
                     color: 'var(--faint, #9b9ba5)',
-                    fontSize: 7.5,
+                    fontSize: 9.8,
                   }}
                 >
                   <span>{t('标题 / 作者', 'TITLE / AUTHORS')}</span>
@@ -649,7 +649,7 @@ export default function BibPage() {
                 </div>
 
                 {entries.length === 0 ? (
-                  <div style={{ padding: '20px 12px', color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>
+                  <div style={{ padding: '20px 12px', color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>
                     {t('当前范围没有可导出的条目。', 'No entries in the current scope.')}
                   </div>
                 ) : (
@@ -671,17 +671,17 @@ export default function BibPage() {
                         <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                           <i style={{ width: 4, height: 18, borderRadius: 1, background: typeColor(item.type), flex: '0 0 auto' }} />
                           <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                            <span title={item.title} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text, #3a3a41)', fontSize: 9.5 }}>
+                            <span title={item.title} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text, #3a3a41)', fontSize: 12.4 }}>
                               {item.title}
                             </span>
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                               {creatorLine(item, state.language, 3)}
                             </span>
                           </span>
                         </span>
                         <KeyInput key={`${item.key}:${keyFor(item)}`} value={keyFor(item)} onCommit={(value) => commitKey(item, value)} />
-                        <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8.5 }}>{item.year || '—'}</span>
-                        <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 8.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.1 }}>{item.year || '—'}</span>
+                        <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 11.1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {t(item.typeLabel, TYPE_EN[item.type] || item.type)}
                         </span>
                         <span style={{ textAlign: 'right' }}>
@@ -702,7 +702,7 @@ export default function BibPage() {
                               background: duplicate ? '#c4454514' : pinned ? 'var(--bg, #f7f7f9)' : 'transparent',
                               color: duplicate ? 'var(--red, #c44545)' : pinned ? 'var(--accent, #2f6fdd)' : 'var(--faint, #9b9ba5)',
                               fontFamily: 'var(--mono, monospace)',
-                              fontSize: 6.8,
+                              fontSize: 8.8,
                               cursor: pinned ? 'pointer' : 'default',
                             }}
                           >
@@ -715,7 +715,7 @@ export default function BibPage() {
                 )}
               </div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 7.5, ...MONO }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 9.8, ...MONO }}>
               <span>{t(`显示 ${entries.length} 条`, `${entries.length} entries`)}</span>
               <span>·</span>
               <span>{t(`固定 ${pinnedCount} 条`, `${pinnedCount} pinned`)}</span>
@@ -727,12 +727,12 @@ export default function BibPage() {
 
           <section className="app-card app-bib-source" style={{ ...CARD, height: 236, flex: '0 0 236px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', borderBottom: '1px solid var(--border, #dcdce2)' }}>
-              <span style={{ color: 'var(--text, #3a3a41)', fontSize: 10.5, fontWeight: 600 }}>{t('BibTeX 预览', 'BibTeX preview')}</span>
-              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+              <span style={{ color: 'var(--text, #3a3a41)', fontSize: 13.7, fontWeight: 600 }}>{t('BibTeX 预览', 'BibTeX preview')}</span>
+              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                 {entries.length} {t('条', 'entries')} · {sizeLabel}
               </span>
               <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>{fileName}</span>
+                <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>{fileName}</span>
                 <button
                   type="button"
                   onClick={copyAll}
@@ -747,7 +747,7 @@ export default function BibPage() {
                     borderRadius: 4,
                     background: 'var(--panel, #ffffff)',
                     color: 'var(--text, #3a3a41)',
-                    fontSize: 8.5,
+                    fontSize: 11.1,
                     cursor: code ? 'pointer' : 'default',
                     opacity: code ? 1 : 0.5,
                   }}
@@ -768,7 +768,7 @@ export default function BibPage() {
                 background: 'var(--bg, #f7f7f9)',
                 color: 'var(--text, #3a3a41)',
                 fontFamily: 'var(--mono, monospace)',
-                fontSize: 8.5,
+                fontSize: 11.1,
                 lineHeight: 1.55,
                 whiteSpace: 'pre',
               }}
@@ -776,7 +776,7 @@ export default function BibPage() {
               {code || t('暂无可预览的内容。', 'Nothing to preview.')}
             </pre>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 10px', borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 10px', borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {t('写入', 'Write to')} {target}
               </span>

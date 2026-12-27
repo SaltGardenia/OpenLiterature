@@ -10,7 +10,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -30,14 +30,14 @@ const INPUT = {
   borderRadius: 6,
   background: 'var(--bg, #f5f5f8)',
   color: 'var(--text, #33333a)',
-  fontSize: 11,
+  fontSize: 14.3,
   outline: 'none',
 }
 
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -132,7 +132,7 @@ export default function SkillsPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 24, lineHeight: 1.2, fontWeight: 600 }}>
             {t('技能', 'Skills')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 640, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 640, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '从本机文件夹或 Markdown 文件导入 SKILL.md，Agent 会在对话中自动发现这些技能。',
               'Import SKILL.md files from local folders or Markdown files. The agent discovers them automatically.',
@@ -159,7 +159,7 @@ export default function SkillsPage() {
                 <span style={SECTION_LABEL}>{t('导入路径', 'IMPORT PATHS')}</span>
                 <span className="app-count-mono">{state.skillsPaths.length}</span>
                 <span style={{ flex: 1 }} />
-                <span style={{ ...HINT, fontSize: 8.5 }}>{t('可以是文件夹或 SKILL.md', 'A folder or a SKILL.md file')}</span>
+                <span style={{ ...HINT, fontSize: 11.1 }}>{t('可以是文件夹或 SKILL.md', 'A folder or a SKILL.md file')}</span>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -179,10 +179,10 @@ export default function SkillsPage() {
                   >
                     <Icon name="folder" size={12} />
                     <span style={{ flex: 1, minWidth: 0 }}>
-                      <span style={{ ...MONO, display: 'block', overflow: 'hidden', color: 'var(--text, #33333a)', fontSize: 9.5, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span style={{ ...MONO, display: 'block', overflow: 'hidden', color: 'var(--text, #33333a)', fontSize: 12.4, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {row.path}
                       </span>
-                      <span style={{ color: row.count ? 'var(--green, #35894a)' : 'var(--yellow, #9a7417)', fontSize: 8.5 }}>
+                      <span style={{ color: row.count ? 'var(--green, #35894a)' : 'var(--yellow, #9a7417)', fontSize: 11.1 }}>
                         {row.count ? t(`${row.count} 个技能`, `${row.count} skills`) : t('未识别到技能', 'No skills found')}
                       </span>
                     </span>
@@ -200,7 +200,7 @@ export default function SkillsPage() {
                   </div>
                 ))}
                 {state.skillsPaths.length === 0 && (
-                  <div style={{ padding: '8px 2px', color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>
+                  <div style={{ padding: '8px 2px', color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>
                     {t('尚未添加额外路径；书库自带的 skills 目录仍然可用。', 'No extra paths yet; the library’s built-in skills folder is still scanned.')}
                   </div>
                 )}
@@ -209,7 +209,7 @@ export default function SkillsPage() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 9 }}>
                 <input
                   className="app-field-input"
-                  style={{ ...INPUT, ...MONO, flex: 1, fontSize: 9.5 }}
+                  style={{ ...INPUT, ...MONO, flex: 1, fontSize: 12.4 }}
                   value={pathInput}
                   placeholder={t('~/Documents/…/skills 或 …/SKILL.md', '~/Documents/…/skills or …/SKILL.md')}
                   onChange={(event) => setPathInput(event.target.value)}
@@ -222,7 +222,7 @@ export default function SkillsPage() {
                   {t('添加', 'Add')}
                 </button>
               </div>
-              <p style={{ ...HINT, fontSize: 8.5, marginTop: 7 }}>
+              <p style={{ ...HINT, fontSize: 11.1, marginTop: 7 }}>
                 {t(
                   '也支持仓库内的 .agents/skills、.claude/skills 等嵌套目录。',
                   'Nested layouts such as .agents/skills and .claude/skills are also supported.',
@@ -235,7 +235,7 @@ export default function SkillsPage() {
               <span className="app-count-mono">{state.skills.length}</span>
               <span style={{ flex: 1 }} />
               {scannedAt && (
-                <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
+                <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>
                   {t('最近扫描', 'Last scan')} {scannedAt}
                 </span>
               )}
@@ -245,7 +245,7 @@ export default function SkillsPage() {
               <div className="app-page-empty" style={{ minHeight: 180, border: '1px dashed var(--border, #d9d9e0)', borderRadius: 9 }}>
                 <Icon name="book-open" size={26} />
                 <p style={{ margin: 0 }}>{t('还没有发现技能', 'No skills discovered yet')}</p>
-                <span style={{ fontSize: 10 }}>{t('每个技能需要一个带 name 和 description 的 SKILL.md。', 'Each skill needs a SKILL.md with a name and description.')}</span>
+                <span style={{ fontSize: 13 }}>{t('每个技能需要一个带 name 和 description 的 SKILL.md。', 'Each skill needs a SKILL.md with a name and description.')}</span>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
@@ -275,18 +275,18 @@ export default function SkillsPage() {
                         </span>
                         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                            <strong style={{ ...MONO, color: 'var(--text-strong, #141418)', fontSize: 11.5 }}>{skill.name}</strong>
-                            <span className="app-pill" style={{ height: 20, fontSize: 8.5 }}>SKILL.md</span>
+                            <strong style={{ ...MONO, color: 'var(--text-strong, #141418)', fontSize: 15 }}>{skill.name}</strong>
+                            <span className="app-pill" style={{ height: 20, fontSize: 11.1 }}>SKILL.md</span>
                           </div>
-                          <p style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 10, lineHeight: 1.55 }}>{skill.description}</p>
-                          <span style={{ ...MONO, overflow: 'hidden', color: 'var(--faint, #9b9ba5)', fontSize: 8.5, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <p style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 13, lineHeight: 1.55 }}>{skill.description}</p>
+                          <span style={{ ...MONO, overflow: 'hidden', color: 'var(--faint, #9b9ba5)', fontSize: 11.1, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {skill.path}
                           </span>
                         </div>
                         <button
                           type="button"
                           className="app-btn ghost"
-                          style={{ height: 25, padding: '0 8px', fontSize: 9.5 }}
+                          style={{ height: 25, padding: '0 8px', fontSize: 12.4 }}
                           onClick={() => toggle(skill.name)}
                         >
                           {open ? t('收起', 'Hide') : t('查看 SKILL.md', 'View SKILL.md')}
@@ -303,7 +303,7 @@ export default function SkillsPage() {
                             borderTop: '1px solid var(--border-soft, #e9e9ef)',
                             background: 'var(--bg, #f5f5f8)',
                             color: 'var(--text, #33333a)',
-                            fontSize: 9,
+                            fontSize: 11.7,
                             lineHeight: 1.65,
                             whiteSpace: 'pre-wrap',
                             overflowX: 'auto',
@@ -323,7 +323,7 @@ export default function SkillsPage() {
             <div className="app-card app-skill-explainer" style={CARD}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 8 }}>
                 <Icon name="sparkles" size={13} />
-                <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11.5 }}>
+                <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 15 }}>
                   {t('技能是 Agent 的可复用工作流', 'Skills are reusable agent workflows')}
                 </strong>
               </div>
@@ -342,8 +342,8 @@ export default function SkillsPage() {
                   <div key={title} style={{ display: 'flex', gap: 7 }}>
                     <Icon name="check" size={10} />
                     <span style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                      <strong style={{ color: 'var(--text, #33333a)', fontSize: 9.5 }}>{title}</strong>
-                      <span style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8.5, lineHeight: 1.5 }}>{detail}</span>
+                      <strong style={{ color: 'var(--text, #33333a)', fontSize: 12.4 }}>{title}</strong>
+                      <span style={{ color: 'var(--faint, #9b9ba5)', fontSize: 11.1, lineHeight: 1.5 }}>{detail}</span>
                     </span>
                   </div>
                 ))}
@@ -354,9 +354,9 @@ export default function SkillsPage() {
               <div style={{ ...SECTION_LABEL, marginBottom: 7 }}>{t('扫描范围', 'SCAN SCOPE')}</div>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, marginBottom: 3 }}>
                 <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 18 }}>{state.skills.length}</strong>
-                <span style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>{t('个技能', 'skills')}</span>
+                <span style={{ color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>{t('个技能', 'skills')}</span>
               </div>
-              <p style={{ ...HINT, fontSize: 8.5 }}>
+              <p style={{ ...HINT, fontSize: 11.1 }}>
                 {t(
                   '内置的 <书库>/skills 与 config/skills 始终可用；添加的路径会追加扫描。',
                   'The built-in <library>/skills and config/skills folders are always scanned; added paths are appended.',

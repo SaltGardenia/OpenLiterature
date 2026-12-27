@@ -10,7 +10,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -30,14 +30,14 @@ const INPUT = {
   borderRadius: 6,
   background: 'var(--bg, #f5f5f8)',
   color: 'var(--text, #33333a)',
-  fontSize: 11,
+  fontSize: 14.3,
   outline: 'none',
 }
 
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -62,9 +62,9 @@ function formatTokenCount(value) {
 function Field({ label, hint, children }) {
   return (
     <div className="app-field" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-      <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10, fontWeight: 500 }}>{label}</span>
+      <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13, fontWeight: 500 }}>{label}</span>
       {children}
-      {hint ? <span style={{ ...HINT, fontSize: 8.5 }}>{hint}</span> : null}
+      {hint ? <span style={{ ...HINT, fontSize: 11.1 }}>{hint}</span> : null}
     </div>
   )
 }
@@ -72,7 +72,7 @@ function Field({ label, hint, children }) {
 function KeyStatus({ saved }) {
   const { t } = useDemo()
   return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: saved ? 'var(--green, #35894a)' : 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: saved ? 'var(--green, #35894a)' : 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>
       <i style={{ width: 6, height: 6, borderRadius: 999, background: saved ? 'var(--green, #35894a)' : 'var(--faint, #9b9ba5)' }} />
       {saved ? t('已保存', 'Saved') : t('未保存', 'Not saved')}
     </span>
@@ -112,7 +112,7 @@ function ProviderForm({ editing, provider, onCancel, onSave }) {
   return (
     <div className="app-provider-form" style={{ ...CARD, borderColor: 'var(--accent, #2f6fdd)' }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 11 }}>
-        <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 12 }}>
+        <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 15.6 }}>
           {editing ? t('编辑供应商', 'Edit provider') : t('添加供应商', 'Add provider')}
         </strong>
         <span style={HINT}>
@@ -128,7 +128,7 @@ function ProviderForm({ editing, provider, onCancel, onSave }) {
         <Field label="Base URL">
           <input
             className="app-field-input"
-            style={{ ...INPUT, ...MONO, fontSize: 10 }}
+            style={{ ...INPUT, ...MONO, fontSize: 13 }}
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
             placeholder="https://api.deepseek.com/v1"
@@ -154,7 +154,7 @@ function ProviderForm({ editing, provider, onCancel, onSave }) {
       <Field label={t('模型（逗号分隔，可选）', 'Models (comma separated, optional)')}>
         <input
           className="app-field-input"
-          style={{ ...INPUT, ...MONO, fontSize: 10 }}
+          style={{ ...INPUT, ...MONO, fontSize: 13 }}
           value={models}
           onChange={(event) => setModels(event.target.value)}
           placeholder="deepseek-chat, deepseek-reasoner"
@@ -168,7 +168,7 @@ function ProviderForm({ editing, provider, onCancel, onSave }) {
             border: '1px solid var(--red, #c44545)',
             borderRadius: 5,
             color: 'var(--red, #c44545)',
-            fontSize: 9.5,
+            fontSize: 12.4,
           }}
         >
           {error}
@@ -245,26 +245,26 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
         </span>
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-            <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 12 }}>{provider.name}</strong>
-            {activeProvider && <span className="app-pill active" style={{ height: 20, fontSize: 8.5 }}>{t('使用中', 'ACTIVE')}</span>}
+            <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 15.6 }}>{provider.name}</strong>
+            {activeProvider && <span className="app-pill active" style={{ height: 20, fontSize: 11.1 }}>{t('使用中', 'ACTIVE')}</span>}
             <span className="app-count-mono">{provider.models.length} {t('个模型', 'models')}</span>
             <KeyStatus saved={provider.apiKeySaved} />
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <Icon name="network" size={10} />
-            <span style={{ ...MONO, overflow: 'hidden', color: 'var(--faint, #9b9ba5)', fontSize: 8.5, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span style={{ ...MONO, overflow: 'hidden', color: 'var(--faint, #9b9ba5)', fontSize: 11.1, textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {provider.baseUrl}
             </span>
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: '0 0 auto' }}>
-          <button type="button" className="app-btn" style={{ height: 26, padding: '0 9px', fontSize: 10 }} onClick={onEdit}>
+          <button type="button" className="app-btn" style={{ height: 26, padding: '0 9px', fontSize: 13 }} onClick={onEdit}>
             {t('编辑', 'Edit')}
           </button>
           <button
             type="button"
             className="app-btn danger"
-            style={{ height: 26, padding: '0 8px', fontSize: 10 }}
+            style={{ height: 26, padding: '0 8px', fontSize: 13 }}
             onClick={() => setConfirm(true)}
           >
             {t('删除', 'Delete')}
@@ -294,16 +294,16 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
           }}
         >
           <Icon name="info" size={12} />
-          <span style={{ flex: 1, color: 'var(--red, #c44545)', fontSize: 10 }}>
+          <span style={{ flex: 1, color: 'var(--red, #c44545)', fontSize: 13 }}>
             {t(`删除「${provider.name}」及其模型配置？`, `Delete “${provider.name}” and its model config?`)}
           </span>
-          <button type="button" className="app-btn" style={{ height: 25, fontSize: 10 }} onClick={() => setConfirm(false)}>
+          <button type="button" className="app-btn" style={{ height: 25, fontSize: 13 }} onClick={() => setConfirm(false)}>
             {t('取消', 'Cancel')}
           </button>
           <button
             type="button"
             className="app-btn danger"
-            style={{ height: 25, fontSize: 10 }}
+            style={{ height: 25, fontSize: 13 }}
             onClick={() => {
               setConfirm(false)
               onDelete()
@@ -317,7 +317,7 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
       {expanded && (
         <div style={{ marginTop: 11, borderTop: '1px solid var(--border-soft, #e9e9ef)', paddingTop: 4 }}>
           {provider.models.length === 0 ? (
-            <div style={{ padding: '10px 0', color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>
+            <div style={{ padding: '10px 0', color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>
               {t('未配置模型。', 'No models configured.')}
             </div>
           ) : (
@@ -352,14 +352,14 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
                     style={{ accentColor: 'var(--accent, #2f6fdd)', margin: 0 }}
                     aria-label={t(`使用 ${model}`, `Use ${model}`)}
                   />
-                  <span style={{ ...MONO, display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, color: selected ? 'var(--accent, #2f6fdd)' : 'var(--text, #33333a)', fontSize: 10 }}>
+                  <span style={{ ...MONO, display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, color: selected ? 'var(--accent, #2f6fdd)' : 'var(--text, #33333a)', fontSize: 13 }}>
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model}</span>
-                    {selected && <span className="app-pill active" style={{ height: 18, padding: '0 6px', fontSize: 8 }}>{t('当前', 'ON')}</span>}
+                    {selected && <span className="app-pill active" style={{ height: 18, padding: '0 6px', fontSize: 10.4 }}>{t('当前', 'ON')}</span>}
                   </span>
                   <label
                     className="app-model-limit"
                     onClick={(event) => event.stopPropagation()}
-                    style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}
+                    style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}
                   >
                     <span>{t('上下文', 'Context')}</span>
                     <input
@@ -384,12 +384,12 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
                         borderRadius: 4,
                         background: 'var(--bg, #f5f5f8)',
                         color: 'var(--text, #33333a)',
-                        fontSize: 9,
+                        fontSize: 11.7,
                         textAlign: 'right',
                       }}
                     />
                   </label>
-                  <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8.5, textAlign: 'right' }}>
+                  <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.1, textAlign: 'right' }}>
                     {formatTokens(limit ?? DEFAULT_CONTEXT_LIMIT)} tokens
                   </span>
                 </div>
@@ -399,7 +399,7 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 7 }}>
             <input
               className="app-field-input"
-              style={{ ...INPUT, height: 26, ...MONO, fontSize: 9.5 }}
+              style={{ ...INPUT, height: 26, ...MONO, fontSize: 12.4 }}
               value={newModel}
               placeholder={t('添加模型名称，回车保存', 'Add a model name, press Enter')}
               onChange={(event) => setNewModel(event.target.value)}
@@ -408,7 +408,7 @@ function ProviderCard({ provider, expanded, onToggle, onEdit, onDelete }) {
               }}
               onClick={(event) => event.stopPropagation()}
             />
-            <button type="button" className="app-btn" style={{ height: 26, fontSize: 10 }} onClick={addModel}>
+            <button type="button" className="app-btn" style={{ height: 26, fontSize: 13 }} onClick={addModel}>
               <Icon name="plus" size={10} />
               {t('添加模型', 'Add model')}
             </button>
@@ -501,7 +501,7 @@ export default function ModelsPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 24, lineHeight: 1.2, fontWeight: 600 }}>
             {t('模型', 'Models')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 620, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 620, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '配置右侧栏 Agent 使用的供应商与模型；API Key 只保存在本机。',
               'Providers and models for the sidebar agent. API keys stay on this machine.',
@@ -535,18 +535,18 @@ export default function ModelsPage() {
           }}
         >
           <Icon name="sparkles" size={14} />
-          <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('当前激活模型', 'Active model')}</span>
+          <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('当前激活模型', 'Active model')}</span>
           {activeProvider && state.activeModel ? (
             <>
-              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11.5 }}>{activeProvider.name}</strong>
-              <span style={{ ...MONO, color: 'var(--accent, #2f6fdd)', fontSize: 10.5 }}>{state.activeModel}</span>
+              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 15 }}>{activeProvider.name}</strong>
+              <span style={{ ...MONO, color: 'var(--accent, #2f6fdd)', fontSize: 13.7 }}>{state.activeModel}</span>
               <span style={{ flex: 1 }} />
               <span className="app-pill" style={{ height: 22, background: 'var(--panel, #fbfbfc)' }}>
                 {formatTokenCount(activeLimit)} tokens
               </span>
             </>
           ) : (
-            <span style={{ color: 'var(--faint, #9b9ba5)', fontSize: 10 }}>{t('尚未选择模型', 'No model selected')}</span>
+            <span style={{ color: 'var(--faint, #9b9ba5)', fontSize: 13 }}>{t('尚未选择模型', 'No model selected')}</span>
           )}
         </div>
 
@@ -564,7 +564,7 @@ export default function ModelsPage() {
           <span style={SECTION_LABEL}>{t('供应商', 'PROVIDERS')}</span>
           <span className="app-count-mono">{state.providers.length}</span>
           <span style={{ flex: 1 }} />
-          <span style={{ ...HINT, fontSize: 8.5 }}>{t('点击模型行可切换', 'Click a model row to switch')}</span>
+          <span style={{ ...HINT, fontSize: 11.1 }}>{t('点击模型行可切换', 'Click a model row to switch')}</span>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
@@ -599,7 +599,7 @@ export default function ModelsPage() {
             <div className="app-page-empty" style={{ minHeight: 140, border: '1px dashed var(--border, #d9d9e0)', borderRadius: 9 }}>
               <Icon name="sparkles" size={24} />
               <p style={{ margin: 0 }}>{t('还没有供应商', 'No providers yet')}</p>
-              <span style={{ fontSize: 10 }}>{t('添加一个 OpenAI 兼容接口开始使用。', 'Add an OpenAI-compatible endpoint to get started.')}</span>
+              <span style={{ fontSize: 13 }}>{t('添加一个 OpenAI 兼容接口开始使用。', 'Add an OpenAI-compatible endpoint to get started.')}</span>
             </div>
           )}
 
@@ -624,7 +624,7 @@ export default function ModelsPage() {
                 borderRadius: 9,
                 background: 'transparent',
                 color: 'var(--muted, #6e6e78)',
-                fontSize: 10.5,
+                fontSize: 13.7,
                 fontWeight: 600,
                 cursor: 'pointer',
               }}

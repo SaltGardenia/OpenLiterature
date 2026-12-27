@@ -95,7 +95,7 @@ export default function ItemPage({ tab }) {
       dispatch({ type: 'UPDATE_ITEM', key: item.key, patch: { type: aliases[label] || item.type, typeLabel: label || item.typeLabel } })
     } else if (field === 'authors') {
       const creators = value
-        .split(',')
+        .split(/[,;，\n]+/)
         .map((name) => name.trim())
         .filter(Boolean)
         .map((name) => {
@@ -152,37 +152,38 @@ export default function ItemPage({ tab }) {
           <div className="app-detail-actions">
             {item.paperUrl && (
               <a className="app-action-chip paper" href={item.paperUrl} target="_blank" rel="noreferrer">
-                <Icon name="external-link" size={11} />
+                <Icon name="book-open" size={12} />
                 Paper
               </a>
             )}
             {item.codeUrl && (
               <a className="app-action-chip code" href={item.codeUrl} target="_blank" rel="noreferrer">
-                <Icon name="code" size={11} />
+                <Icon name="code" size={12} />
                 Code
               </a>
             )}
             {item.projectUrl && (
               <a className="app-action-chip project" href={item.projectUrl} target="_blank" rel="noreferrer">
-                <Icon name="globe" size={11} />
+                <Icon name="globe" size={12} />
                 Project
               </a>
             )}
             <button type="button" className="app-action-chip notes" onClick={() => dispatch({ type: 'OPEN_NOTE', key: item.key })}>
-              <Icon name="file-text" size={11} />
+              <Icon name="file-text" size={12} />
               {t('笔记', 'Notes')}
             </button>
             <button type="button" className="app-action-chip folder" onClick={() => dispatch({ type: 'NOTICE', text: t('演示：已在文件管理器中打开条目文件夹', 'Demo: opened the item folder in the file manager'), kind: 'info' })}>
-              <Icon name="folder-open" size={11} />
+              <Icon name="folder-open" size={12} />
               {t('文件夹', 'Folder')}
             </button>
-            <button type="button" className="app-icon-button" title={t('复制引用', 'Copy citation')} onClick={copyCitation}>
-              <Icon name="copy" size={13} />
+            <button type="button" className="app-action-chip citation" onClick={copyCitation}>
+              <Icon name="copy" size={12} />
+              {t('复制引用', 'Copy citation')}
             </button>
             {pdf && (
               <button type="button" className="app-action-chip reading" onClick={() => dispatch({ type: 'OPEN_READING', key: item.key })}>
-                <Icon name="columns" size={11} />
-                {t('阅读模式', 'Reading mode')}
+                <Icon name="columns" size={12} />
+                {t('阅读模式', 'Reading')}
               </button>
             )}
           </div>
@@ -210,10 +211,11 @@ export default function ItemPage({ tab }) {
           </button>
           {edit === 'authors' && (
             <InlineEditor
-              value={item.creators.map(creatorName).join(', ')}
+              value={item.creators.map(creatorName).join('\n')}
               onCommit={(value) => save('authors', value)}
               onCancel={() => setEdit(null)}
               multiline
+              hint={t('每行一位作者 · 失焦或 Ctrl+Enter 保存 · Esc 取消', 'One author per line · blur or Ctrl+Enter to save · Esc to cancel')}
             />
           )}
         </div>
@@ -473,7 +475,7 @@ export default function ItemPage({ tab }) {
   )
 }
 
-function InlineEditor({ value, onCommit, onCancel, multiline = false }) {
+function InlineEditor({ value, onCommit, onCancel, multiline = false, hint }) {
   const { t } = useDemo()
   const [draft, setDraft] = useState(value || '')
   const cancelled = useRef(false)
@@ -512,7 +514,7 @@ function InlineEditor({ value, onCommit, onCancel, multiline = false }) {
         />
       )}
       <span className="app-inline-hint">
-        {multiline ? t('Ctrl+Enter 保存 · Esc 取消', 'Ctrl+Enter save · Esc cancel') : t('Enter 保存 · Esc 取消', 'Enter save · Esc cancel')}
+        {hint || (multiline ? t('Ctrl+Enter 保存 · Esc 取消', 'Ctrl+Enter save · Esc cancel') : t('Enter 保存 · Esc 取消', 'Enter save · Esc cancel'))}
       </span>
     </div>
   )

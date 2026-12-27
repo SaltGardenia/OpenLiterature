@@ -10,7 +10,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -29,14 +29,14 @@ const INPUT = {
   borderRadius: 6,
   background: 'var(--bg, #f5f5f8)',
   color: 'var(--text, #33333a)',
-  fontSize: 11,
+  fontSize: 14.3,
   outline: 'none',
 }
 
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -153,7 +153,7 @@ export default function TemplatesPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 24, lineHeight: 1.2, fontWeight: 600 }}>
             {t('模板', 'Templates')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 680, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 680, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '模板保存在书库根目录的 templates 文件夹；设为默认后，新建条目会自动复制它的结构（不填入内容）。',
               'Templates live in the library’s templates folder. The default one is copied into every new entry’s note without filling it in.',
@@ -173,7 +173,7 @@ export default function TemplatesPage() {
         <div style={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', gap: 14, alignItems: 'start' }}>
           <div className="app-template-list" style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
             {templates.length === 0 && (
-              <div style={{ ...CARD, padding: '18px 14px', color: 'var(--faint, #9b9ba5)', fontSize: 10, lineHeight: 1.6 }}>
+              <div style={{ ...CARD, padding: '18px 14px', color: 'var(--faint, #9b9ba5)', fontSize: 13, lineHeight: 1.6 }}>
                 {t(
                   '还没有模板。点击“新建模板”创建，或在 templates 文件夹添加 Markdown 文件。',
                   'No templates yet. Create one here or add Markdown files to the templates folder.',
@@ -200,7 +200,7 @@ export default function TemplatesPage() {
                       <input
                         className="app-field-input"
                         autoFocus
-                        style={{ ...INPUT, height: 26, fontSize: 10 }}
+                        style={{ ...INPUT, height: 26, fontSize: 13 }}
                         value={renameDraft}
                         onChange={(event) => setRenameDraft(event.target.value)}
                         onKeyDown={(event) => {
@@ -226,7 +226,7 @@ export default function TemplatesPage() {
                         <Icon name="x" size={9} />
                       </button>
                     </div>
-                    {renameError && <div style={{ marginTop: 5, color: 'var(--red, #c44545)', fontSize: 8.5 }}>{renameError}</div>}
+                    {renameError && <div style={{ marginTop: 5, color: 'var(--red, #c44545)', fontSize: 11.1 }}>{renameError}</div>}
                   </div>
                 )
               }
@@ -270,7 +270,7 @@ export default function TemplatesPage() {
                       border: 0,
                       background: 'transparent',
                       color: 'var(--text-strong, #141418)',
-                      fontSize: 11,
+                      fontSize: 14.3,
                       fontWeight: 600,
                       textAlign: 'left',
                       overflow: 'hidden',
@@ -282,7 +282,7 @@ export default function TemplatesPage() {
                     {template.name}
                   </button>
                   {isDefault && (
-                    <span className="app-pill active" style={{ height: 18, padding: '0 6px', fontSize: 8 }}>
+                    <span className="app-pill active" style={{ height: 18, padding: '0 6px', fontSize: 10.4 }}>
                       {t('默认', 'Default')}
                     </span>
                   )}
@@ -325,7 +325,7 @@ export default function TemplatesPage() {
               )
             })}
 
-            <div style={{ padding: '8px 2px', ...HINT, fontSize: 8.5 }}>
+            <div style={{ padding: '8px 2px', ...HINT, fontSize: 11.1 }}>
               {t('单击选择预览，双击或点击文件名打开编辑标签。', 'Single click previews; double-click or click the name to open an editor tab.')}
             </div>
           </div>
@@ -335,22 +335,22 @@ export default function TemplatesPage() {
               <div className="app-card app-template-preview" style={{ ...CARD, overflow: 'hidden' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '11px 14px', borderBottom: '1px solid var(--border-soft, #e9e9ef)' }}>
                   <Icon name="file-text" size={13} />
-                  <strong style={{ ...MONO, color: 'var(--text-strong, #141418)', fontSize: 11 }}>{selected.name}</strong>
-                  {defaultTemplate === selected.name && <span className="app-pill active" style={{ height: 20, fontSize: 8.5 }}>{t('默认模板', 'DEFAULT')}</span>}
+                  <strong style={{ ...MONO, color: 'var(--text-strong, #141418)', fontSize: 14.3 }}>{selected.name}</strong>
+                  {defaultTemplate === selected.name && <span className="app-pill active" style={{ height: 20, fontSize: 11.1 }}>{t('默认模板', 'DEFAULT')}</span>}
                   <span className="app-count-mono">{selected.content.length} {t('字符', 'chars')}</span>
                   <span style={{ flex: 1 }} />
-                  <button type="button" className="app-btn" style={{ height: 26, fontSize: 10 }} onClick={() => toggleDefault(selected)}>
+                  <button type="button" className="app-btn" style={{ height: 26, fontSize: 13 }} onClick={() => toggleDefault(selected)}>
                     <Icon name={defaultTemplate === selected.name ? 'check' : 'plus'} size={10} />
                     {defaultTemplate === selected.name ? t('取消默认', 'Clear default') : t('设为默认', 'Set default')}
                   </button>
-                  <button type="button" className="app-btn primary" style={{ height: 26, fontSize: 10 }} onClick={() => openTemplate(selected.name)}>
+                  <button type="button" className="app-btn primary" style={{ height: 26, fontSize: 13 }} onClick={() => openTemplate(selected.name)}>
                     <Icon name="pencil" size={10} />
                     {t('在标签页中编辑', 'Edit in tab')}
                   </button>
                 </div>
                 <div style={{ padding: '12px 16px 4px', background: 'var(--panel-alt, #f0f0f3)', borderBottom: '1px solid var(--border-soft, #e9e9ef)' }}>
                   <span style={{ ...SECTION_LABEL }}>{t('模板预览', 'TEMPLATE PREVIEW')}</span>
-                  <p style={{ ...HINT, fontSize: 8.5, marginTop: 3 }}>
+                  <p style={{ ...HINT, fontSize: 11.1, marginTop: 3 }}>
                     {t('新建条目会把模板原文复制为 notes.md，只复制结构不填内容。', 'New entries copy the template verbatim into notes.md: structure only, no content.')}
                   </p>
                 </div>
@@ -370,8 +370,8 @@ export default function TemplatesPage() {
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 240, color: 'var(--faint, #9b9ba5)' }}>
                       <Icon name="file-text" size={26} />
-                      <span style={{ fontSize: 11 }}>{t('模板还是空的', 'This template is empty')}</span>
-                      <button type="button" className="app-btn" style={{ height: 26, fontSize: 10 }} onClick={() => openTemplate(selected.name)}>
+                      <span style={{ fontSize: 14.3 }}>{t('模板还是空的', 'This template is empty')}</span>
+                      <button type="button" className="app-btn" style={{ height: 26, fontSize: 13 }} onClick={() => openTemplate(selected.name)}>
                         {t('打开编辑器', 'Open editor')}
                       </button>
                     </div>
@@ -382,7 +382,7 @@ export default function TemplatesPage() {
               <div className="app-page-empty" style={{ minHeight: 320, ...CARD }}>
                 <Icon name="file-text" size={28} />
                 <p style={{ margin: 0 }}>{t('选择一个模板查看预览', 'Select a template to preview')}</p>
-                <span style={{ fontSize: 10 }}>{t('或新建一个模板开始整理笔记结构。', 'Or create a template to structure your notes.')}</span>
+                <span style={{ fontSize: 13 }}>{t('或新建一个模板开始整理笔记结构。', 'Or create a template to structure your notes.')}</span>
               </div>
             )}
           </div>
@@ -396,12 +396,12 @@ export default function TemplatesPage() {
               <Icon name="file-text" size={13} />
               {t('新建模板', 'New template')}
             </div>
-            <p style={{ margin: '8px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 10 }}>
+            <p style={{ margin: '8px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 13 }}>
               {t('模板保存到 templates 文件夹；文件名会自动补上 .md。', 'Saved to the templates folder; .md is appended automatically.')}
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 9, marginTop: 11 }}>
               <div className="app-field" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('名称', 'Name')}</span>
+                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('名称', 'Name')}</span>
                 <input
                   className="app-field-input"
                   autoFocus
@@ -419,17 +419,17 @@ export default function TemplatesPage() {
                 />
               </div>
               <div className="app-field" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('内容', 'Content')}</span>
+                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('内容', 'Content')}</span>
                 <textarea
                   className="app-field-input"
                   rows={9}
-                  style={{ ...INPUT, height: 'auto', padding: '8px 9px', resize: 'vertical', lineHeight: 1.6, ...MONO, fontSize: 10.5 }}
+                  style={{ ...INPUT, height: 'auto', padding: '8px 9px', resize: 'vertical', lineHeight: 1.6, ...MONO, fontSize: 13.7 }}
                   value={newContent}
                   placeholder={'### 论文题目\n\n### 研究背景与动机\n\n### 核心方法\n\n### 结论\n'}
                   onChange={(event) => setNewContent(event.target.value)}
                 />
               </div>
-              {createError && <div style={{ color: 'var(--red, #c44545)', fontSize: 9.5 }}>{createError}</div>}
+              {createError && <div style={{ color: 'var(--red, #c44545)', fontSize: 12.4 }}>{createError}</div>}
             </div>
             <div className="app-modal-actions">
               <button type="button" className="app-btn" onClick={() => setCreating(false)}>

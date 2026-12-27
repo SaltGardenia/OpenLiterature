@@ -736,19 +736,19 @@ export default function AutomationsPage() {
                     style={{ marginTop: 2, paddingTop: 8, borderTop: '1px solid var(--border-soft, #e9e9ef)' }}
                   >
                     <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{t('下次运行', 'Next')}</small>
+                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{t('下次运行', 'Next')}</small>
                       <b style={{ fontWeight: 500, color: 'var(--text, #33333a)' }}>{formatStamp(automation.nextRunAt)}</b>
                     </span>
                     <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{t('上次运行', 'Last')}</small>
+                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{t('上次运行', 'Last')}</small>
                       <b style={{ fontWeight: 500, color: 'var(--text, #33333a)' }}>{formatStamp(automation.lastRunAt)}</b>
                     </span>
                     <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{t('运行次数', 'Runs')}</small>
+                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{t('运行次数', 'Runs')}</small>
                       <b style={{ fontWeight: 500, color: 'var(--text, #33333a)' }}>{automation.runCount}</b>
                     </span>
                     <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{t('模型', 'Model')}</small>
+                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{t('模型', 'Model')}</small>
                       <b
                         style={{
                           overflow: 'hidden',
@@ -763,7 +763,7 @@ export default function AutomationsPage() {
                       </b>
                     </span>
                     <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{t('权限', 'Permission')}</small>
+                      <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{t('权限', 'Permission')}</small>
                       <b style={{ fontWeight: 500, color: 'var(--text, #33333a)' }}>{permissionLabel(automation)}</b>
                     </span>
                   </div>
@@ -832,7 +832,7 @@ export default function AutomationsPage() {
                       <span className="app-pill small">
                         {run.trigger === 'manual' ? t('手动', 'Manual') : t('定时', 'Scheduled')}
                       </span>
-                      <b style={{ color: 'var(--text-strong, #141418)', fontSize: 9.5 }}>{automation.title}</b>
+                      <b style={{ color: 'var(--text-strong, #141418)', fontSize: 12.4 }}>{automation.title}</b>
                       <em style={{ marginLeft: 'auto', fontStyle: 'normal', color: 'var(--faint, #9b9ba5)' }}>
                         {formatStamp(run.createdAt || run.scheduledAt)}
                       </em>
@@ -1054,7 +1054,7 @@ export default function AutomationsPage() {
                     background: 'var(--elevated, #ffffff)',
                     color: 'var(--faint, #9b9ba5)',
                     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-                    fontSize: 8.5,
+                    fontSize: 11.1,
                   }}
                 >
                   {schedulePreview && !schedulePreview.error ? schedulePreview.cronExpr : '—'}

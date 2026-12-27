@@ -4,6 +4,7 @@ import shotDisk from '../../../img/4.png'
 import { useI18n } from '../i18n.jsx'
 import Icon from './Icon'
 import { DemoProvider, useDemo } from './state'
+import { themeById, themeVars, toggleThemeId } from './themes'
 import TopBar from './shell/TopBar'
 import TabBar from './shell/TabBar'
 import Sidebar from './shell/Sidebar'
@@ -146,7 +147,7 @@ function DemoShell({ scale }) {
       { id: 'settings', label: t('设置', 'Settings'), keys: '⌘,', run: () => dispatch({ type: 'OPEN_PAGE', kind: 'settings' }) },
       { id: 'trash', label: t('回收站', 'Trash'), run: () => dispatch({ type: 'OPEN_PAGE', kind: 'trash' }) },
       { id: 'start', label: t('打开开始页', 'Open start page'), run: () => dispatch({ type: 'OPEN_PAGE', kind: 'start' }) },
-      { id: 'theme', label: t('切换深色/浅色主题', 'Toggle light/dark theme'), keys: '⌘⇧T', run: () => dispatch({ type: 'SET_THEME', value: state.theme === 'dark' ? 'light' : 'dark' }) },
+      { id: 'theme', label: t('切换深色/浅色主题', 'Toggle light/dark theme'), keys: '⌘⇧T', run: () => dispatch({ type: 'SET_THEME', value: toggleThemeId(state.theme) }) },
       { id: 'language', label: t('切换中英文界面', 'Toggle Chinese/English UI'), keys: '⌘⇧L', run: () => dispatch({ type: 'SET_LANGUAGE', value: state.language === 'zh' ? 'en' : 'zh' }) },
       { id: 'sidebar', label: t('显示/隐藏左侧边栏', 'Toggle left sidebar'), keys: '⌘B', run: () => dispatch({ type: 'SET_SIDEBAR', value: !state.sidebarOpen }) },
       { id: 'agent', label: t('显示/隐藏 Agent 侧栏', 'Toggle Agent sidebar'), keys: '⌘⌥B', run: () => dispatch({ type: 'SET_AGENT_OPEN', value: !state.agentOpen }) },
@@ -174,7 +175,7 @@ function DemoShell({ scale }) {
     const params = new URLSearchParams(window.location.search)
     const page = params.get('demo')
     const key = params.get('key') || state.items[0]?.key
-    const pageKinds = new Set(['home', 'start', 'stats', 'graph', 'citation', 'bib', 'translate', 'fullTranslate', 'automations', 'templates', 'prompts', 'models', 'skills', 'mcp', 'settings', 'trash'])
+    const pageKinds = new Set(['home', 'start', 'stats', 'graph', 'citation', 'bib', 'translate', 'fullTranslate', 'automations', 'templates', 'prompts', 'agentConfig', 'models', 'skills', 'mcp', 'settings', 'trash'])
     if (page && pageKinds.has(page)) dispatch({ type: 'OPEN_PAGE', kind: page })
     if (page === 'item' && key) dispatch({ type: 'OPEN_ITEM', key })
     if (page === 'note' && key) dispatch({ type: 'OPEN_NOTE', key })
@@ -232,7 +233,7 @@ function DemoShell({ scale }) {
         dispatch({ type: 'OPEN_PAGE', kind: 'settings' })
       } else if (key === 't' && event.shiftKey) {
         event.preventDefault()
-        dispatch({ type: 'SET_THEME', value: state.theme === 'dark' ? 'light' : 'dark' })
+        dispatch({ type: 'SET_THEME', value: toggleThemeId(state.theme) })
       } else if (key === 'l' && event.shiftKey) {
         event.preventDefault()
         dispatch({ type: 'SET_LANGUAGE', value: state.language === 'zh' ? 'en' : 'zh' })
@@ -304,8 +305,13 @@ function DemoShell({ scale }) {
     window.addEventListener('pointerup', up)
   }
 
+  const theme = themeById(state.theme)
   return (
-    <div className={`app-app ${reading ? 'reading-mode' : ''}`} data-theme={state.theme}>
+    <div
+      className={`app-app ${reading ? 'reading-mode' : ''}`}
+      data-theme={theme.light ? 'light' : 'dark'}
+      style={themeVars(theme)}
+    >
       <TopBar
         onNotice={(text) =>
           dispatch({ type: 'NOTICE', text, kind: 'info' })
@@ -502,6 +508,7 @@ function PageView({ tab, item }) {
       return <TemplatesPage />
     case 'prompts':
       return <PromptsPage />
+    case 'agentConfig':
     case 'models':
       return <ModelsPage />
     case 'skills':
