@@ -7529,7 +7529,7 @@ impl OpenLiterature {
                 input,
                 tags: item.tags.clone(),
             }
-        } else if field == EditField::Abstract {
+        } else if field == EditField::Abstract || field == EditField::Authors {
             let value = value.clone();
             FieldInput::Multi(cx.new(|cx| TextareaState::new(window, cx).default_value(value)))
         } else {
@@ -16351,6 +16351,20 @@ impl OpenLiterature {
             }
             FieldInput::Multi(input) => {
                 let input = input.clone();
+                let authors = editor.field == EditField::Authors;
+                let guidance = if authors {
+                    tr!(
+                        "每行一位作者 · 失焦或 Ctrl+Enter 保存 · Esc 取消",
+                        "One author per line · Blur or Ctrl+Enter saves · Esc cancels"
+                    )
+                    .to_string()
+                } else {
+                    tr!(
+                        "失焦或 Ctrl+Enter 保存 · Esc 取消",
+                        "Blur or Ctrl+Enter saves · Esc cancels"
+                    )
+                    .to_string()
+                };
                 div()
                     .w_full()
                     .flex()
@@ -16378,26 +16392,31 @@ impl OpenLiterature {
                         }
                     }))
                     .child(
-                        div().w_full().h(px(210.)).min_w(px(0.)).child(
-                            Textarea::new(&input)
-                                .appearance(false)
-                                .bordered(false)
-                                .h_full()
-                                .w_full()
-                                .p(px(4.))
-                                .text_size(theme::ui_text(11.5))
-                                .line_height(theme::ui_text(19.)),
-                        ),
+                        div()
+                            .w_full()
+                            .h(if authors {
+                                theme::ui_metric(180.)
+                            } else {
+                                px(210.)
+                            })
+                            .min_w(px(0.))
+                            .child(
+                                Textarea::new(&input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h_full()
+                                    .w_full()
+                                    .p(px(4.))
+                                    .text_size(theme::ui_text(11.5))
+                                    .line_height(theme::ui_text(19.)),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
-                            .child(tr!(
-                                "失焦或 Ctrl+Enter 保存 · Esc 取消",
-                                "Blur or Ctrl+Enter saves · Esc cancels"
-                            )),
+                            .child(guidance),
                     )
                     .into_any_element()
             }
@@ -22321,7 +22340,7 @@ fn field_value(item: &Item, field: EditField) -> String {
                 }
             })
             .collect::<Vec<_>>()
-            .join(", "),
+            .join("\n"),
         EditField::ItemType => item.item_type.clone(),
         EditField::Date => item.date.clone(),
         EditField::Publication => item.publication.clone(),
@@ -22349,7 +22368,7 @@ fn apply_field(fields: &mut library_db::ItemFields, field: EditField, value: &st
         EditField::ItemType => fields.item_type = value.to_string(),
         EditField::Authors => {
             fields.creators = value
-                .split([',', ';', '，'])
+                .split([',', ';', '，', '\n'])
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .map(split_creator_name)
@@ -23166,5 +23185,40 @@ mod shortcut_tests {
         assert_eq!(reading_sidebar_sync(false, true), Restore);
         // Normal pages with visible sidebars need no change.
         assert_eq!(reading_sidebar_sync(false, false), None);
+    }
+
+    #[test]
+    fn author_editor_accepts_one_author_per_line() {
+        let mut fields = library_db::ItemFields::default();
+        apply_field(
+            &mut fields,
+            EditField::Authors,
+            "Ada Lovelace\nAlan Turing; Grace Hopper，Katherine Johnson\n",
+        );
+        assert_eq!(
+            fields.creators,
+            vec![
+                ("Ada".to_string(), "Lovelace".to_string()),
+                ("Alan".to_string(), "Turing".to_string()),
+                ("Grace".to_string(), "Hopper".to_string()),
+                ("Katherine".to_string(), "Johnson".to_string()),
+            ]
+        );
+
+        let mut item = Item::default();
+        item.creators = fields
+            .creators
+            .iter()
+            .map(|(first, last)| crate::data::model::Creator {
+                first_name: first.clone(),
+                last_name: last.clone(),
+                creator_type: "author".to_string(),
+                field_mode: 0,
+            })
+            .collect();
+        assert_eq!(
+            field_value(&item, EditField::Authors),
+            "Ada Lovelace\nAlan Turing\nGrace Hopper\nKatherine Johnson"
+        );
     }
 }
