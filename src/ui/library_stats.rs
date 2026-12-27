@@ -106,7 +106,7 @@ impl LibraryStatsPage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(320.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -576,7 +576,7 @@ impl LibraryStatsPage {
         }
         self.card()
             .flex_1()
-            .min_w(px(520.))
+            .min_w(px(0.))
             .child(self.card_title(
                 "check",
                 tr!("资产与元数据覆盖", "Asset & metadata coverage"),
@@ -656,7 +656,7 @@ impl LibraryStatsPage {
         }
         self.card()
             .flex_1()
-            .min_w(px(360.))
+            .min_w(px(0.))
             .child(self.card_title(
                 "book-open",
                 tr!("阅读状态", "Reading state"),
@@ -975,7 +975,7 @@ impl LibraryStatsPage {
         }
         self.card()
             .flex_1()
-            .min_w(px(440.))
+            .min_w(px(0.))
             .child(
                 self.card_title(
                     "tag",
@@ -1079,7 +1079,7 @@ impl LibraryStatsPage {
         }
         self.card()
             .flex_1()
-            .min_w(px(400.))
+            .min_w(px(0.))
             .child(
                 self.card_title(
                     "book-open",
@@ -1397,7 +1397,7 @@ impl LibraryStatsPage {
         }
         self.card()
             .flex_1()
-            .min_w(px(560.))
+            .min_w(px(0.))
             .child(self.card_title(
                 "network",
                 tr!("笔记深度 × 双链连接", "Note depth × connections"),
@@ -1557,7 +1557,7 @@ impl LibraryStatsPage {
         }
         self.card()
             .flex_1()
-            .min_w(px(400.))
+            .min_w(px(0.))
             .child(
                 self.card_title(
                     "sparkles",

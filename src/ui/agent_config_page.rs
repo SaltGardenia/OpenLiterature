@@ -497,6 +497,9 @@ impl AgentConfigPage {
                     }))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
                             .text_size(theme::ui_text(10.))
                             .text_color(rgb(theme::colors().text))
                             .child(tr!(

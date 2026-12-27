@@ -6,8 +6,8 @@
 //! an export target can be regenerated whenever the library changes.
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, EventEmitter, Render, TextAlign, Window, div,
-    prelude::*, px, rgb, rgba,
+    AnyElement, ClipboardItem, Context, Div, EventEmitter, Render, StatefulInteractiveElement,
+    TextAlign, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::{
@@ -518,6 +518,7 @@ impl BibExportPage {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
                     .gap_1()
                     .child(
                         div()
@@ -656,7 +657,7 @@ impl BibExportPage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(360.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -955,7 +956,7 @@ impl BibExportPage {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(280.))
+                                    .min_w(px(0.))
                                     .h(px(28.))
                                     .px(px(8.))
                                     .flex()
@@ -1343,13 +1344,27 @@ impl BibExportPage {
                         )
                     }),
             )
-            .child(header)
             .child(
                 div()
-                    .id("bib-rows-scroll")
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .child(list),
+                    .id("bib-table-scroll")
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(600.))
+                            .flex()
+                            .flex_col()
+                            .child(header)
+                            .child(
+                                div()
+                                    .id("bib-rows-scroll")
+                                    .max_h(px(320.))
+                                    .overflow_y_scroll()
+                                    .child(list),
+                            ),
+                    ),
             )
     }
 
