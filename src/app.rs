@@ -13976,8 +13976,10 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().panel_alt))
             .border_b_1()
             .border_color(rgb(theme::colors().border));
-        // Browser-style tabs: every tab keeps a share of the strip and
-        // shrinks as more pages open, so no tab can be pushed out of view.
+        // Obsidian-style tabs: every tab shares a 200px base width and never
+        // grows past it. Once the strip is full they all shrink by the same
+        // amount; tabs stay in opening order from the left and nothing scrolls
+        // out of view.
         let mut strip = div()
             .id("workspace-tab-strip")
             .flex()
@@ -13985,31 +13987,22 @@ impl OpenLiterature {
             .h_full()
             .flex_1()
             .min_w(px(0.))
+            .px(theme::TAB_STRIP_PAD_X)
             .overflow_hidden();
         let compact_tabs = self.tabs.len() > 6;
         for tab in &self.tabs {
             let active = self.active_tab == Some(tab.id);
             let tab_id = tab.id;
             let title = self.tab_title(tab);
-            let width = if compact_tabs {
-                132.0
-            } else {
-                (title.chars().count() as f32 * 7.0 + 58.0).clamp(92.0, 220.0)
-            };
             strip = strip.child(
                 div()
                     .id(ElementId::named_usize("workspace-tab", tab.id as usize))
                     .relative()
                     .h_full()
-                    .w(px(width))
+                    .flex_1()
+                    .max_w(theme::TAB_WIDTH)
                     .min_w(px(0.))
-                    .flex_shrink_1()
                     .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(8.))
-                    .pr(px(4.))
                     .bg(rgb(if active {
                         theme::colors().bg
                     } else {
@@ -14065,63 +14058,76 @@ impl OpenLiterature {
                             cx.notify();
                         }
                     }))
-                    .when(!compact_tabs || active, |element| {
-                        element.child(div().flex_shrink_0().child(ui::icon(
-                            self.tab_icon(tab),
-                            10.,
-                            if active {
-                                theme::colors().accent
-                            } else {
-                                theme::colors().muted
-                            },
-                        )))
-                    })
                     .child(
+                        // Absolute content keeps long titles from raising the
+                        // tab's min-content width, so every tab shrinks to the
+                        // same width while the strip is full.
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(theme::ui_text(11.))
-                            .text_color(rgb(if active {
-                                theme::colors().text_strong
-                            } else {
-                                theme::colors().text
-                            }))
-                            .child(title),
-                    )
-                    .when(
-                        (!compact_tabs || active) && tab.kind != PageKind::Start,
-                        |element| {
-                            element.child(
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .when(!compact_tabs || active, |element| {
+                                element.child(div().flex_shrink_0().child(ui::icon(
+                                    self.tab_icon(tab),
+                                    10.,
+                                    if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    },
+                                )))
+                            })
+                            .child(
                                 div()
-                                    .id(ElementId::named_usize(
-                                        "workspace-tab-close",
-                                        tab_id as usize,
-                                    ))
-                                    .size(px(16.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .tooltip(ui::tooltip(tr!(
-                                        "关闭标签页（Shift 关闭右侧全部）",
-                                        "Close tab (Shift closes all to the right)"
-                                    )))
-                                    .hover(|style| style.bg(rgb(theme::colors().active)))
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, window, cx| {
-                                            if event.modifiers().shift {
-                                                this.close_tabs_after(tab_id, cx);
-                                            } else {
-                                                this.close_tab(tab_id, window, cx);
-                                            }
-                                        },
-                                    ))
-                                    .child(ui::icon("x", 9., theme::colors().faint)),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(theme::ui_text(11.))
+                                    .text_color(rgb(if active {
+                                        theme::colors().text_strong
+                                    } else {
+                                        theme::colors().text
+                                    }))
+                                    .child(title),
                             )
-                        },
+                            .when(
+                                (!compact_tabs || active) && tab.kind != PageKind::Start,
+                                |element| {
+                                    element.child(
+                                        div()
+                                            .id(ElementId::named_usize(
+                                                "workspace-tab-close",
+                                                tab_id as usize,
+                                            ))
+                                            .size(px(16.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .tooltip(ui::tooltip(tr!(
+                                                "关闭标签页（Shift 关闭右侧全部）",
+                                                "Close tab (Shift closes all to the right)"
+                                            )))
+                                            .hover(|style| style.bg(rgb(theme::colors().active)))
+                                            .on_click(cx.listener(
+                                                move |this, event: &ClickEvent, window, cx| {
+                                                    if event.modifiers().shift {
+                                                        this.close_tabs_after(tab_id, cx);
+                                                    } else {
+                                                        this.close_tab(tab_id, window, cx);
+                                                    }
+                                                },
+                                            ))
+                                            .child(ui::icon("x", 9., theme::colors().faint)),
+                                    )
+                                },
+                            ),
                     )
                     .when(active, |element| {
                         element.child(

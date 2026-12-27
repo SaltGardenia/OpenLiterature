@@ -242,6 +242,14 @@ pub const TAG_PALETTE: &[u32] = &[
 
 pub const TOP_BAR_H: Pixels = px(46.0);
 pub const TAB_BAR_H: Pixels = px(35.0);
+/// Obsidian's workspace tabs keep a 200px base width. Tabs do not grow past
+/// that default; when the strip runs out they shrink equally, down to zero.
+/// (Obsidian also caps custom themes at 320px, which cannot be reached with
+/// the default 200px base.)
+pub const TAB_WIDTH: Pixels = px(200.0);
+/// Inset between the workspace edge and the first/last tab (Obsidian uses
+/// 6px on the tab strip).
+pub const TAB_STRIP_PAD_X: Pixels = px(6.0);
 pub const CRUMB_H: Pixels = px(28.0);
 pub const TABLE_HEADER_H: Pixels = px(28.0);
 pub const ROW_H: Pixels = px(48.0);
