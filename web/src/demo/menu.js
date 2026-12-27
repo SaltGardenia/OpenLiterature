@@ -183,11 +183,11 @@ export const WEB_SITES = {
 
 export const SETTINGS_SECTIONS = [
   { id: 'general', zh: '通用', en: 'General', icon: 'settings' },
-  { id: 'shortcuts', zh: '快捷键', en: 'Shortcuts', icon: 'command' },
   { id: 'appearance', zh: '外观', en: 'Appearance', icon: 'sun' },
   { id: 'library', zh: '书库', en: 'Library', icon: 'library' },
   { id: 'sync', zh: '同步', en: 'Sync', icon: 'refresh' },
   { id: 'network', zh: '网络', en: 'Network', icon: 'globe' },
+  { id: 'shortcuts', zh: '快捷键', en: 'Shortcuts', icon: 'command' },
   { id: 'about', zh: '关于', en: 'About', icon: 'info' },
 ]
 
