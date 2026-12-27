@@ -13,7 +13,7 @@ const CARD = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: 'var(--mono, ui-monospace, monospace)',
-  fontSize: 8.5,
+  fontSize: 11.1,
   letterSpacing: '0.08em',
   textTransform: 'uppercase',
 }
@@ -801,7 +801,7 @@ export default function CitationPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text, #3a3a41)', fontSize: 26, lineHeight: 1.2, fontWeight: 600 }}>
             {t('引用关系图', 'Citation graph')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 720, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 720, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t(
               '以种子文献为起点，向前追溯参考文献、向后追踪施引文献，并按年份排布引用网络。',
               'Start from seed papers, walk references backwards and citing works forwards, then lay the network out by year.',
@@ -822,7 +822,7 @@ export default function CitationPage() {
                 border: `1px solid ${badge.color}55`,
                 background: `${badge.color}14`,
                 color: badge.color,
-                fontSize: 9,
+                fontSize: 11.7,
                 fontWeight: 600,
               }}
             >
@@ -843,7 +843,7 @@ export default function CitationPage() {
                 border: '1px solid var(--accent, #2f6fdd)',
                 background: 'var(--accent, #2f6fdd)',
                 color: 'var(--bg, #f7f7f9)',
-                fontSize: 9.5,
+                fontSize: 12.4,
                 cursor: citation.syncing ? 'progress' : 'pointer',
                 opacity: citation.syncing ? 0.8 : 1,
               }}
@@ -868,7 +868,7 @@ export default function CitationPage() {
                 border: '1px solid var(--border, #dcdce2)',
                 background: 'var(--panel, #ffffff)',
                 color: 'var(--text, #3a3a41)',
-                fontSize: 9.5,
+                fontSize: 12.4,
                 cursor: 'pointer',
               }}
             >
@@ -876,7 +876,7 @@ export default function CitationPage() {
               {t('导出 JSON', 'Export JSON')}
             </button>
           </div>
-          <div style={{ minHeight: 14, color: citation.message ? 'var(--text, #3a3a41)' : 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
+          <div style={{ minHeight: 14, color: citation.message ? 'var(--text, #3a3a41)' : 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>
             {citation.message || t('尚未建立 OpenAlex 连接。', 'No OpenAlex connection yet.')}
           </div>
           <div style={{ width: 320, height: 3, borderRadius: 999, background: 'var(--border, #dcdce2)', overflow: 'hidden' }}>
@@ -904,7 +904,7 @@ export default function CitationPage() {
           borderRadius: 6,
           background: 'var(--panel, #ffffff)',
           color: 'var(--muted, #6e6e78)',
-          fontSize: 8.5,
+          fontSize: 11.1,
         }}
       >
         <Icon name="database" size={10} />
@@ -938,16 +938,16 @@ export default function CitationPage() {
                 border: `1px solid ${active ? 'var(--accent, #2f6fdd)' : 'var(--border, #dcdce2)'}`,
                 background: active ? 'var(--accent, #2f6fdd)' : 'var(--panel, #ffffff)',
                 color: active ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                fontSize: 9.5,
+                fontSize: 12.4,
                 cursor: 'pointer',
               }}
             >
               {entry.label}
-              <span style={{ ...MONO, fontSize: 8, opacity: 0.72 }}>{entry.count}</span>
+              <span style={{ ...MONO, fontSize: 10.4, opacity: 0.72 }}>{entry.count}</span>
             </button>
           )
         })}
-        <span style={{ maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--muted, #6e6e78)', fontSize: 9 }}>
+        <span style={{ maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--muted, #6e6e78)', fontSize: 11.7 }}>
           {citation.scope === 'all'
             ? t(`全部 ${state.items.length} 篇库内文献作为种子`, `All ${state.items.length} library papers as seeds`)
             : seedItem?.title || t('未选择条目', 'No paper selected')}
@@ -975,7 +975,7 @@ export default function CitationPage() {
                     borderRadius: 3,
                     background: active ? 'var(--accent, #2f6fdd)' : 'transparent',
                     color: active ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                    fontSize: 8.5,
+                    fontSize: 11.1,
                     cursor: 'pointer',
                   }}
                 >
@@ -1004,7 +1004,7 @@ export default function CitationPage() {
                     borderRadius: 3,
                     background: active ? 'var(--accent, #2f6fdd)' : 'transparent',
                     color: active ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                    fontSize: 8.5,
+                    fontSize: 11.1,
                     cursor: 'pointer',
                   }}
                 >
@@ -1014,7 +1014,7 @@ export default function CitationPage() {
             })}
           </div>
 
-          <label style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--muted, #6e6e78)', fontSize: 8.5 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--muted, #6e6e78)', fontSize: 11.1 }}>
             <span>{t('外部', 'External')}</span>
             <input
               type="range"
@@ -1034,8 +1034,8 @@ export default function CitationPage() {
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
           <section className="app-card app-citation-canvas" style={{ ...CARD, flex: 1, minHeight: 250, position: 'relative', overflow: 'hidden' }}>
             <div style={{ position: 'absolute', top: 10, left: 12, zIndex: 2, display: 'flex', alignItems: 'center', gap: 7 }}>
-              <span style={{ color: 'var(--text, #3a3a41)', fontSize: 10.5, fontWeight: 600 }}>{t('引用网络', 'Citation network')}</span>
-              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+              <span style={{ color: 'var(--text, #3a3a41)', fontSize: 13.7, fontWeight: 600 }}>{t('引用网络', 'Citation network')}</span>
+              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                 {formatCount(visibleGraph.nodes.length)} {t('节点', 'NODES')} · {formatCount(visibleGraph.edges.length)} {t('边', 'EDGES')}
               </span>
             </div>
@@ -1043,7 +1043,7 @@ export default function CitationPage() {
             {visibleGraph.nodes.length === 0 ? (
               <div style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 6, color: 'var(--faint, #9b9ba5)' }}>
                 <Icon name="network" size={24} />
-                <span style={{ fontSize: 10 }}>{t('没有可绘制的引用节点。', 'No citation nodes to draw.')}</span>
+                <span style={{ fontSize: 13 }}>{t('没有可绘制的引用节点。', 'No citation nodes to draw.')}</span>
               </div>
             ) : (
               <svg
@@ -1181,16 +1181,16 @@ export default function CitationPage() {
 
             <div style={{ position: 'absolute', left: 12, bottom: 10, right: 12, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               {Object.entries(ROLE_META).map(([id, meta]) => (
-                <span key={id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
-                  <span style={{ color: meta.color, fontSize: 9 }}>{meta.glyph}</span>
+                <span key={id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
+                  <span style={{ color: meta.color, fontSize: 11.7 }}>{meta.glyph}</span>
                   {t(meta.zh, meta.en)}
                 </span>
               ))}
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                 <i style={{ width: 10, height: 6, border: '1px dashed var(--faint, #9b9ba5)', display: 'inline-block' }} />
                 {t('外部', 'External')}
               </span>
-              <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--faint, #9b9ba5)', fontSize: 7.5, ...MONO }}>
+              <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--faint, #9b9ba5)', fontSize: 9.8, ...MONO }}>
                 {citation.colorBy === 'year' ? t('年份 早→晚', 'YEAR OLD→NEW') : t('引用量 少→多', 'CITATIONS LOW→HIGH')}
                 <i
                   style={{
@@ -1223,9 +1223,9 @@ export default function CitationPage() {
                   zIndex: 2,
                 }}
               >
-                <div style={{ color: 'var(--text, #3a3a41)', fontSize: 10, fontWeight: 600, lineHeight: 1.4 }}>{hoverNode.title}</div>
-                <div style={{ color: 'var(--muted, #6e6e78)', fontSize: 8, marginTop: 2 }}>{hoverNode.authors}</div>
-                <div style={{ ...MONO, display: 'flex', gap: 8, marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+                <div style={{ color: 'var(--text, #3a3a41)', fontSize: 13, fontWeight: 600, lineHeight: 1.4 }}>{hoverNode.title}</div>
+                <div style={{ color: 'var(--muted, #6e6e78)', fontSize: 10.4, marginTop: 2 }}>{hoverNode.authors}</div>
+                <div style={{ ...MONO, display: 'flex', gap: 8, marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                   <span>{hoverNode.year || 'n.d.'}</span>
                   <span>{formatCount(hoverNode.citations)} {t('次被引', 'citations')}</span>
                   <span style={{ color: ROLE_META[hoverNode.role]?.color }}>{t(ROLE_META[hoverNode.role]?.zh || '参考文献', ROLE_META[hoverNode.role]?.en || 'Reference')}</span>
@@ -1254,13 +1254,13 @@ export default function CitationPage() {
                       borderBottom: `2px solid ${active ? 'var(--accent, #2f6fdd)' : 'transparent'}`,
                       background: 'transparent',
                       color: active ? 'var(--text, #3a3a41)' : 'var(--muted, #6e6e78)',
-                      fontSize: 9.5,
+                      fontSize: 12.4,
                       fontWeight: active ? 600 : 400,
                       cursor: 'pointer',
                     }}
                   >
                     {tab.label}
-                    <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>{tab.rows.length}</span>
+                    <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>{tab.rows.length}</span>
                   </button>
                 )
               })}
@@ -1271,7 +1271,7 @@ export default function CitationPage() {
                     value={citation.search}
                     placeholder={t('筛选标题、作者、年份…', 'Filter title, author, year…')}
                     onChange={(event) => dispatch({ type: 'SET_CITATION', patch: { search: event.target.value } })}
-                    style={{ width: 150, border: 0, outline: 0, background: 'transparent', color: 'var(--text, #3a3a41)', fontSize: 8.5 }}
+                    style={{ width: 150, border: 0, outline: 0, background: 'transparent', color: 'var(--text, #3a3a41)', fontSize: 11.1 }}
                   />
                 </label>
                 <button
@@ -1287,7 +1287,7 @@ export default function CitationPage() {
                     border: `1px solid ${citation.onlyLibrary ? 'var(--accent, #2f6fdd)' : 'var(--border, #dcdce2)'}`,
                     background: citation.onlyLibrary ? 'var(--accent, #2f6fdd)' : 'var(--panel, #ffffff)',
                     color: citation.onlyLibrary ? 'var(--bg, #f7f7f9)' : 'var(--muted, #6e6e78)',
-                    fontSize: 8.5,
+                    fontSize: 11.1,
                     cursor: 'pointer',
                   }}
                 >
@@ -1311,7 +1311,7 @@ export default function CitationPage() {
                   borderBottom: '1px solid var(--border, #dcdce2)',
                   background: 'var(--panel, #ffffff)',
                   color: 'var(--faint, #9b9ba5)',
-                  fontSize: 7.5,
+                  fontSize: 9.8,
                 }}
               >
                 <span>{t('论文 / 作者', 'PAPER / AUTHORS')}</span>
@@ -1322,7 +1322,7 @@ export default function CitationPage() {
               </div>
 
               {visibleRows.length === 0 ? (
-                <div style={{ padding: '18px 12px', color: 'var(--faint, #9b9ba5)', fontSize: 9.5 }}>
+                <div style={{ padding: '18px 12px', color: 'var(--faint, #9b9ba5)', fontSize: 12.4 }}>
                   {t('没有匹配的文献。试试清空搜索或关闭「仅书库」。', 'No matching papers. Clear the search or turn off “Library only”.')}
                 </div>
               ) : (
@@ -1354,23 +1354,23 @@ export default function CitationPage() {
                     >
                       <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                          <span style={{ color: meta.color, fontSize: 7.5, flex: '0 0 auto' }}>{meta.glyph}</span>
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 9.5 }}>{node.title}</span>
+                          <span style={{ color: meta.color, fontSize: 9.8, flex: '0 0 auto' }}>{meta.glyph}</span>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.4 }}>{node.title}</span>
                           {node.external && (
-                            <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 6.5, border: '1px dashed var(--border, #dcdce2)', borderRadius: 3, padding: '0 3px', flex: '0 0 auto' }}>
+                            <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5, border: '1px dashed var(--border, #dcdce2)', borderRadius: 3, padding: '0 3px', flex: '0 0 auto' }}>
                               EXT
                             </span>
                           )}
                         </span>
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>
                           {node.authors || t('未知作者', 'Unknown authors')}
                           {node.venue ? ` · ${node.venue}` : ''}
                         </span>
                       </span>
-                      <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8.5 }}>{node.year || '—'}</span>
-                      <span style={{ color: meta.color, fontSize: 8 }}>{t(meta.zh, meta.en)}</span>
-                      <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 8, textAlign: 'right' }}>{formatCount(node.citations)}</span>
-                      <span style={{ ...MONO, color: node.external ? 'var(--faint, #9b9ba5)' : 'var(--green, #35894a)', fontSize: 7.5, textAlign: 'right' }}>
+                      <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.1 }}>{node.year || '—'}</span>
+                      <span style={{ color: meta.color, fontSize: 10.4 }}>{t(meta.zh, meta.en)}</span>
+                      <span style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 10.4, textAlign: 'right' }}>{formatCount(node.citations)}</span>
+                      <span style={{ ...MONO, color: node.external ? 'var(--faint, #9b9ba5)' : 'var(--green, #35894a)', fontSize: 9.8, textAlign: 'right' }}>
                         {node.external ? t('外部', 'EXT') : t('库内', 'LIB')}
                       </span>
                     </button>
@@ -1379,7 +1379,7 @@ export default function CitationPage() {
               )}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 7.5, ...MONO }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 9.8, ...MONO }}>
               <span>
                 {t(`显示 ${visibleRows.length} / ${filteredRows.length} 条`, `${visibleRows.length} / ${filteredRows.length} rows`)}
               </span>
@@ -1398,8 +1398,8 @@ export default function CitationPage() {
           style={{ ...CARD, width: 440, flex: '0 0 440px', minHeight: 0, overflowY: 'auto', padding: 14 }}
         >
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, marginBottom: 10 }}>
-            <span style={{ color: 'var(--text, #3a3a41)', fontSize: 12, fontWeight: 600 }}>{t('文献详情', 'Paper details')}</span>
-            <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+            <span style={{ color: 'var(--text, #3a3a41)', fontSize: 15.6, fontWeight: 600 }}>{t('文献详情', 'Paper details')}</span>
+            <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
               {t('点击网络或列表中的节点', 'SELECT A NODE')}
             </span>
           </div>
@@ -1407,7 +1407,7 @@ export default function CitationPage() {
           {!selectedNode ? (
             <div style={{ padding: '24px 12px', textAlign: 'center', color: 'var(--faint, #9b9ba5)' }}>
               <Icon name="book-open" size={22} />
-              <p style={{ margin: '8px 0 0', fontSize: 9.5 }}>{t('点击网络中的节点或下方表格行', 'Select a node or table row')}</p>
+              <p style={{ margin: '8px 0 0', fontSize: 12.4 }}>{t('点击网络中的节点或下方表格行', 'Select a node or table row')}</p>
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1423,7 +1423,7 @@ export default function CitationPage() {
                     border: `1px solid ${role.color}55`,
                     background: `${role.color}14`,
                     color: role.color,
-                    fontSize: 8,
+                    fontSize: 10.4,
                     fontWeight: 600,
                   }}
                 >
@@ -1440,7 +1440,7 @@ export default function CitationPage() {
                     border: '1px solid var(--border, #dcdce2)',
                     background: 'var(--bg, #f7f7f9)',
                     color: selectedNode.external ? 'var(--faint, #9b9ba5)' : 'var(--green, #35894a)',
-                    fontSize: 8,
+                    fontSize: 10.4,
                   }}
                 >
                   {selectedNode.external ? t('外部快照', 'External snapshot') : t('库内', 'Library')}
@@ -1457,7 +1457,7 @@ export default function CitationPage() {
                       border: `1px solid ${status.color}55`,
                       background: `${status.color}14`,
                       color: status.color,
-                      fontSize: 8,
+                      fontSize: 10.4,
                     }}
                   >
                     {t(status.zh, status.en)}
@@ -1468,7 +1468,7 @@ export default function CitationPage() {
               <h2 style={{ margin: 0, color: 'var(--text, #3a3a41)', fontSize: 15, lineHeight: 1.4, fontWeight: 600 }}>
                 {selectedNode.title}
               </h2>
-              <p style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 9.5, lineHeight: 1.5 }}>
+              <p style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 12.4, lineHeight: 1.5 }}>
                 {selectedNode.authors || t('未知作者', 'Unknown authors')}
               </p>
 
@@ -1480,8 +1480,8 @@ export default function CitationPage() {
                   [t('角色', 'ROLE'), t(role.zh, role.en)],
                 ].map(([label, value]) => (
                   <div key={label} style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--bg, #f7f7f9)' }}>
-                    <div style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 7 }}>{label}</div>
-                    <div style={{ color: 'var(--text, #3a3a41)', fontSize: 9.5, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{value}</div>
+                    <div style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.1 }}>{label}</div>
+                    <div style={{ color: 'var(--text, #3a3a41)', fontSize: 12.4, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{value}</div>
                   </div>
                 ))}
               </div>
@@ -1495,7 +1495,7 @@ export default function CitationPage() {
                       borderRadius: 999,
                       border: '1px solid var(--border, #dcdce2)',
                       color: 'var(--muted, #6e6e78)',
-                      fontSize: 8,
+                      fontSize: 10.4,
                       fontFamily: 'var(--mono, monospace)',
                     }}
                   >
@@ -1511,7 +1511,7 @@ export default function CitationPage() {
                     style={{
                       margin: 0,
                       color: 'var(--muted, #6e6e78)',
-                      fontSize: 9,
+                      fontSize: 11.7,
                       lineHeight: 1.6,
                       display: '-webkit-box',
                       WebkitLineClamp: 6,
@@ -1529,7 +1529,7 @@ export default function CitationPage() {
                     border: '1px dashed var(--border, #dcdce2)',
                     borderRadius: 6,
                     color: 'var(--faint, #9b9ba5)',
-                    fontSize: 8.5,
+                    fontSize: 11.1,
                     lineHeight: 1.55,
                   }}
                 >
@@ -1555,7 +1555,7 @@ export default function CitationPage() {
                       border: '1px solid var(--border, #dcdce2)',
                       background: 'var(--panel, #ffffff)',
                       color: 'var(--text, #3a3a41)',
-                      fontSize: 9,
+                      fontSize: 11.7,
                       cursor: 'pointer',
                     }}
                   >
@@ -1577,7 +1577,7 @@ export default function CitationPage() {
                       border: '1px solid var(--accent, #2f6fdd)',
                       background: 'var(--accent, #2f6fdd)',
                       color: 'var(--bg, #f7f7f9)',
-                      fontSize: 9,
+                      fontSize: 11.7,
                       cursor: 'pointer',
                     }}
                   >
@@ -1596,7 +1596,7 @@ export default function CitationPage() {
                       borderRadius: 5,
                       border: '1px solid var(--border, #dcdce2)',
                       color: 'var(--faint, #9b9ba5)',
-                      fontSize: 9,
+                      fontSize: 11.7,
                     }}
                   >
                     <Icon name="check" size={9} />
@@ -1618,7 +1618,7 @@ export default function CitationPage() {
                       border: '1px solid var(--border, #dcdce2)',
                       background: 'var(--panel, #ffffff)',
                       color: 'var(--muted, #6e6e78)',
-                      fontSize: 9,
+                      fontSize: 11.7,
                       textDecoration: 'none',
                     }}
                   >
@@ -1628,7 +1628,7 @@ export default function CitationPage() {
                 )}
               </div>
 
-              <div style={{ marginTop: 2, paddingTop: 8, borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 7.5, ...MONO }}>
+              <div style={{ marginTop: 2, paddingTop: 8, borderTop: '1px solid var(--border, #dcdce2)', color: 'var(--faint, #9b9ba5)', fontSize: 9.8, ...MONO }}>
                 {t('数据源', 'SOURCE')} · {selectedNode.external ? t('OpenAlex 快照（演示）', 'OpenAlex snapshot (demo)') : 'OpenLiteratureTest'} · {selectedNode.id}
               </div>
             </div>

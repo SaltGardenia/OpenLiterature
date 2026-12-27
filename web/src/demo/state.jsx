@@ -14,6 +14,7 @@ import {
   tagCounts,
   uid,
 } from './data'
+import { translateDemo } from './locale-catalog'
 
 const AppContext = createContext(null)
 
@@ -285,7 +286,7 @@ function initialState() {
     tagFilter: '',
     statusFilter: 'all',
     sort: 'added',
-    columns: ['title', 'status', 'type', 'year', 'source', 'tags'],
+    columns: ['title', 'creators', 'itemType', 'year', 'tags'],
     searchOpen: false,
     commandOpen: false,
     quickOpenOpen: false,
@@ -989,7 +990,7 @@ export function DemoProvider({ children }) {
       stats,
       tags,
       libraryPath,
-      t: (zh, en) => (state.language === 'en' ? en : zh),
+      t: (zh, en) => translateDemo(state.language, zh, en),
       status: (key) => STATUS_ORDER.includes(key),
       scheduleNow: () => nowStamp(),
       addTimer: (callback, delay) => {

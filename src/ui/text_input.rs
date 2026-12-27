@@ -604,6 +604,11 @@ impl Element for TextElement {
         let content = input.display_content();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        // `with_content` selects the whole value so typing over a prefilled
+        // field starts from scratch. Keep that selection invisible while the
+        // field is unfocused; settings pages otherwise look permanently
+        // highlighted as soon as they are opened.
+        let focused = input.focus_handle.is_focused(window);
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -654,7 +659,9 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
-        let (selection, cursor) = if selected_range.is_empty() {
+        let (selection, cursor) = if !focused {
+            (None, None)
+        } else if selected_range.is_empty() {
             (
                 None,
                 Some(fill(

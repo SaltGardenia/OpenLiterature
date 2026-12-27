@@ -9,7 +9,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -33,14 +33,14 @@ const INPUT = {
   borderRadius: 6,
   background: 'var(--bg, #f5f5f8)',
   color: 'var(--text, #33333a)',
-  fontSize: 11,
+  fontSize: 14.3,
   outline: 'none',
 }
 
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -137,7 +137,7 @@ export default function PromptsPage() {
           <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 24, lineHeight: 1.2, fontWeight: 600 }}>
             {t('提示词', 'Prompts')}
           </h1>
-          <p className="app-page-sub" style={{ margin: 0, maxWidth: 640, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 }}>
+          <p className="app-page-sub" style={{ margin: 0, maxWidth: 640, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 }}>
             {t('把常用指令保存成卡片，一键发送到右侧 Agent。', 'Save frequent instructions as cards and send them to the Agent with one click.')}
           </p>
         </div>
@@ -155,7 +155,7 @@ export default function PromptsPage() {
           <div className="app-page-empty" style={{ minHeight: 300, border: '1px dashed var(--border, #d9d9e0)', borderRadius: 10 }}>
             <Icon name="sparkles" size={28} />
             <p style={{ margin: 0 }}>{t('还没有提示词', 'No prompts yet')}</p>
-            <span style={{ fontSize: 10 }}>{t('新建第一张卡片，把常用指令保存下来。', 'Create the first card to save a reusable instruction.')}</span>
+            <span style={{ fontSize: 13 }}>{t('新建第一张卡片，把常用指令保存下来。', 'Create the first card to save a reusable instruction.')}</span>
             <button type="button" className="app-btn primary" onClick={() => setCreating(true)}>
               <Icon name="plus" size={11} />
               {t('新建提示词', 'New prompt')}
@@ -194,7 +194,7 @@ export default function PromptsPage() {
                     />
                     <textarea
                       className="app-field-input"
-                      style={{ ...INPUT, flex: 1, minHeight: 120, height: 'auto', padding: '7px 8px', resize: 'vertical', lineHeight: 1.6, fontSize: 10.5 }}
+                      style={{ ...INPUT, flex: 1, minHeight: 120, height: 'auto', padding: '7px 8px', resize: 'vertical', lineHeight: 1.6, fontSize: 13.7 }}
                       value={textDraft}
                       onChange={(event) => setTextDraft(event.target.value)}
                       placeholder={t('输入常用指令…', 'Write a reusable instruction…')}
@@ -204,11 +204,11 @@ export default function PromptsPage() {
                       }}
                     />
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <span style={{ ...HINT, flex: 1, fontSize: 8 }}>{t('Ctrl+Enter 保存 · Esc 取消', 'Ctrl+Enter save · Esc cancel')}</span>
-                      <button type="button" className="app-btn" style={{ height: 26, fontSize: 10 }} onClick={() => setEditingId(null)}>
+                      <span style={{ ...HINT, flex: 1, fontSize: 10.4 }}>{t('Ctrl+Enter 保存 · Esc 取消', 'Ctrl+Enter save · Esc cancel')}</span>
+                      <button type="button" className="app-btn" style={{ height: 26, fontSize: 13 }} onClick={() => setEditingId(null)}>
                         {t('取消', 'Cancel')}
                       </button>
-                      <button type="button" className="app-btn primary" style={{ height: 26, fontSize: 10 }} onClick={saveEdit}>
+                      <button type="button" className="app-btn primary" style={{ height: 26, fontSize: 13 }} onClick={saveEdit}>
                         {t('保存', 'Save')}
                       </button>
                     </div>
@@ -226,7 +226,7 @@ export default function PromptsPage() {
                         margin: 0,
                         overflow: 'hidden',
                         color: 'var(--text-strong, #141418)',
-                        fontSize: 11.5,
+                        fontSize: 15,
                         fontWeight: 600,
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
@@ -252,7 +252,7 @@ export default function PromptsPage() {
                       margin: 0,
                       overflow: 'hidden',
                       color: 'var(--text, #33333a)',
-                      fontSize: 10.5,
+                      fontSize: 13.7,
                       lineHeight: 1.68,
                       display: '-webkit-box',
                       WebkitLineClamp: 6,
@@ -263,15 +263,15 @@ export default function PromptsPage() {
                   </p>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8 }}>{prompt.text.length} {t('字', 'chars')}</span>
+                    <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 10.4 }}>{prompt.text.length} {t('字', 'chars')}</span>
                     <span style={{ flex: 1 }} />
                     {confirming ? (
                       <>
-                        <span style={{ color: 'var(--red, #c44545)', fontSize: 9 }}>{t('删除？', 'Delete?')}</span>
-                        <button type="button" className="app-btn" style={{ height: 24, padding: '0 7px', fontSize: 9 }} onClick={() => setConfirmId(null)}>
+                        <span style={{ color: 'var(--red, #c44545)', fontSize: 11.7 }}>{t('删除？', 'Delete?')}</span>
+                        <button type="button" className="app-btn" style={{ height: 24, padding: '0 7px', fontSize: 11.7 }} onClick={() => setConfirmId(null)}>
                           {t('取消', 'Cancel')}
                         </button>
-                        <button type="button" className="app-btn danger" style={{ height: 24, padding: '0 7px', fontSize: 9 }} onClick={() => deletePrompt(prompt)}>
+                        <button type="button" className="app-btn danger" style={{ height: 24, padding: '0 7px', fontSize: 11.7 }} onClick={() => deletePrompt(prompt)}>
                           {t('删除', 'Delete')}
                         </button>
                       </>
@@ -286,7 +286,7 @@ export default function PromptsPage() {
                         <button
                           type="button"
                           className="app-btn primary"
-                          style={{ height: 25, padding: '0 9px', fontSize: 9.5 }}
+                          style={{ height: 25, padding: '0 9px', fontSize: 12.4 }}
                           onClick={() => sendToAgent(prompt)}
                         >
                           <Icon name="arrow-up" size={10} />
@@ -309,12 +309,12 @@ export default function PromptsPage() {
               <Icon name="sparkles" size={13} />
               {t('新建提示词', 'New prompt')}
             </div>
-            <p style={{ margin: '8px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 10 }}>
+            <p style={{ margin: '8px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 13 }}>
               {t('提示词会保存到书库的 prompts 文件夹，并出现在卡片列表最前面。', 'Prompts are saved to the library’s prompts folder and appear first in the list.')}
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 9, marginTop: 11 }}>
               <div className="app-field" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('标题', 'Title')}</span>
+                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('标题', 'Title')}</span>
                 <input
                   className="app-field-input"
                   autoFocus
@@ -331,11 +331,11 @@ export default function PromptsPage() {
                 />
               </div>
               <div className="app-field" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('内容', 'Content')}</span>
+                <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('内容', 'Content')}</span>
                 <textarea
                   className="app-field-input"
                   rows={7}
-                  style={{ ...INPUT, height: 'auto', padding: '8px 9px', resize: 'vertical', lineHeight: 1.6, fontSize: 10.5 }}
+                  style={{ ...INPUT, height: 'auto', padding: '8px 9px', resize: 'vertical', lineHeight: 1.6, fontSize: 13.7 }}
                   value={newText}
                   placeholder={t('在这里输入常用指令…', 'Write a reusable instruction here…')}
                   onChange={(event) => {
@@ -348,7 +348,7 @@ export default function PromptsPage() {
                   }}
                 />
               </div>
-              {formError && <div style={{ color: 'var(--red, #c44545)', fontSize: 9.5 }}>{formError}</div>}
+              {formError && <div style={{ color: 'var(--red, #c44545)', fontSize: 12.4 }}>{formError}</div>}
             </div>
             <div className="app-modal-actions">
               <button type="button" className="app-btn" onClick={() => setCreating(false)}>

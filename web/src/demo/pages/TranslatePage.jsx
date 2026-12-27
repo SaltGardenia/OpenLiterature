@@ -42,7 +42,7 @@ const C = {
     margin: 0,
     color: 'var(--accent, #2f6fdd)',
     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-    fontSize: 8.5,
+    fontSize: 11.1,
     letterSpacing: '0.09em',
     textTransform: 'uppercase',
   },
@@ -53,7 +53,7 @@ const C = {
     lineHeight: 1.2,
     fontWeight: 600,
   },
-  sub: { margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.55 },
+  sub: { margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 13.7, lineHeight: 1.55 },
   actions: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' },
   grid: {
     flex: 1,
@@ -78,7 +78,7 @@ const C = {
   },
   cardHead: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 },
   cardTitle: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 13, fontWeight: 600 },
-  cardSub: { margin: '4px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 9.5, lineHeight: 1.55 },
+  cardSub: { margin: '4px 0 0', color: 'var(--muted, #6e6e78)', fontSize: 12.4, lineHeight: 1.55 },
   note: {
     display: 'flex',
     alignItems: 'flex-start',
@@ -89,7 +89,7 @@ const C = {
     borderRadius: 7,
     background: 'var(--accent-soft, #e7effc)',
     color: 'var(--text, #33333a)',
-    fontSize: 9.5,
+    fontSize: 12.4,
     lineHeight: 1.5,
   },
   choiceList: { display: 'flex', flexDirection: 'column', gap: 8 },
@@ -121,12 +121,12 @@ const C = {
     color: 'var(--accent, #2f6fdd)',
   },
   choiceCopy: { display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 },
-  choiceTitle: { color: 'var(--text-strong, #141418)', fontSize: 11, fontWeight: 600 },
-  small: { color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.5 },
-  hint: { color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.5 },
-  hintWarn: { color: 'var(--yellow, #9a7417)', fontSize: 9, lineHeight: 1.5 },
-  field: { display: 'flex', flexDirection: 'column', gap: 5, color: 'var(--text, #33333a)', fontSize: 10 },
-  fieldLabel: { color: 'var(--text-strong, #141418)', fontSize: 10, fontWeight: 500 },
+  choiceTitle: { color: 'var(--text-strong, #141418)', fontSize: 14.3, fontWeight: 600 },
+  small: { color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.5 },
+  hint: { color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.5 },
+  hintWarn: { color: 'var(--yellow, #9a7417)', fontSize: 11.7, lineHeight: 1.5 },
+  field: { display: 'flex', flexDirection: 'column', gap: 5, color: 'var(--text, #33333a)', fontSize: 13 },
+  fieldLabel: { color: 'var(--text-strong, #141418)', fontSize: 13, fontWeight: 500 },
   input: {
     width: '100%',
     minHeight: 30,
@@ -135,7 +135,7 @@ const C = {
     borderRadius: 6,
     background: 'var(--elevated, #ffffff)',
     color: 'var(--text, #33333a)',
-    fontSize: 10.5,
+    fontSize: 13.7,
     lineHeight: 1.55,
     resize: 'vertical',
   },
@@ -154,7 +154,7 @@ const C = {
     overflow: 'hidden',
     color: 'var(--faint, #9b9ba5)',
     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-    fontSize: 8,
+    fontSize: 10.4,
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
@@ -170,7 +170,7 @@ const C = {
   switchList: { display: 'flex', flexDirection: 'column', gap: 10 },
   switchField: { display: 'flex', alignItems: 'center', gap: 12 },
   switchCopy: { display: 'flex', flexDirection: 'column', gap: 1, flex: 1, minWidth: 0 },
-  switchCopyTitle: { color: 'var(--text-strong, #141418)', fontSize: 10.5, fontWeight: 500 },
+  switchCopyTitle: { color: 'var(--text-strong, #141418)', fontSize: 13.7, fontWeight: 500 },
   previewPage: {
     display: 'flex',
     flexDirection: 'column',
@@ -184,11 +184,11 @@ const C = {
   previewLabel: {
     color: 'var(--faint, #9b9ba5)',
     fontFamily: 'var(--mono, "Lilex", ui-monospace, monospace)',
-    fontSize: 8,
+    fontSize: 10.4,
     letterSpacing: '0.08em',
     textTransform: 'uppercase',
   },
-  previewSource: { margin: 0, color: 'var(--text, #33333a)', fontSize: 11, lineHeight: 1.85 },
+  previewSource: { margin: 0, color: 'var(--text, #33333a)', fontSize: 14.3, lineHeight: 1.85 },
   mark: { padding: '1px 0', borderRadius: 2, background: 'rgba(255, 212, 0, 0.42)', color: 'inherit' },
   bubble: {
     display: 'flex',
@@ -206,18 +206,18 @@ const C = {
     alignItems: 'center',
     gap: 5,
     color: 'var(--accent, #2f6fdd)',
-    fontSize: 8.5,
+    fontSize: 11.1,
     fontWeight: 600,
   },
   previewOriginal: {
     margin: 0,
     color: 'var(--faint, #9b9ba5)',
-    fontSize: 8.5,
+    fontSize: 11.1,
     lineHeight: 1.55,
     textDecoration: 'line-through',
     textDecorationColor: 'var(--border, #d9d9e0)',
   },
-  previewTranslation: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 10.5, lineHeight: 1.65 },
+  previewTranslation: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 13.7, lineHeight: 1.65 },
   testActions: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
   result: {
     display: 'flex',
@@ -228,9 +228,9 @@ const C = {
     borderRadius: 7,
     background: 'var(--panel-alt, #f0f0f3)',
   },
-  resultHead: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', color: 'var(--muted, #6e6e78)', fontSize: 8.5 },
-  sourceText: { margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 9, lineHeight: 1.5 },
-  translation: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 11, lineHeight: 1.6 },
+  resultHead: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', color: 'var(--muted, #6e6e78)', fontSize: 11.1 },
+  sourceText: { margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 11.7, lineHeight: 1.5 },
+  translation: { margin: 0, color: 'var(--text-strong, #141418)', fontSize: 14.3, lineHeight: 1.6 },
   placeholder: {
     display: 'flex',
     flexDirection: 'column',
@@ -261,12 +261,12 @@ const C = {
     minWidth: 0,
     color: 'var(--muted, #6e6e78)',
     fontFamily: 'inherit',
-    fontSize: 8.5,
+    fontSize: 11.1,
     letterSpacing: 0,
     textTransform: 'none',
   },
-  historySource: { margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 9, lineHeight: 1.45 },
-  historyResult: { margin: 0, color: 'var(--text, #33333a)', fontSize: 10, lineHeight: 1.55 },
+  historySource: { margin: 0, color: 'var(--faint, #9b9ba5)', fontSize: 11.7, lineHeight: 1.45 },
+  historyResult: { margin: 0, color: 'var(--text, #33333a)', fontSize: 13, lineHeight: 1.55 },
   empty: {
     display: 'flex',
     flexDirection: 'column',
@@ -533,10 +533,10 @@ export default function TranslatePage() {
                     providers.map((provider) => (
                       <div className="app-provider" key={provider.id} style={C.provider}>
                         <div className="app-provider-head" style={C.providerHead}>
-                          <b style={{ color: 'var(--text-strong, #141418)', fontSize: 10 }}>{provider.name}</b>
+                          <b style={{ color: 'var(--text-strong, #141418)', fontSize: 13 }}>{provider.name}</b>
                           <span style={C.providerUrl}>{provider.baseUrl}</span>
                           {provider.id === state.activeProvider && (
-                            <em className="app-pill small" style={{ height: 20, fontSize: 8.5 }}>
+                            <em className="app-pill small" style={{ height: 20, fontSize: 11.1 }}>
                               {t('当前供应商', 'Current')}
                             </em>
                           )}
@@ -553,7 +553,7 @@ export default function TranslatePage() {
                                 aria-pressed={active}
                                 style={{
                                   height: 25,
-                                  fontSize: 9,
+                                  fontSize: 11.7,
                                   ...(active ? { color: 'var(--accent, #2f6fdd)', background: 'var(--accent-soft, #e7effc)' } : {}),
                                 }}
                                 onClick={() => chooseModel(provider.id, modelId)}
@@ -561,7 +561,7 @@ export default function TranslatePage() {
                                 {active && <Icon name="check" size={9} />}
                                 {modelId}
                                 {provider.id === state.activeProvider && modelId === state.activeModel && (
-                                  <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>
+                                  <small style={{ color: 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>
                                     {t('当前', 'current')}
                                   </small>
                                 )}
@@ -613,14 +613,14 @@ export default function TranslatePage() {
                     key={target.code}
                     className={`app-pill app-lang-pill ${active ? 'active' : ''}`}
                     aria-pressed={active}
-                    style={{ height: 28, fontSize: 9.5 }}
+                    style={{ height: 28, fontSize: 12.4 }}
                     onClick={() => {
                       clearRunResult()
                       patchSelection(dispatch, { target: target.code, status: 'idle', result: null })
                     }}
                   >
                     {t(target.zh, target.en)}
-                    <small style={{ color: active ? 'inherit' : 'var(--faint, #9b9ba5)', fontSize: 7.5 }}>{target.code}</small>
+                    <small style={{ color: active ? 'inherit' : 'var(--faint, #9b9ba5)', fontSize: 9.8 }}>{target.code}</small>
                   </button>
                 )
               })}
@@ -807,8 +807,8 @@ export default function TranslatePage() {
                 {history.map((entry) => (
                   <article className="app-history-row" key={entry.id} style={C.historyRow}>
                     <div className="app-history-head" style={C.historyHead}>
-                      <span className="app-pill small" style={{ height: 21, fontSize: 8.5 }}>{targetLabel(entry.target, t)}</span>
-                      <b style={{ color: 'var(--text-strong, #141418)', fontSize: 9.5 }}>{entry.engine}</b>
+                      <span className="app-pill small" style={{ height: 21, fontSize: 11.1 }}>{targetLabel(entry.target, t)}</span>
+                      <b style={{ color: 'var(--text-strong, #141418)', fontSize: 12.4 }}>{entry.engine}</b>
                       <em style={{ marginLeft: 'auto', fontStyle: 'normal' }}>{formatStamp(entry.createdAt)}</em>
                       <button
                         type="button"

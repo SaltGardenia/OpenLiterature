@@ -637,6 +637,18 @@ impl AgentPanel {
         panel
     }
 
+    /// Update the composer placeholder after the interface language changes.
+    pub fn refresh_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = tr!(
+            "让 agent 检索、下载、补齐元数据或写笔记…",
+            "Ask the agent to search, download, enrich metadata or write notes…"
+        );
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+        cx.notify();
+    }
+
     /// Refresh the detected host CLI after the Agent configuration page saves.
     pub fn reload_agent_config(&mut self, cx: &mut Context<Self>) {
         let previous = self.config.engine;

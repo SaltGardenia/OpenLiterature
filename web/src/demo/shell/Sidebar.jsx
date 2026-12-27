@@ -4,7 +4,7 @@ import { uid } from '../data'
 import { useDemo } from '../state'
 
 export default function Sidebar({ scale = 1 }) {
-  const { state, dispatch, t, libraryPath } = useDemo()
+  const { state, dispatch, t } = useDemo()
   const [expanded, setExpanded] = useState(new Set())
   const [creating, setCreating] = useState(null)
   const [draft, setDraft] = useState('')
@@ -152,20 +152,12 @@ export default function Sidebar({ scale = 1 }) {
           <button
             type="button"
             className="app-icon-button"
-            title={t('同步书库', 'Sync library')}
-            onClick={() => {
-              dispatch({ type: 'OPEN_PAGE', kind: 'settings' })
-              dispatch({ type: 'SET_SETTINGS_SECTION', section: 'sync' })
-            }}
+            title={t('手动同步书库', 'Sync library now')}
+            onClick={() => dispatch({ type: 'NOTICE', text: t('演示：书库已同步', 'Demo: library synced'), kind: 'success' })}
           >
             <Icon name="refresh" size={12} />
           </button>
         </div>
-      </div>
-
-      <div className="app-side-path" title={libraryPath}>
-        <Icon name="library" size={10} />
-        <span>{libraryPath}</span>
       </div>
 
       <div className="app-side-tree">

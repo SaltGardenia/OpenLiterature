@@ -16,8 +16,12 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
     prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
-use gpui_component::InteractiveElementExt as _;
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::{
+    InteractiveElementExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    input::{Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+};
 use gpui_platform::application;
 
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
@@ -1000,11 +1004,11 @@ enum SettingsSection {
 impl SettingsSection {
     const ALL: [Self; 7] = [
         Self::General,
-        Self::Shortcuts,
         Self::Appearance,
         Self::Library,
         Self::Sync,
         Self::Network,
+        Self::Shortcuts,
         Self::About,
     ];
 
@@ -2352,6 +2356,15 @@ impl OpenLiterature {
         let network = net::load();
         update::remove_legacy_installed_notice();
         theme::apply_ui_config(&ui);
+        gpui_component::Theme::change(
+            if theme::is_light_mode() {
+                gpui_component::ThemeMode::Light
+            } else {
+                gpui_component::ThemeMode::Dark
+            },
+            Some(window),
+            cx,
+        );
         let component_font_size = px(ui.ui_font_size);
         gpui_component::Theme::update(cx, |theme| {
             theme.font_size = component_font_size;
@@ -5292,6 +5305,15 @@ impl OpenLiterature {
         self.sync_secret_saved_identity =
             (!identity.trim().is_empty() && config::has_sync_secret(&identity)).then_some(identity);
         theme::apply_ui_config(&self.ui);
+        gpui_component::Theme::change(
+            if theme::is_light_mode() {
+                gpui_component::ThemeMode::Light
+            } else {
+                gpui_component::ThemeMode::Dark
+            },
+            None,
+            cx,
+        );
         let component_font_size = px(self.ui.ui_font_size);
         gpui_component::Theme::update(cx, |theme| {
             theme.font_size = component_font_size;
@@ -7379,10 +7401,11 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    fn set_theme(&mut self, light: bool, window: &mut Window, cx: &mut Context<Self>) {
-        theme::set_light_mode(light);
+    fn set_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let choice = theme::set_theme(id);
+        self.ui.theme = choice.id.to_string();
         gpui_component::Theme::change(
-            if light {
+            if choice.light {
                 gpui_component::ThemeMode::Light
             } else {
                 gpui_component::ThemeMode::Dark
@@ -7391,28 +7414,55 @@ impl OpenLiterature {
             cx,
         );
         apply_windows_titlebar_theme(window);
-        self.set_status(
-            if light {
-                tr!("已切换到亮色主题", "Switched to light theme")
-            } else {
-                tr!("已切换到暗色主题", "Switched to dark theme")
-            },
-            cx,
-        );
+        if let Err(error) = config::save_ui(&self.ui) {
+            self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+        } else {
+            self.set_status(
+                tr!(
+                    format!("已切换到 {} 主题", choice.name()),
+                    format!("Switched to {} theme", choice.name())
+                ),
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     fn toggle_theme_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_theme(!theme::is_light_mode(), window, cx);
+        self.set_theme(theme::toggle_theme_id(), window, cx);
     }
 
-    fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
+    fn set_language(&mut self, lang: i18n::Lang, window: &mut Window, cx: &mut Context<Self>) {
         i18n::set_lang(lang);
+        self.ui.language = lang.code().to_string();
+        let save_error = config::save_ui(&self.ui).err();
         #[cfg(target_os = "macos")]
         install_macos_menu(cx);
+        self.agent
+            .update(cx, |agent, cx| agent.refresh_language(window, cx));
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(i18n::search_placeholder());
             cx.notify();
         });
+        self.import_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"));
+            cx.notify();
+        });
+        self.new_item_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("条目标题", "Entry title"));
+            cx.notify();
+        });
+        self.settings_path_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("书库文件夹路径", "Library folder path"));
+            cx.notify();
+        });
+        let web_inputs = self.web_url_inputs.values().cloned().collect::<Vec<_>>();
+        for input in web_inputs {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(tr!("输入网址", "Enter a URL"));
+                cx.notify();
+            });
+        }
         if let Some(palette) = self.palette {
             let placeholder = match palette.mode {
                 PaletteMode::Commands => i18n::command_placeholder(),
@@ -7423,18 +7473,16 @@ impl OpenLiterature {
                 cx.notify();
             });
         }
-        self.set_status(
-            if lang == i18n::Lang::Zh {
-                "已切换到中文"
-            } else {
-                "Switched to English"
-            },
-            cx,
-        );
+        if let Some(error) = save_error {
+            self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+        } else {
+            self.set_status(lang.native().to_string(), cx);
+        }
+        cx.notify();
     }
 
-    fn toggle_language_action(&mut self, cx: &mut Context<Self>) {
-        self.set_language(i18n::lang().next(), cx);
+    fn toggle_language_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_language(i18n::lang().next(), window, cx);
     }
 
     fn choose_ui_font(&mut self, family: &str, cx: &mut Context<Self>) {
@@ -7506,7 +7554,7 @@ impl OpenLiterature {
                 input,
                 tags: item.tags.clone(),
             }
-        } else if field == EditField::Abstract {
+        } else if field == EditField::Abstract || field == EditField::Authors {
             let value = value.clone();
             FieldInput::Multi(cx.new(|cx| TextareaState::new(window, cx).default_value(value)))
         } else {
@@ -10065,8 +10113,8 @@ impl OpenLiterature {
         self.toggle_theme_action(window, cx);
     }
 
-    fn toggle_language(&mut self, _: &ToggleLanguage, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_language_action(cx);
+    fn toggle_language(&mut self, _: &ToggleLanguage, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_language_action(window, cx);
     }
 
     fn open_settings_action(
@@ -13976,8 +14024,10 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().panel_alt))
             .border_b_1()
             .border_color(rgb(theme::colors().border));
-        // Browser-style tabs: every tab keeps a share of the strip and
-        // shrinks as more pages open, so no tab can be pushed out of view.
+        // Obsidian-style tabs: every tab shares a 200px base width and never
+        // grows past it. Once the strip is full they all shrink by the same
+        // amount; tabs stay in opening order from the left and nothing scrolls
+        // out of view.
         let mut strip = div()
             .id("workspace-tab-strip")
             .flex()
@@ -13985,39 +14035,30 @@ impl OpenLiterature {
             .h_full()
             .flex_1()
             .min_w(px(0.))
+            .px(theme::TAB_STRIP_PAD_X)
             .overflow_hidden();
         let compact_tabs = self.tabs.len() > 6;
         for tab in &self.tabs {
             let active = self.active_tab == Some(tab.id);
             let tab_id = tab.id;
             let title = self.tab_title(tab);
-            let width = if compact_tabs {
-                132.0
-            } else {
-                (title.chars().count() as f32 * 7.0 + 58.0).clamp(92.0, 220.0)
-            };
             strip = strip.child(
                 div()
                     .id(ElementId::named_usize("workspace-tab", tab.id as usize))
                     .relative()
                     .h_full()
-                    .w(px(width))
+                    .flex_1()
+                    .max_w(theme::TAB_WIDTH)
                     .min_w(px(0.))
-                    .flex_shrink_1()
                     .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(8.))
-                    .pr(px(4.))
                     .bg(rgb(if active {
-                        theme::colors().bg
+                        theme::colors().tab_active
                     } else {
                         theme::colors().panel_alt
                     }))
                     .hover(move |style| {
                         style.bg(rgb(if active {
-                            theme::colors().bg
+                            theme::colors().tab_active
                         } else {
                             theme::colors().hover
                         }))
@@ -14065,63 +14106,76 @@ impl OpenLiterature {
                             cx.notify();
                         }
                     }))
-                    .when(!compact_tabs || active, |element| {
-                        element.child(div().flex_shrink_0().child(ui::icon(
-                            self.tab_icon(tab),
-                            10.,
-                            if active {
-                                theme::colors().accent
-                            } else {
-                                theme::colors().muted
-                            },
-                        )))
-                    })
                     .child(
+                        // Absolute content keeps long titles from raising the
+                        // tab's min-content width, so every tab shrinks to the
+                        // same width while the strip is full.
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(theme::ui_text(11.))
-                            .text_color(rgb(if active {
-                                theme::colors().text_strong
-                            } else {
-                                theme::colors().text
-                            }))
-                            .child(title),
-                    )
-                    .when(
-                        (!compact_tabs || active) && tab.kind != PageKind::Start,
-                        |element| {
-                            element.child(
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .when(!compact_tabs || active, |element| {
+                                element.child(div().flex_shrink_0().child(ui::icon(
+                                    self.tab_icon(tab),
+                                    10.,
+                                    if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().muted
+                                    },
+                                )))
+                            })
+                            .child(
                                 div()
-                                    .id(ElementId::named_usize(
-                                        "workspace-tab-close",
-                                        tab_id as usize,
-                                    ))
-                                    .size(px(16.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .tooltip(ui::tooltip(tr!(
-                                        "关闭标签页（Shift 关闭右侧全部）",
-                                        "Close tab (Shift closes all to the right)"
-                                    )))
-                                    .hover(|style| style.bg(rgb(theme::colors().active)))
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, window, cx| {
-                                            if event.modifiers().shift {
-                                                this.close_tabs_after(tab_id, cx);
-                                            } else {
-                                                this.close_tab(tab_id, window, cx);
-                                            }
-                                        },
-                                    ))
-                                    .child(ui::icon("x", 9., theme::colors().faint)),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(theme::ui_text(11.))
+                                    .text_color(rgb(if active {
+                                        theme::colors().text_strong
+                                    } else {
+                                        theme::colors().text
+                                    }))
+                                    .child(title),
                             )
-                        },
+                            .when(
+                                (!compact_tabs || active) && tab.kind != PageKind::Start,
+                                |element| {
+                                    element.child(
+                                        div()
+                                            .id(ElementId::named_usize(
+                                                "workspace-tab-close",
+                                                tab_id as usize,
+                                            ))
+                                            .size(px(16.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .tooltip(ui::tooltip(tr!(
+                                                "关闭标签页（Shift 关闭右侧全部）",
+                                                "Close tab (Shift closes all to the right)"
+                                            )))
+                                            .hover(|style| style.bg(rgb(theme::colors().active)))
+                                            .on_click(cx.listener(
+                                                move |this, event: &ClickEvent, window, cx| {
+                                                    if event.modifiers().shift {
+                                                        this.close_tabs_after(tab_id, cx);
+                                                    } else {
+                                                        this.close_tab(tab_id, window, cx);
+                                                    }
+                                                },
+                                            ))
+                                            .child(ui::icon("x", 9., theme::colors().faint)),
+                                    )
+                                },
+                            ),
                     )
                     .when(active, |element| {
                         element.child(
@@ -16322,6 +16376,20 @@ impl OpenLiterature {
             }
             FieldInput::Multi(input) => {
                 let input = input.clone();
+                let authors = editor.field == EditField::Authors;
+                let guidance = if authors {
+                    tr!(
+                        "每行一位作者 · 失焦或 Ctrl+Enter 保存 · Esc 取消",
+                        "One author per line · Blur or Ctrl+Enter saves · Esc cancels"
+                    )
+                    .to_string()
+                } else {
+                    tr!(
+                        "失焦或 Ctrl+Enter 保存 · Esc 取消",
+                        "Blur or Ctrl+Enter saves · Esc cancels"
+                    )
+                    .to_string()
+                };
                 div()
                     .w_full()
                     .flex()
@@ -16349,26 +16417,31 @@ impl OpenLiterature {
                         }
                     }))
                     .child(
-                        div().w_full().h(px(210.)).min_w(px(0.)).child(
-                            Textarea::new(&input)
-                                .appearance(false)
-                                .bordered(false)
-                                .h_full()
-                                .w_full()
-                                .p(px(4.))
-                                .text_size(theme::ui_text(11.5))
-                                .line_height(theme::ui_text(19.)),
-                        ),
+                        div()
+                            .w_full()
+                            .h(if authors {
+                                theme::ui_metric(180.)
+                            } else {
+                                px(210.)
+                            })
+                            .min_w(px(0.))
+                            .child(
+                                Textarea::new(&input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h_full()
+                                    .w_full()
+                                    .p(px(4.))
+                                    .text_size(theme::ui_text(11.5))
+                                    .line_height(theme::ui_text(19.)),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
                             .font_family(theme::MONO)
                             .text_color(rgb(theme::colors().faint))
-                            .child(tr!(
-                                "失焦或 Ctrl+Enter 保存 · Esc 取消",
-                                "Blur or Ctrl+Enter saves · Esc cancels"
-                            )),
+                            .child(guidance),
                     )
                     .into_any_element()
             }
@@ -19808,71 +19881,41 @@ impl OpenLiterature {
         )
     }
 
+    fn render_language_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = i18n::lang();
+        let weak = cx.weak_entity();
+        Button::new("language-select")
+            .label(current.native())
+            .dropdown_caret(true)
+            .with_variant(ButtonVariant::Ghost)
+            .w(px(240.))
+            .h(theme::ui_metric(34.))
+            .px(px(10.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .text_size(theme::ui_text(11.))
+            .text_color(rgb(theme::colors().text))
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in i18n::LANGUAGES {
+                    let lang = option.lang;
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(option.native)
+                            .checked(lang == current)
+                            .on_click(move |_, window, app| {
+                                let _ = weak.update(app, |this, cx| {
+                                    this.set_language(lang, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let light = theme::is_light_mode();
-        let chinese = i18n::is_zh();
-        let option = |id: &'static str,
-                      icon_name: &'static str,
-                      title: &'static str,
-                      detail: &'static str,
-                      active: bool,
-                      selected: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_start()
-                .gap_2()
-                .p(px(12.))
-                .rounded(px(7.))
-                .bg(rgb(if active {
-                    theme::colors().selection
-                } else {
-                    theme::colors().panel_alt
-                }))
-                .border_1()
-                .border_color(rgb(if active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().border
-                }))
-                .cursor_pointer()
-                .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                .child(ui::icon(
-                    icon_name,
-                    16.,
-                    if active {
-                        theme::colors().accent
-                    } else {
-                        theme::colors().muted
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(theme::ui_text(11.5))
-                                .font_weight(theme::semibold())
-                                .text_color(rgb(theme::colors().text_strong))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::ui_text(9.5))
-                                .line_height(theme::ui_text(14.))
-                                .text_color(rgb(theme::colors().muted))
-                                .child(detail),
-                        ),
-                )
-                .child(div().flex_1())
-                .when(selected, |element| {
-                    element.child(ui::icon("check", 13., theme::colors().accent))
-                })
-        };
         let heading = |title: &'static str, detail: &'static str| {
             div()
                 .flex()
@@ -19943,40 +19986,13 @@ impl OpenLiterature {
                         ),
                     ))
                     .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
+                    .child(self.render_language_select(cx))
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                option(
-                                    "language-zh",
-                                    "book-open",
-                                    "中文",
-                                    tr!("中文界面与提示", "Chinese interface and messages"),
-                                    chinese,
-                                    chinese,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_language(i18n::Lang::Zh, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                option(
-                                    "language-en",
-                                    "book-open",
-                                    "English",
-                                    tr!("英文界面与提示", "English interface and messages"),
-                                    !chinese,
-                                    !chinese,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_language(i18n::Lang::En, cx);
-                                    },
-                                )),
-                            ),
+                        hint(tr!(
+                            "界面文案会立即切换，语言偏好保存在当前书库的 config/config.json。",
+                            "Interface copy switches immediately; the preference is saved in this workspace's config/config.json."
+                        )
+                        .to_string()),
                     )
                     .child(ui::divider())
                     .child(ui::section_label(tr!("界面字号", "INTERFACE SIZE")))
@@ -19987,7 +20003,7 @@ impl OpenLiterature {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(160.))
                                     .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("整体字号", "UI font size")),
@@ -20062,71 +20078,78 @@ impl OpenLiterature {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .children(theme::FONT_SCHEMES.iter().map(
-                                |(family, label, detail)| {
-                                    let active = self.ui.font_family == *family;
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!("font-scheme-{family}").into(),
-                                        ))
-                                        .w(px(236.))
-                                        .h(theme::ui_metric(48.))
-                                        .flex()
-                                        .flex_col()
-                                        .justify_center()
-                                        .gap_1()
-                                        .px(px(10.))
-                                        .rounded(px(6.))
-                                        .bg(rgb(if active {
-                                            theme::colors().selection
-                                        } else {
-                                            theme::colors().panel_alt
-                                        }))
-                                        .border_1()
-                                        .border_color(rgb(if active {
-                                            theme::colors().accent
-                                        } else {
-                                            theme::colors().border
-                                        }))
-                                        .cursor_pointer()
-                                        .hover(|style| {
-                                            style.border_color(rgb(theme::colors().accent))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.choose_ui_font(family, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(theme::ui_text(11.5))
-                                                        .font_family((*family).to_string())
-                                                        .font_weight(theme::semibold())
-                                                        .text_color(rgb(
-                                                            theme::colors().text_strong,
-                                                        ))
-                                                        .child(*label),
-                                                )
-                                                .child(div().flex_1())
-                                                .when(active, |row| {
-                                                    row.child(ui::icon(
-                                                        "check",
-                                                        11.,
-                                                        theme::colors().accent,
+                            .children(theme::FONT_SCHEMES.iter().map(|scheme| {
+                                let family = scheme.family;
+                                let detail = scheme.detail();
+                                let active = self.ui.font_family == family;
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("font-scheme-{family}").into(),
+                                    ))
+                                    .w(px(220.))
+                                    .h(theme::ui_metric(48.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(if active {
+                                        theme::colors().selection
+                                    } else {
+                                        theme::colors().panel_alt
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().border
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.border_color(rgb(theme::colors().accent))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.choose_ui_font(family, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::ui_text(11.5))
+                                                    .font_family(family.to_string())
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(
+                                                        theme::colors().text_strong,
                                                     ))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme::ui_text(8.5))
-                                                .text_color(rgb(theme::colors().muted))
-                                                .child(*detail),
-                                        )
-                                },
-                            )),
+                                                    .child(scheme.label()),
+                                            )
+                                            .child(div().flex_1())
+                                            .when(active, |row| {
+                                                row.child(ui::icon(
+                                                    "check",
+                                                    11.,
+                                                    theme::colors().accent,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(detail),
+                                    )
+                            })),
+                    )
+                    .child(
+                        hint(tr!(
+                            "界面与阅读共用所选字体；系统字体需本机已安装，缺失时会回退到内置的 IBM Plex Sans 与中文字体。",
+                            "The interface and reading view share the selected family. System fonts must be installed; missing families fall back to the bundled IBM Plex Sans and CJK fonts."
+                        )
+                        .to_string()),
                     )
                     .child(ui::divider())
                     .child(ui::section_label(tr!("阅读排版", "READING TYPOGRAPHY")))
@@ -20137,7 +20160,7 @@ impl OpenLiterature {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(80.))
                                     .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("阅读字号", "Reading size")),
@@ -20200,7 +20223,7 @@ impl OpenLiterature {
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(80.))
                                     .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("行距", "Line height")),
@@ -20448,50 +20471,114 @@ impl OpenLiterature {
                     .to_string()));
             }
             SettingsSection::Appearance => {
+                let active_theme_id = theme::active_theme().id;
                 content = content
                     .child(heading(
                         tr!("外观", "Appearance"),
                         tr!(
-                            "选择适合阅读与写作的界面明暗。",
-                            "Pick the interface tone that suits reading and writing."
+                            "选择配色主题，设置会立即应用到整个工作区。",
+                            "Choose a color theme; changes apply across the workspace immediately."
                         ),
                     ))
                     .child(ui::section_label(tr!("主题", "THEME")))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
-                            .child(
-                                option(
-                                    "theme-light",
-                                    "sun",
-                                    tr!("亮色", "Light"),
-                                    tr!("明亮、低对比度的编辑界面", "Bright, low-contrast workspace"),
-                                    light,
-                                    light,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_theme(true, window, cx);
-                                })),
-                            )
-                            .child(
-                                option(
-                                    "theme-dark",
-                                    "moon",
-                                    tr!("暗色", "Dark"),
-                                    tr!("适合长时间阅读的深色界面", "Dark surface for long reading sessions"),
-                                    !light,
-                                    !light,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_theme(false, window, cx);
-                                })),
-                            ),
+                            .children(theme::THEMES.iter().map(|choice| {
+                                let theme_id = choice.id;
+                                let name = choice.name();
+                                let palette = choice.palette;
+                                let active = active_theme_id == theme_id;
+                                let swatch = |color: u32, border: u32| {
+                                    div()
+                                        .size(px(16.))
+                                        .rounded(px(3.))
+                                        .bg(rgb(color))
+                                        .border_1()
+                                        .border_color(rgb(border))
+                                };
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("theme-{theme_id}").into(),
+                                    ))
+                                    .w(px(220.))
+                                    .h(theme::ui_metric(76.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(palette.bg))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(move |style| {
+                                        style.border_color(rgb(palette.accent))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_theme(theme_id, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::ui_text(10.5))
+                                                    .font_weight(theme::semibold())
+                                                    .text_color(rgb(palette.text_strong))
+                                                    .child(name),
+                                            )
+                                            .child(div().flex_1())
+                                            .when(active, |row| {
+                                                row.child(ui::icon(
+                                                    "check",
+                                                    11.,
+                                                    palette.accent,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(swatch(
+                                                palette.panel_alt,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(
+                                                palette.tab_active,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(palette.accent, palette.border))
+                                            .child(swatch(
+                                                palette.text_strong,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(
+                                                palette.orange,
+                                                palette.border,
+                                            ))
+                                            .child(swatch(
+                                                palette.cyan,
+                                                palette.border,
+                                            )),
+                                    )
+                            })),
                     )
                     .child(
                         hint(tr!(
-                            "主题会立即应用到书库、笔记、PDF 与右侧 Agent。",
-                            "The theme applies immediately to the library, notes, PDFs and the agent sidebar."
+                            "主题会同时应用到书库、笔记、PDF、图表与右侧 Agent；暗色主题会自动切换 Markdown 与 PDF 的深色渲染。",
+                            "The theme applies to the library, notes, PDFs, graphs and the agent sidebar; dark themes also switch Markdown and PDF rendering."
                         )
                         .to_string()),
                     );
@@ -22137,10 +22224,10 @@ fn effective_column_width(column: &ColumnState) -> f32 {
 
 fn column_label(key: &str) -> String {
     if let Some(column) = CORE_COLUMNS.iter().find(|column| column.key == key) {
-        return if i18n::is_zh() { column.zh } else { column.en }.to_string();
+        return i18n::translate(column.zh, column.en).to_string();
     }
     if let Some((zh, en)) = meta::extra_field_label(key) {
-        return if i18n::is_zh() { zh } else { en }.to_string();
+        return i18n::translate(zh, en).to_string();
     }
     match key {
         "title" => tr!("标题", "Title"),
@@ -22186,7 +22273,7 @@ fn field_label(field: EditField) -> &'static str {
         EditField::Issn => "ISSN",
         EditField::Isbn => "ISBN",
         EditField::Metadata(key) => meta::extra_field_label(key)
-            .map(|(zh, en)| if i18n::is_zh() { zh } else { en })
+            .map(|(zh, en)| i18n::translate(zh, en))
             .unwrap_or(key),
         EditField::Abstract => tr!("摘要", "Abstract"),
     }
@@ -22206,7 +22293,7 @@ fn field_value(item: &Item, field: EditField) -> String {
                 }
             })
             .collect::<Vec<_>>()
-            .join(", "),
+            .join("\n"),
         EditField::ItemType => item.item_type.clone(),
         EditField::Date => item.date.clone(),
         EditField::Publication => item.publication.clone(),
@@ -22234,7 +22321,7 @@ fn apply_field(fields: &mut library_db::ItemFields, field: EditField, value: &st
         EditField::ItemType => fields.item_type = value.to_string(),
         EditField::Authors => {
             fields.creators = value
-                .split([',', ';', '，'])
+                .split([',', ';', '，', '\n'])
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .map(split_creator_name)
@@ -23051,5 +23138,40 @@ mod shortcut_tests {
         assert_eq!(reading_sidebar_sync(false, true), Restore);
         // Normal pages with visible sidebars need no change.
         assert_eq!(reading_sidebar_sync(false, false), None);
+    }
+
+    #[test]
+    fn author_editor_accepts_one_author_per_line() {
+        let mut fields = library_db::ItemFields::default();
+        apply_field(
+            &mut fields,
+            EditField::Authors,
+            "Ada Lovelace\nAlan Turing; Grace Hopper，Katherine Johnson\n",
+        );
+        assert_eq!(
+            fields.creators,
+            vec![
+                ("Ada".to_string(), "Lovelace".to_string()),
+                ("Alan".to_string(), "Turing".to_string()),
+                ("Grace".to_string(), "Hopper".to_string()),
+                ("Katherine".to_string(), "Johnson".to_string()),
+            ]
+        );
+
+        let mut item = Item::default();
+        item.creators = fields
+            .creators
+            .iter()
+            .map(|(first, last)| crate::data::model::Creator {
+                first_name: first.clone(),
+                last_name: last.clone(),
+                creator_type: "author".to_string(),
+                field_mode: 0,
+            })
+            .collect();
+        assert_eq!(
+            field_value(&item, EditField::Authors),
+            "Ada Lovelace\nAlan Turing\nGrace Hopper\nKatherine Johnson"
+        );
     }
 }

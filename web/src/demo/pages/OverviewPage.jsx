@@ -1,16 +1,16 @@
-import { useMemo, useState } from 'react'
+import { Fragment, useMemo, useState } from 'react'
 import Icon from '../Icon'
 import { STATUS, STATUS_ORDER, creatorLine, formatCount, statusMeta, typeColor } from '../data'
 import { useDemo } from '../state'
 
 const COLUMNS = [
-  { key: 'title', zh: '标题', en: 'Title', width: 270 },
-  { key: 'status', zh: '状态', en: 'Status', width: 76 },
-  { key: 'type', zh: '类型', en: 'Type', width: 78 },
-  { key: 'year', zh: '年份', en: 'Year', width: 54 },
-  { key: 'authors', zh: '作者', en: 'Authors', width: 170 },
-  { key: 'source', zh: '来源', en: 'Source', width: 120 },
+  { key: 'title', zh: '标题', en: 'Title', width: 260 },
+  { key: 'creators', zh: '作者', en: 'Creators', width: 150 },
+  { key: 'itemType', zh: '类型', en: 'Type', width: 80 },
+  { key: 'year', zh: '年份', en: 'Year', width: 50 },
   { key: 'tags', zh: '标签', en: 'Tags', width: 170 },
+  { key: 'status', zh: '状态', en: 'Status', width: 76 },
+  { key: 'source', zh: '来源', en: 'Publication', width: 140 },
   { key: 'added', zh: '添加时间', en: 'Added', width: 96 },
 ]
 
@@ -56,7 +56,83 @@ export default function OverviewPage() {
   const statusLabel =
     state.statusFilter === 'all' ? '' : t(STATUS[state.statusFilter].zh, STATUS[state.statusFilter].en)
   const sortLabel =
-    state.sort === 'added' ? t('添加时间', 'Added') : state.sort === 'year' ? t('年份', 'Year') : t('标题', 'Title')
+    state.sort === 'added' ? t('添加时间', 'ADDED') : state.sort === 'year' ? t('年份', 'YEAR') : t('标题', 'TITLE')
+
+  function renderCell(item, key) {
+    const meta = statusMeta(item.status)
+    if (key === 'title') {
+      return (
+        <span className="app-title-cell">
+          <i style={{ background: typeColor(item.type) }} />
+          <span>{item.title}</span>
+          {item.files.some((file) => file.kind === 'pdf') && <Icon name="paperclip" size={11} />}
+        </span>
+      )
+    }
+    if (key === 'status') {
+      return (
+        <span className="app-table-cell">
+          <button
+            type="button"
+            className="app-status-chip"
+            style={{ color: meta.color, borderColor: `${meta.color}55`, background: `${meta.color}14` }}
+            onClick={(event) => {
+              event.stopPropagation()
+              dispatch({
+                type: 'SET_STATUS_FILTER',
+                value: state.statusFilter === item.status ? 'all' : item.status,
+              })
+            }}
+          >
+            {t(meta.zh, meta.en)}
+          </button>
+        </span>
+      )
+    }
+    if (key === 'itemType') {
+      return (
+        <span className="app-table-cell app-type-cell">
+          {t(item.typeLabel, item.type === 'preprint' ? 'Preprint' : item.typeLabel)}
+        </span>
+      )
+    }
+    if (key === 'year') {
+      return <span className="app-table-cell app-mono-cell">{item.year || '—'}</span>
+    }
+    if (key === 'creators') {
+      return <span className="app-table-cell app-table-truncate">{creatorLine(item, state.language, 3)}</span>
+    }
+    if (key === 'source') {
+      return <span className="app-table-cell app-table-truncate">{item.publication || '—'}</span>
+    }
+    if (key === 'tags') {
+      return (
+        <span className="app-table-cell app-tag-cell">
+          {item.tags.map((tag) => {
+            const color = tagColors.get(tag) || '#2f6fdd'
+            return (
+              <button
+                type="button"
+                key={tag}
+                className="app-tag small"
+                style={{ color, background: `${color}18`, borderColor: `${color}55` }}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  dispatch({ type: 'SET_TAG_FILTER', value: tag })
+                }}
+              >
+                {tag}
+              </button>
+            )
+          })}
+        </span>
+      )
+    }
+    if (key === 'added') {
+      return <span className="app-table-cell app-mono-cell app-table-truncate">{String(item.added).slice(0, 10)}</span>
+    }
+    return null
+  }
 
   return (
     <div className="app-library">
@@ -89,7 +165,7 @@ export default function OverviewPage() {
         <div className="app-columns-wrap">
           <button type="button" className="app-plain-button" onClick={() => setColumnsOpen((value) => !value)}>
             <Icon name="columns" size={11} />
-            {t('列', 'Columns')}
+            {t('列', 'COLUMNS')}
           </button>
           {columnsOpen && (
             <div className="app-columns-menu">
@@ -122,7 +198,7 @@ export default function OverviewPage() {
           }
         >
           <Icon name={state.sort === 'added' ? 'arrow-down' : 'arrow-up'} size={11} />
-          {t('排序', 'Sort')} · {sortLabel}
+          {t('排序', 'SORT')} · {sortLabel}
         </button>
       </div>
 
@@ -132,6 +208,7 @@ export default function OverviewPage() {
             {columns.map((column) => (
               <span key={column.key} className="app-table-head-cell">
                 {t(column.zh, column.en)}
+                <span style={{ flex: 1 }} />
                 {column.key === 'tags' && <Icon name="chevron-down" size={10} />}
               </span>
             ))}
@@ -156,7 +233,6 @@ export default function OverviewPage() {
             </div>
           ) : (
             visible.map((item) => {
-              const meta = statusMeta(item.status)
               return (
                 <div
                   key={item.key}
@@ -172,70 +248,9 @@ export default function OverviewPage() {
                     }
                   }}
                 >
-                  {state.columns.includes('title') && (
-                    <span className="app-title-cell">
-                      <i style={{ background: typeColor(item.type) }} />
-                      <span>{item.title}</span>
-                      {item.files.some((file) => file.kind === 'pdf') && <Icon name="paperclip" size={11} />}
-                    </span>
-                  )}
-                  {state.columns.includes('status') && (
-                    <span className="app-table-cell">
-                      <button
-                        type="button"
-                        className="app-status-chip"
-                        style={{ color: meta.color, borderColor: `${meta.color}55`, background: `${meta.color}14` }}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          dispatch({
-                            type: 'SET_STATUS_FILTER',
-                            value: state.statusFilter === item.status ? 'all' : item.status,
-                          })
-                        }}
-                      >
-                        {t(meta.zh, meta.en)}
-                      </button>
-                    </span>
-                  )}
-                  {state.columns.includes('type') && (
-                    <span className="app-table-cell app-type-cell">
-                      <Icon name="file-text" size={11} />
-                      {t(item.typeLabel, item.type === 'preprint' ? 'Preprint' : item.typeLabel)}
-                    </span>
-                  )}
-                  {state.columns.includes('year') && (
-                    <span className="app-table-cell app-mono-cell">{item.year || '—'}</span>
-                  )}
-                  {state.columns.includes('authors') && (
-                    <span className="app-table-cell app-table-truncate">{creatorLine(item, state.language, 3)}</span>
-                  )}
-                  {state.columns.includes('source') && (
-                    <span className="app-table-cell app-table-truncate">{item.publication || '—'}</span>
-                  )}
-                  {state.columns.includes('tags') && (
-                    <span className="app-table-cell app-tag-cell">
-                      {item.tags.map((tag) => {
-                        const color = tagColors.get(tag) || '#2f6fdd'
-                        return (
-                          <button
-                            type="button"
-                            key={tag}
-                            className="app-tag small"
-                            style={{ color, background: `${color}14`, borderColor: `${color}44` }}
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              dispatch({ type: 'SET_TAG_FILTER', value: tag })
-                            }}
-                          >
-                            {tag}
-                          </button>
-                        )
-                      })}
-                    </span>
-                  )}
-                  {state.columns.includes('added') && (
-                    <span className="app-table-cell app-mono-cell app-table-truncate">{String(item.added).slice(0, 10)}</span>
-                  )}
+                  {columns.map((column) => (
+                    <Fragment key={column.key}>{renderCell(item, column.key)}</Fragment>
+                  ))}
                 </div>
               )
             })

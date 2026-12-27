@@ -79,10 +79,22 @@ export default function TopBar({ onNotice }) {
 
   function runAction(action) {
     setMenu(null)
-    if (action.kind.startsWith('web:')) {
-      dispatch({ type: 'OPEN_WEB', site: action.kind.slice(4) })
+    const kind = action.kind
+    if (kind === 'divider') return
+    if (kind.startsWith('web:')) {
+      dispatch({ type: 'OPEN_WEB', site: kind.slice(4) })
+    } else if (kind === 'browser') {
+      dispatch({ type: 'OPEN_WEB', site: 'coolpaper' })
+    } else if (kind === 'openFile') {
+      onNotice(t('演示：请直接在左侧书库中打开文件', 'Demo: open files directly from the library sidebar'))
+    } else if (kind === 'onlineSources') {
+      onNotice(t('演示：在线文献库编辑页未包含', 'Demo: the online library editor is not included'))
+    } else if (kind === 'bookmarkImport') {
+      onNotice(t('演示：浏览器书签已导入', 'Demo: browser bookmarks imported'))
+    } else if (kind === 'bookmarkEdit') {
+      onNotice(t('演示：书签管理器未包含', 'Demo: the bookmark manager is not included'))
     } else {
-      dispatch({ type: 'OPEN_PAGE', kind: action.kind })
+      dispatch({ type: 'OPEN_PAGE', kind })
     }
   }
 
@@ -130,16 +142,6 @@ export default function TopBar({ onNotice }) {
             {t(definition.zh, definition.en)}
           </button>
         ))}
-        <button
-          type="button"
-          className={`app-menubar-button ${activeKind === 'settings' && !menu ? 'active' : ''}`}
-          onClick={() => {
-            setMenu(null)
-            dispatch({ type: 'OPEN_PAGE', kind: 'settings' })
-          }}
-        >
-          {t('设置', 'Settings')}
-        </button>
       </nav>
 
       <div className="app-drag-spacer" />
@@ -266,19 +268,27 @@ export default function TopBar({ onNotice }) {
         )}
       </div>
 
-      <div className="app-topbar-right">
-        <button type="button" className="app-version-chip" title={t('当前版本', 'Current version')}>
-          v0.6.0
-        </button>
-      </div>
-
       {menu && (
-        <div className="app-top-menu" style={{ left: anchor }} onMouseDown={(event) => event.stopPropagation()}>
-          {menu.actions.map((action) => (
-            <button type="button" key={action.kind} className="app-top-menu-item" onClick={() => runAction(action)}>
-              {t(action.zh, action.en)}
-            </button>
-          ))}
+        <div
+          className={`app-top-menu app-top-menu-${menu.id}`}
+          style={{ left: anchor }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          {menu.actions.map((action, index) =>
+            action.divider ? (
+              <div key={`divider-${index}`} className="app-top-menu-divider" />
+            ) : (
+              <button
+                type="button"
+                key={`${action.kind}-${index}`}
+                className="app-top-menu-item"
+                onClick={() => runAction(action)}
+              >
+                {action.icon && <Icon name={action.icon} size={11} />}
+                <span>{t(action.zh, action.en)}</span>
+              </button>
+            ),
+          )}
         </div>
       )}
     </header>

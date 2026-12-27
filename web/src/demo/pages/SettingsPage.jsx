@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Icon from '../Icon'
 import { nowStamp } from '../data'
 import { SETTINGS_SECTIONS, SHORTCUT_ACTIONS } from '../menu'
 import { useDemo } from '../state'
+import { FONT_SCHEMES, LANGUAGES, THEMES } from '../themes'
+import { loadCatalog } from '../locale-catalog'
 
 const MONO = {
   fontFamily: '"Lilex", ui-monospace, monospace',
@@ -11,7 +13,7 @@ const MONO = {
 const SECTION_LABEL = {
   color: 'var(--faint, #9b9ba5)',
   fontFamily: '"Lilex", ui-monospace, monospace',
-  fontSize: 9,
+  fontSize: 11.7,
   letterSpacing: '0.09em',
   textTransform: 'uppercase',
 }
@@ -31,14 +33,14 @@ const INPUT = {
   borderRadius: 6,
   background: 'var(--bg, #f5f5f8)',
   color: 'var(--text, #33333a)',
-  fontSize: 11,
+  fontSize: 14.3,
   outline: 'none',
 }
 
 const HINT = {
   margin: 0,
   color: 'var(--faint, #9b9ba5)',
-  fontSize: 9.5,
+  fontSize: 12.4,
   lineHeight: 1.6,
 }
 
@@ -57,18 +59,91 @@ function normalizeKey(event) {
   return key
 }
 
-function SectionHead({ eyebrow, title, sub }) {
+function SectionHead({ title, sub }) {
   return (
-    <div className="app-settings-section-head" style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 14 }}>
-      <span className="app-eyebrow" style={{ ...SECTION_LABEL, color: 'var(--accent, #2f6fdd)' }}>
-        {eyebrow}
-      </span>
-      <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong, #141418)', fontSize: 20, lineHeight: 1.25, fontWeight: 600 }}>
+    <div className="app-settings-section-head" style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingBottom: 2 }}>
+      <h1 className="app-page-title" style={{ margin: 0, color: 'var(--text-strong)', fontSize: 22.8, lineHeight: 1.25, fontWeight: 600 }}>
         {title}
       </h1>
-      <p className="app-page-sub" style={{ margin: 0, color: 'var(--muted, #6e6e78)', fontSize: 10.5, lineHeight: 1.6 }}>
+      <p className="app-page-sub" style={{ margin: 0, color: 'var(--muted)', fontSize: 13.7, lineHeight: 1.5 }}>
         {sub}
       </p>
+    </div>
+  )
+}
+
+function SectionLabel({ children }) {
+  return <div className="app-settings-label">{children}</div>
+}
+
+function Divider() {
+  return <div className="app-settings-divider" />
+}
+
+function Hint({ children }) {
+  return <p className="app-settings-hint">{children}</p>
+}
+
+function StepControl({ value, onChange, min, max, step = 1, format = (next) => `${next} px` }) {
+  const clamp = (next) => Math.min(max, Math.max(min, Math.round(next / step) * step))
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      <button type="button" className="app-step-button" aria-label="−" onClick={() => onChange(clamp(value - step))}>
+        −
+      </button>
+      <span className="app-step-value">{format(value)}</span>
+      <button type="button" className="app-step-button" aria-label="+" onClick={() => onChange(clamp(value + step))}>
+        +
+      </button>
+    </div>
+  )
+}
+
+function LanguageSelect() {
+  const { state, dispatch } = useDemo()
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+  const current = LANGUAGES.find((language) => language.code === state.language) || LANGUAGES[0]
+
+  useEffect(() => {
+    if (!open) return undefined
+    function close(event) {
+      if (!ref.current?.contains(event.target)) setOpen(false)
+    }
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [open])
+
+  return (
+    <div className="app-language-select" ref={ref}>
+      <button type="button" className="app-language-button" onClick={() => setOpen((value) => !value)}>
+        <span>{current.native}</span>
+        <span style={{ flex: 1 }} />
+        <Icon name="chevron-down" size={11} />
+      </button>
+      {open && (
+        <div className="app-language-menu" role="listbox">
+          {LANGUAGES.map((language) => {
+            const active = language.code === state.language
+            return (
+              <button
+                type="button"
+                key={language.code}
+                className={`app-language-option ${active ? 'active' : ''}`}
+                onClick={async () => {
+                  await loadCatalog(language.code)
+                  dispatch({ type: 'SET_LANGUAGE', value: language.code })
+                  setOpen(false)
+                }}
+              >
+                <span>{language.native}</span>
+                <span style={{ flex: 1 }} />
+                {active && <Icon name="check" size={11} />}
+              </button>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
@@ -76,11 +151,11 @@ function SectionHead({ eyebrow, title, sub }) {
 function Field({ label, hint, children, style }) {
   return (
     <div className="app-field" style={{ display: 'flex', flexDirection: 'column', gap: 5, ...style }}>
-      <span className="app-field-label" style={{ color: 'var(--muted, #6e6e78)', fontSize: 10, fontWeight: 500 }}>
+      <span className="app-field-label" style={{ color: 'var(--muted, #6e6e78)', fontSize: 13, fontWeight: 500 }}>
         {label}
       </span>
       {children}
-      {hint ? <span style={{ ...HINT, fontSize: 8.5 }}>{hint}</span> : null}
+      {hint ? <span style={{ ...HINT, fontSize: 11.1 }}>{hint}</span> : null}
     </div>
   )
 }
@@ -106,14 +181,14 @@ function SecretField({ secretKey, label, placeholder, saved, draft, onDraft, onS
         <button
           type="button"
           className="app-btn"
-          style={{ height: 26, fontSize: 10, flex: '0 0 auto' }}
+          style={{ height: 26, fontSize: 13, flex: '0 0 auto' }}
           onClick={onSave}
           disabled={!String(draft || '').trim()}
         >
           {t('保存', 'Save')}
         </button>
       </div>
-      <span style={{ ...HINT, fontSize: 8.5 }}>
+      <span style={{ ...HINT, fontSize: 11.1 }}>
         {t('只保存在本机应用配置目录，不写入书库或远程地址。', 'Stored only in the local app config directory, never in the library or remote URL.')}
       </span>
     </Field>
@@ -162,7 +237,7 @@ function ToggleRow({ title, detail, on, onToggle }) {
   return (
     <div className="app-switch-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 18, padding: '9px 0' }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
-        <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11 }}>{title}</strong>
+        <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 14.3 }}>{title}</strong>
         <span style={HINT}>{detail}</span>
       </div>
       <Switch on={on} onClick={onToggle} label={title} />
@@ -170,161 +245,100 @@ function ToggleRow({ title, detail, on, onToggle }) {
   )
 }
 
-function OptionCard({ icon, title, detail, active, onClick }) {
-  return (
-    <button
-      type="button"
-      className={`app-option-card ${active ? 'active' : ''}`}
-      onClick={onClick}
-      style={{
-        display: 'flex',
-        alignItems: 'flex-start',
-        gap: 9,
-        flex: 1,
-        minWidth: 0,
-        padding: '12px 12px',
-        textAlign: 'left',
-        border: `1px solid ${active ? 'var(--accent, #2f6fdd)' : 'var(--border, #d9d9e0)'}`,
-        borderRadius: 8,
-        background: active ? 'var(--accent-soft, #e7effc)' : 'var(--panel-alt, #f0f0f3)',
-        cursor: 'pointer',
-      }}
-    >
-      <Icon name={icon} size={15} />
-      <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-        <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11.5 }}>{title}</strong>
-        <em style={{ color: 'var(--muted, #6e6e78)', fontSize: 9.5, fontStyle: 'normal', lineHeight: 1.5 }}>{detail}</em>
-      </span>
-      <span style={{ marginLeft: 'auto' }}>{active ? <Icon name="check" size={12} /> : null}</span>
-    </button>
-  )
-}
-
 function GeneralSection() {
   const { state, dispatch, t } = useDemo()
   const settings = state.settings
   const patch = (value) => dispatch({ type: 'SET_SETTINGS', patch: value })
-  const chinese = state.language === 'zh'
+  const fontFamily = `"${settings.font || 'IBM Plex Sans'}", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif`
+  const fontSize = settings.fontSize || 15
+  const lineHeight = settings.lineHeight || 1.7
 
   return (
     <div className="app-settings-section">
       <SectionHead
-        eyebrow="GENERAL"
         title={t('通用', 'General')}
         sub={t('界面语言、字体方案与阅读排版。', 'Interface language, font scheme and reading typography.')}
       />
-
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div className="app-card" style={CARD}>
-          <div style={{ ...SECTION_LABEL, marginBottom: 9 }}>{t('界面语言', 'LANGUAGE')}</div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <OptionCard
-              icon="book-open"
-              title="中文"
-              detail={t('中文界面与提示', 'Chinese interface and messages')}
-              active={chinese}
-              onClick={() => dispatch({ type: 'SET_LANGUAGE', value: 'zh' })}
-            />
-            <OptionCard
-              icon="book-open"
-              title="English"
-              detail={t('英文界面与提示', 'English interface and messages')}
-              active={!chinese}
-              onClick={() => dispatch({ type: 'SET_LANGUAGE', value: 'en' })}
-            />
-          </div>
-        </div>
-
-        <div className="app-card" style={CARD}>
-          <div style={{ ...SECTION_LABEL, marginBottom: 9 }}>{t('主题', 'THEME')}</div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <OptionCard
-              icon="sun"
-              title={t('浅色', 'Light')}
-              detail={t('明亮、低对比度的编辑界面', 'Bright, low-contrast workspace')}
-              active={state.theme === 'light'}
-              onClick={() => dispatch({ type: 'SET_THEME', value: 'light' })}
-            />
-            <OptionCard
-              icon="moon"
-              title={t('深色', 'Dark')}
-              detail={t('适合长时间阅读的深色界面', 'Dark surface for long reading sessions')}
-              active={state.theme === 'dark'}
-              onClick={() => dispatch({ type: 'SET_THEME', value: 'dark' })}
-            />
-            <OptionCard
-              icon="settings"
-              title={t('跟随系统', 'System')}
-              detail={t('随操作系统外观自动切换', 'Follow the operating system appearance')}
-              active={state.theme === 'system'}
-              onClick={() => dispatch({ type: 'SET_THEME', value: 'system' })}
-            />
-          </div>
-        </div>
-
-        <div className="app-card" style={CARD}>
-          <div style={{ ...SECTION_LABEL, marginBottom: 10 }}>{t('阅读排版', 'READING TYPOGRAPHY')}</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <Field label={t('字体', 'Font family')} hint={t('字体未安装时会自动回退到系统中文字体。', 'Missing fonts fall back to a system CJK face.')}>
-              <input
-                className="app-field-input"
-                style={{ ...INPUT, fontFamily: `"${settings.font || 'IBM Plex Sans'}", "Microsoft YaHei UI", sans-serif` }}
-                value={settings.font || ''}
-                placeholder="IBM Plex Sans"
-                onChange={(event) => patch({ font: event.target.value })}
-              />
-            </Field>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-              <Field label={t('字号（px）', 'Font size (px)')}>
-                <input
-                  className="app-field-input"
-                  type="number"
-                  min="11"
-                  max="26"
-                  step="1"
-                  style={INPUT}
-                  value={settings.fontSize ?? 15}
-                  onChange={(event) => {
-                    const raw = event.target.value
-                    const next = Number(raw)
-                    patch({ fontSize: raw === '' || !Number.isFinite(next) ? '' : next })
-                  }}
-                  onBlur={() => {
-                    const next = Number(settings.fontSize)
-                    patch({ fontSize: Number.isFinite(next) && next > 0 ? Math.min(26, Math.max(11, next)) : 15 })
-                  }}
-                />
-              </Field>
-              <Field label={t('行高', 'Line height')}>
-                <input
-                  className="app-field-input"
-                  type="number"
-                  min="1.2"
-                  max="2.4"
-                  step="0.05"
-                  style={INPUT}
-                  value={settings.lineHeight ?? 1.7}
-                  onChange={(event) => {
-                    const raw = event.target.value
-                    const next = Number(raw)
-                    patch({ lineHeight: raw === '' || !Number.isFinite(next) ? '' : next })
-                  }}
-                  onBlur={() => {
-                    const next = Number(settings.lineHeight)
-                    patch({ lineHeight: Number.isFinite(next) && next > 0 ? Math.min(2.4, Math.max(1.2, next)) : 1.7 })
-                  }}
-                />
-              </Field>
-            </div>
-          </div>
-        </div>
-
-        <p style={HINT}>
+      <div className="app-settings-stack">
+        <SectionLabel>{t('界面语言', 'LANGUAGE')}</SectionLabel>
+        <LanguageSelect />
+        <Hint>
           {t(
-            '字体、字号与行距会应用到笔记、模板和 Agent 阅读区；修改会立即生效并保存在本机。',
-            'Font, size and line height apply to notes, templates and the agent reading area. Changes apply immediately and stay on this machine.',
+            '界面文案会立即切换，语言偏好保存在当前书库的 config/config.json。',
+            "Interface copy switches immediately; the preference is saved in this workspace's config/config.json.",
           )}
-        </p>
+        </Hint>
+
+        <Divider />
+
+        <SectionLabel>{t('字体方案', 'FONT SCHEME')}</SectionLabel>
+        <div className="app-font-grid">
+          {FONT_SCHEMES.map((scheme) => {
+            const active = (settings.font || 'IBM Plex Sans') === scheme.family
+            return (
+              <button
+                type="button"
+                key={scheme.family}
+                className={`app-font-card ${active ? 'active' : ''}`}
+                onClick={() => patch({ font: scheme.family })}
+              >
+                <span className="app-font-card-head">
+                  <strong style={{ fontFamily: `"${scheme.family}", "Microsoft YaHei UI", sans-serif` }}>
+                    {t(scheme.label, scheme.labelEn)}
+                  </strong>
+                  <span style={{ flex: 1 }} />
+                  {active && <Icon name="check" size={11} />}
+                </span>
+                <em>{t(scheme.detail, scheme.detailEn)}</em>
+              </button>
+            )
+          })}
+        </div>
+        <Hint>
+          {t(
+            '界面与阅读共用所选字体；系统字体需本机已安装，缺失时会回退到内置的 IBM Plex Sans 与中文字体。',
+            'The interface and reading view share the selected family. System fonts must be installed; missing families fall back to the bundled IBM Plex Sans and CJK fonts.',
+          )}
+        </Hint>
+
+        <Divider />
+
+        <SectionLabel>{t('阅读排版', 'READING TYPOGRAPHY')}</SectionLabel>
+        <div className="app-reading-controls">
+          <span className="app-reading-label">{t('阅读字号', 'Reading size')}</span>
+          <StepControl
+            value={fontSize}
+            min={11}
+            max={24}
+            step={1}
+            onChange={(next) => patch({ fontSize: next })}
+          />
+          <span style={{ flex: 1 }} />
+          <span className="app-reading-label">{t('行距', 'Line height')}</span>
+          <StepControl
+            value={lineHeight}
+            min={1.2}
+            max={2.4}
+            step={0.1}
+            onChange={(next) => patch({ lineHeight: Math.round(next * 10) / 10 })}
+            format={(next) => Number(next).toFixed(1)}
+          />
+        </div>
+        <div
+          className="app-reading-preview"
+          style={{ fontFamily, fontSize, lineHeight, color: 'var(--text)' }}
+        >
+          {t(
+            '预览：好的排版让长文阅读更安静。The quick brown fox jumps over the lazy dog. 0123456789',
+            'Preview: good typography keeps long reading calm. The quick brown fox jumps over the lazy dog. 0123456789',
+          )}
+        </div>
+        <Hint>
+          {t(
+            '字体、字号与行距会应用到笔记、模板和 Agent 阅读区。字体未安装时会自动回退到系统中文字体。',
+            'Font, size and line height apply to notes, templates and the agent reading area. Missing fonts fall back to a system CJK face.',
+          )}
+        </Hint>
       </div>
     </div>
   )
@@ -395,7 +409,7 @@ function ShortcutsSection() {
             <button
               type="button"
               className="app-btn ghost"
-              style={{ height: 24, fontSize: 10 }}
+              style={{ height: 24, fontSize: 13 }}
               onClick={() => dispatch({ type: 'SET_SETTINGS', patch: { shortcuts: {} } })}
             >
               {t('全部恢复默认', 'Reset all')}
@@ -417,10 +431,10 @@ function ShortcutsSection() {
                   borderTop: index === 0 ? '0' : '1px solid var(--border-soft, #e9e9ef)',
                 }}
               >
-                <span style={{ flex: 1, minWidth: 0, color: 'var(--text, #33333a)', fontSize: 10.5 }}>
+                <span style={{ flex: 1, minWidth: 0, color: 'var(--text, #33333a)', fontSize: 13.7 }}>
                   {t(action.zh, action.en)}
                 </span>
-                {custom && <span className="app-pill active" style={{ height: 20, fontSize: 8.5 }}>{t('自定义', 'CUSTOM')}</span>}
+                {custom && <span className="app-pill active" style={{ height: 20, fontSize: 11.1 }}>{t('自定义', 'CUSTOM')}</span>}
                 <kbd
                   style={{
                     ...MONO,
@@ -430,7 +444,7 @@ function ShortcutsSection() {
                     borderRadius: 5,
                     background: 'var(--bg, #f5f5f8)',
                     color: custom ? 'var(--accent, #2f6fdd)' : 'var(--text, #33333a)',
-                    fontSize: 9.5,
+                    fontSize: 12.4,
                     textAlign: 'center',
                   }}
                 >
@@ -439,7 +453,7 @@ function ShortcutsSection() {
                 <button
                   type="button"
                   className="app-btn"
-                  style={{ height: 24, padding: '0 9px', fontSize: 10 }}
+                  style={{ height: 24, padding: '0 9px', fontSize: 13 }}
                   onClick={() => {
                     setHint('')
                     setRecording(action)
@@ -451,7 +465,7 @@ function ShortcutsSection() {
                   <button
                     type="button"
                     className="app-btn ghost"
-                    style={{ height: 24, padding: '0 7px', fontSize: 10, color: 'var(--red, #c44545)' }}
+                    style={{ height: 24, padding: '0 7px', fontSize: 13, color: 'var(--red, #c44545)' }}
                     onClick={() => reset(action.id)}
                   >
                     {t('恢复', 'Reset')}
@@ -477,7 +491,7 @@ function ShortcutsSection() {
               <Icon name="command" size={13} />
               {t('录制快捷键', 'Record shortcut')}
             </div>
-            <p style={{ margin: '10px 0 0', color: 'var(--text, #33333a)', fontSize: 11 }}>
+            <p style={{ margin: '10px 0 0', color: 'var(--text, #33333a)', fontSize: 14.3 }}>
               {t('正在为「', 'Recording for “')}
               <strong>{t(recording.zh, recording.en)}</strong>
               {t('」录制新的组合键。', '”. Press a new combination.')}
@@ -494,7 +508,7 @@ function ShortcutsSection() {
                 border: '1px dashed var(--accent, #2f6fdd)',
                 background: 'var(--accent-soft, #e7effc)',
                 color: 'var(--accent, #2f6fdd)',
-                fontSize: 12,
+                fontSize: 15.6,
               }}
             >
               {hint || t('请按下组合键…', 'Press the combination…')}
@@ -514,122 +528,55 @@ function ShortcutsSection() {
 
 function AppearanceSection() {
   const { state, dispatch, t } = useDemo()
-  const settings = state.settings
-  const fontFamily = `"${settings.font || 'IBM Plex Sans'}", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif`
-  const fontSize = settings.fontSize || 15
-  const lineHeight = settings.lineHeight || 1.7
 
   return (
     <div className="app-settings-section">
       <SectionHead
-        eyebrow="APPEARANCE"
         title={t('外观', 'Appearance')}
-        sub={t('选择适合阅读与写作的界面明暗，并实时调整阅读排版。', 'Pick the interface tone for reading and writing, and tune the reading typography live.')}
+        sub={t('选择配色主题，设置会立即应用到整个工作区。', 'Choose a color theme; changes apply across the workspace immediately.')}
       />
-
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div className="app-card" style={CARD}>
-          <div style={{ ...SECTION_LABEL, marginBottom: 9 }}>{t('主题', 'THEME')}</div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            {[
-              { id: 'light', icon: 'sun', zh: '浅色', en: 'Light', zhDetail: '明亮、低对比度的编辑界面', enDetail: 'Bright, low-contrast workspace', bg: '#fbfbfc', fg: '#141418' },
-              { id: 'dark', icon: 'moon', zh: '深色', en: 'Dark', zhDetail: '适合长时间阅读的深色界面', enDetail: 'Dark surface for long reading sessions', bg: '#1d1d22', fg: '#f4f4f7' },
-              { id: 'system', icon: 'settings', zh: '跟随系统', en: 'System', zhDetail: '随操作系统外观自动切换', enDetail: 'Follow the operating system', bg: 'linear-gradient(135deg,#fbfbfc 50%,#1d1d22 50%)', fg: '#6e6e78' },
-            ].map((theme) => {
-              const active = state.theme === theme.id
-              return (
-                <button
-                  key={theme.id}
-                  type="button"
-                  className={`app-theme-card ${active ? 'active' : ''}`}
-                  onClick={() => dispatch({ type: 'SET_THEME', value: theme.id })}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    padding: 10,
-                    border: `1px solid ${active ? 'var(--accent, #2f6fdd)' : 'var(--border, #d9d9e0)'}`,
-                    borderRadius: 8,
-                    background: active ? 'var(--accent-soft, #e7effc)' : 'var(--panel-alt, #f0f0f3)',
-                    textAlign: 'left',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <span
-                    style={{
-                      display: 'block',
-                      height: 54,
-                      marginBottom: 8,
-                      borderRadius: 6,
-                      border: '1px solid var(--border, #d9d9e0)',
-                      background: theme.bg,
-                      position: 'relative',
-                      overflow: 'hidden',
-                    }}
-                  >
-                    <i style={{ position: 'absolute', left: 8, top: 10, width: 34, height: 4, borderRadius: 2, background: theme.fg, opacity: 0.7 }} />
-                    <i style={{ position: 'absolute', left: 8, top: 20, width: 56, height: 3, borderRadius: 2, background: theme.fg, opacity: 0.28 }} />
-                    <i style={{ position: 'absolute', left: 8, top: 28, width: 46, height: 3, borderRadius: 2, background: theme.fg, opacity: 0.28 }} />
-                  </span>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--text-strong, #141418)', fontSize: 11, fontWeight: 600 }}>
-                    <Icon name={theme.icon} size={11} />
-                    {t(theme.zh, theme.en)}
-                    {active && <Icon name="check" size={10} />}
-                  </span>
-                  <em style={{ display: 'block', marginTop: 2, color: 'var(--muted, #6e6e78)', fontSize: 8.5, fontStyle: 'normal' }}>
-                    {t(theme.zhDetail, theme.enDetail)}
-                  </em>
-                </button>
-              )
-            })}
-          </div>
+      <div className="app-settings-stack">
+        <SectionLabel>{t('主题', 'THEME')}</SectionLabel>
+        <div className="app-theme-grid">
+          {THEMES.map((theme) => {
+            const active = state.theme === theme.id
+            const palette = theme.palette
+            return (
+              <button
+                type="button"
+                key={theme.id}
+                className={`app-theme-choice ${active ? 'active' : ''}`}
+                style={{
+                  background: palette.bg,
+                  borderColor: active ? palette.accent : palette.border,
+                  color: palette.textStrong,
+                }}
+                onClick={() => dispatch({ type: 'SET_THEME', value: theme.id })}
+              >
+                <span className="app-theme-choice-head">
+                  <strong style={{ color: palette.textStrong }}>
+                    {state.language === 'zh' ? theme.nameZh : theme.nameEn}
+                  </strong>
+                  <span style={{ flex: 1 }} />
+                  {active && <Icon name="check" size={11} className="app-theme-check" style={{ color: palette.accent }} />}
+                </span>
+                <span className="app-theme-swatches">
+                  {[palette.panelAlt, palette.tabActive, palette.accent, palette.textStrong, palette.orange, palette.cyan].map(
+                    (color, index) => (
+                      <i key={index} style={{ background: color, borderColor: palette.border }} />
+                    ),
+                  )}
+                </span>
+              </button>
+            )
+          })}
         </div>
-
-        <div className="app-card app-reading-preview" style={CARD}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-            <span style={SECTION_LABEL}>{t('阅读排版预览', 'READING PREVIEW')}</span>
-            <span style={{ flex: 1 }} />
-            <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>
-              {fontSize}px · {lineHeight}
-            </span>
-          </div>
-          <div style={{ fontFamily, fontSize, lineHeight, color: 'var(--text, #33333a)' }}>
-            <h3 style={{ margin: '0 0 8px', fontSize: '1.12em', lineHeight: 1.35, color: 'var(--text-strong, #141418)' }}>
-              {t('核心方法', 'Core method')}
-            </h3>
-            <p style={{ margin: '0 0 8px' }}>
-              {t(
-                '好的排版让长文阅读更安静。模型在 ',
-                'Good typography keeps long reading calm. The model ',
-              )}
-              <strong>{t('预训练', 'pre-trains')}</strong>
-              {t(' 阶段学习通用表示，再通过少量示例完成新任务；', ' on a broad corpus, then adapts to new tasks from a few examples; ')}
-              <code style={{ ...MONO, padding: '1px 4px', borderRadius: 3, background: 'var(--panel-alt, #f0f0f3)', fontSize: '0.86em' }}>notes.md</code>
-              {t(' 中的结构保持不变。', ' keeps the same structure.')}
-            </p>
-            <blockquote
-              style={{
-                margin: '0 0 8px',
-                padding: '4px 0 4px 10px',
-                borderLeft: '3px solid var(--accent, #2f6fdd)',
-                color: 'var(--muted, #6e6e78)',
-                fontSize: '0.94em',
-              }}
-            >
-              {t('缩放模型规模会持续改善少样本性能，但并非所有任务都同等受益。', 'Scaling improves few-shot performance, but not equally on every task.')}
-            </blockquote>
-            <ul style={{ margin: 0, paddingLeft: '1.2em' }}>
-              <li>{t('关键结果保留具体数字', 'Keep concrete numbers in key results')}</li>
-              <li>{t('局限性与未来工作分开记录', 'Track limitations and future work separately')}</li>
-            </ul>
-          </div>
-        </div>
-
-        <p style={HINT}>
+        <Hint>
           {t(
-            '主题会立即应用到书库、笔记、PDF 与右侧 Agent。字号与行高只影响阅读区域。',
-            'The theme applies immediately to the library, notes, PDFs and the agent sidebar. Size and line height affect reading surfaces only.',
+            '主题会同时应用到书库、笔记、PDF、图表与右侧 Agent；暗色主题会自动切换 Markdown 与 PDF 的深色渲染。',
+            'The theme applies to the library, notes, PDFs, graphs and the agent sidebar; dark themes also switch Markdown and PDF rendering.',
           )}
-        </p>
+        </Hint>
       </div>
     </div>
   )
@@ -679,7 +626,7 @@ function LibrarySection() {
               className="app-field-input"
               readOnly
               value={settings.libraryPath || libraryPath}
-              style={{ ...INPUT, ...MONO, fontSize: 10, color: 'var(--muted, #6e6e78)' }}
+              style={{ ...INPUT, ...MONO, fontSize: 13, color: 'var(--muted, #6e6e78)' }}
             />
             <button
               type="button"
@@ -709,7 +656,7 @@ function LibrarySection() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }}>
               <span style={{ ...SECTION_LABEL }}>{t('索引', 'INDEX')}</span>
-              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11 }}>
+              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 14.3 }}>
                 {t('重建书库索引', 'Rebuild library index')}
               </strong>
               <span style={HINT}>
@@ -726,7 +673,7 @@ function LibrarySection() {
               <div style={{ height: 5, borderRadius: 999, background: 'var(--panel-alt, #f0f0f3)', overflow: 'hidden' }}>
                 <div style={{ width: `${rebuild.progress}%`, height: '100%', background: 'var(--accent, #2f6fdd)', transition: 'width .12s linear' }} />
               </div>
-              <span style={{ ...MONO, display: 'block', marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 8.5, textAlign: 'right' }}>
+              <span style={{ ...MONO, display: 'block', marginTop: 4, color: 'var(--faint, #9b9ba5)', fontSize: 11.1, textAlign: 'right' }}>
                 {rebuild.progress}%
               </span>
             </div>
@@ -766,10 +713,10 @@ function LibrarySection() {
           <div style={{ display: 'flex', gap: 9 }}>
             <Icon name="folder" size={14} />
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 10.5 }}>
+              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 13.7 }}>
                 {t('每篇文献一个文件夹', 'One folder per paper')}
               </strong>
-              <code style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 9, lineHeight: 1.7 }}>
+              <code style={{ ...MONO, color: 'var(--muted, #6e6e78)', fontSize: 11.7, lineHeight: 1.7 }}>
                 items/&lt;key&gt;/paper.pdf · notes.md · images/ · metadata.json
               </code>
             </div>
@@ -888,12 +835,12 @@ function SyncSection() {
                     cursor: 'pointer',
                   }}
                 >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-strong, #141418)', fontSize: 11.5, fontWeight: 600 }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-strong, #141418)', fontSize: 15, fontWeight: 600 }}>
                     <Icon name={entry.icon} size={12} />
                     {entry.label}
                     {active && <Icon name="check" size={10} />}
                   </span>
-                  <em style={{ color: 'var(--muted, #6e6e78)', fontSize: 8.5, fontStyle: 'normal' }}>{entry.detail}</em>
+                  <em style={{ color: 'var(--muted, #6e6e78)', fontSize: 11.1, fontStyle: 'normal' }}>{entry.detail}</em>
                 </button>
               )
             })}
@@ -1112,11 +1059,11 @@ function SyncSection() {
                 }}
               >
                 {syncing ? <span className="app-spinner" /> : <Icon name="check" size={12} />}
-                <span style={{ color: 'var(--text, #33333a)', fontSize: 10 }}>
+                <span style={{ color: 'var(--text, #33333a)', fontSize: 13 }}>
                   {syncing ? t('正在同步书库…', 'Syncing the library…') : result}
                 </span>
                 {!syncing && lastSuccess && (
-                  <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>{lastSuccess}</span>
+                  <span style={{ ...MONO, marginLeft: 'auto', color: 'var(--faint, #9b9ba5)', fontSize: 11.1 }}>{lastSuccess}</span>
                 )}
               </div>
             )}
@@ -1127,7 +1074,7 @@ function SyncSection() {
           <div style={{ display: 'flex', gap: 9 }}>
             <Icon name="info" size={13} />
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 10.5 }}>
+              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 13.7 }}>
                 {t('同步不包括凭据', 'Credentials never sync')}
               </strong>
               <p style={HINT}>
@@ -1207,7 +1154,7 @@ function NetworkSection() {
             <span style={{ flex: 1 }} />
             <span
               className={`app-pill ${dirty ? '' : saved ? 'active' : ''}`}
-              style={{ height: 21, fontSize: 8.5 }}
+              style={{ height: 21, fontSize: 11.1 }}
             >
               {dirty ? t('有未保存的修改', 'Unsaved changes') : saved ? t('已保存', 'Saved') : t('未设置', 'Not set')}
             </span>
@@ -1313,7 +1260,7 @@ function AboutSection() {
             </span>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 14 }}>OpenLiterature</strong>
-              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 9.5 }}>v{VERSION}</span>
+              <span style={{ ...MONO, color: 'var(--faint, #9b9ba5)', fontSize: 12.4 }}>v{VERSION}</span>
             </div>
             <span style={{ flex: 1 }} />
             <a className="app-btn ghost" href="https://github.com/SaltGardenia/OpenLiterature" target="_blank" rel="noreferrer">
@@ -1327,7 +1274,7 @@ function AboutSection() {
           <div style={{ ...SECTION_LABEL, marginBottom: 9 }}>{t('软件更新', 'SOFTWARE UPDATES')}</div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }}>
-              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 11 }}>
+              <strong style={{ color: 'var(--text-strong, #141418)', fontSize: 14.3 }}>
                 {update.phase === 'idle' && t('检查新版本', 'Check for updates')}
                 {update.phase === 'checking' && t('正在检查…', 'Checking…')}
                 {update.phase === 'available' && t(`发现新版本 v${UPDATE_TARGET}`, `Version v${UPDATE_TARGET} available`)}
@@ -1380,11 +1327,11 @@ function AboutSection() {
 
         <div className="app-card" style={CARD}>
           <div style={{ ...SECTION_LABEL, marginBottom: 8 }}>{t('本地数据', 'LOCAL DATA')}</div>
-          <p style={{ ...HINT, fontSize: 10 }}>
+          <p style={{ ...HINT, fontSize: 13 }}>
             {t('当前书库：', 'Current library: ')}
             <span style={MONO}>{state.settings.libraryPath || '~/Documents/OpenLiteratureTest'}</span>
           </p>
-          <p style={{ ...HINT, fontSize: 10, marginTop: 4 }}>
+          <p style={{ ...HINT, fontSize: 13, marginTop: 4 }}>
             {t(
               '所有文献、笔记与 PDF 都保存在本机；设置与模型供应商配置保存在应用配置目录。',
               'Papers, notes and PDFs stay on this machine; settings and model providers live in the app config directory.',
@@ -1396,7 +1343,7 @@ function AboutSection() {
           <div style={{ ...SECTION_LABEL, marginBottom: 8 }}>{t('许可证', 'LICENSE')}</div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span className="app-pill active">Apache-2.0</span>
-            <p style={{ ...HINT, fontSize: 10 }}>
+            <p style={{ ...HINT, fontSize: 13 }}>
               {t('源代码以 Apache-2.0 许可证发布；第三方依赖保留各自许可证。', 'Source code is released under Apache-2.0; third-party dependencies keep their own licenses.')}
             </p>
           </div>
@@ -1405,12 +1352,12 @@ function AboutSection() {
         <div className="app-card" style={{ ...CARD, display: 'flex', flexDirection: 'column', gap: 4 }}>
           <div style={{ ...SECTION_LABEL, marginBottom: 4 }}>{t('提示', 'TIPS')}</div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <kbd style={{ ...MONO, minWidth: 60, padding: '3px 7px', border: '1px solid var(--border, #d9d9e0)', borderRadius: 4, background: 'var(--bg, #f5f5f8)', fontSize: 9, textAlign: 'center' }}>Ctrl+,</kbd>
-            <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('打开设置', 'Open settings')}</span>
+            <kbd style={{ ...MONO, minWidth: 60, padding: '3px 7px', border: '1px solid var(--border, #d9d9e0)', borderRadius: 4, background: 'var(--bg, #f5f5f8)', fontSize: 11.7, textAlign: 'center' }}>Ctrl+,</kbd>
+            <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('打开设置', 'Open settings')}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <kbd style={{ ...MONO, minWidth: 60, padding: '3px 7px', border: '1px solid var(--border, #d9d9e0)', borderRadius: 4, background: 'var(--bg, #f5f5f8)', fontSize: 9, textAlign: 'center' }}>Esc</kbd>
-            <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 10 }}>{t('返回上一页', 'Go back')}</span>
+            <kbd style={{ ...MONO, minWidth: 60, padding: '3px 7px', border: '1px solid var(--border, #d9d9e0)', borderRadius: 4, background: 'var(--bg, #f5f5f8)', fontSize: 11.7, textAlign: 'center' }}>Esc</kbd>
+            <span style={{ color: 'var(--muted, #6e6e78)', fontSize: 13 }}>{t('返回上一页', 'Go back')}</span>
           </div>
         </div>
       </div>
@@ -1451,18 +1398,21 @@ export default function SettingsPage({ section: initialSection }) {
         className="app-settings-nav"
         aria-label={t('设置分节', 'Settings sections')}
         style={{
-          width: 184,
+          width: 196,
           flex: '0 0 auto',
           display: 'flex',
           flexDirection: 'column',
-          gap: 2,
-          padding: '18px 10px',
-          borderRight: '1px solid var(--border, #d9d9e0)',
-          background: 'var(--panel, #fbfbfc)',
+          gap: 1,
+          padding: '0 8px',
+          borderRight: '1px solid var(--border)',
+          background: 'var(--panel-alt)',
           overflowY: 'auto',
         }}
       >
-        <div style={{ ...SECTION_LABEL, padding: '0 8px 8px' }}>{t('设置', 'SETTINGS')}</div>
+        <div className="app-settings-nav-head">
+          <Icon name="settings" size={13} className="app-accent-icon" />
+          <strong>{t('设置', 'Settings')}</strong>
+        </div>
         {SETTINGS_SECTIONS.map((entry) => {
           const active = section === entry.id
           return (
@@ -1477,29 +1427,28 @@ export default function SettingsPage({ section: initialSection }) {
                 alignItems: 'center',
                 gap: 8,
                 width: '100%',
-                height: 30,
-                padding: '0 9px',
-                borderRadius: 6,
+                height: 31,
+                padding: '0 10px',
+                borderRadius: 5,
                 border: 0,
-                background: active ? 'var(--selection, #dbe8fb)' : 'transparent',
-                color: active ? 'var(--accent, #2f6fdd)' : 'var(--muted, #6e6e78)',
-                fontSize: 11,
+                background: active ? 'var(--selection)' : 'transparent',
+                color: active ? 'var(--accent)' : 'var(--text)',
+                fontSize: 14.3,
                 textAlign: 'left',
                 cursor: 'pointer',
               }}
             >
-              <Icon name={entry.icon} size={12} />
+              <Icon name={entry.icon} size={11} />
               <span style={{ flex: 1 }}>{t(entry.zh, entry.en)}</span>
-              {active && <Icon name="chevron-right" size={9} />}
             </button>
           )
         })}
         <span style={{ flex: 1 }} />
-        <span style={{ ...MONO, padding: '8px', color: 'var(--faint, #9b9ba5)', fontSize: 8.5 }}>v{VERSION}</span>
+        <span className="app-settings-nav-hint">{t('Ctrl+, 打开 · Esc 关闭', 'Ctrl+, open · Esc close')}</span>
       </nav>
 
       <div className="app-settings-content" style={{ flex: 1, minWidth: 0, overflowY: 'auto' }}>
-        <div style={{ width: '100%', maxWidth: 780, padding: '24px 28px 40px' }}>{content}</div>
+        <div style={{ width: '100%', maxWidth: 760, padding: '26px 28px 40px' }}>{content}</div>
       </div>
     </div>
   )

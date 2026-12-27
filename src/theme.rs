@@ -8,15 +8,19 @@
 
 use std::sync::{
     RwLock,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use gpui::{Font, FontFallbacks, FontWeight, Hsla, Pixels, px, rgb};
 
 /// All colors used by the interface. Values are packed `0xRRGGBB` so they can
 /// be passed straight to GPUI's `rgb` helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub bg: u32,
+    /// Background of the active workspace tab. Zed themes separate this from
+    /// the editor background; the built-in palettes reuse `bg`.
+    pub tab_active: u32,
     pub panel: u32,
     pub panel_alt: u32,
     pub elevated: u32,
@@ -52,6 +56,7 @@ pub struct Palette {
 
 pub const LIGHT: Palette = Palette {
     bg: 0xf7f7f9,
+    tab_active: 0xf7f7f9,
     panel: 0xfbfbfc,
     panel_alt: 0xf1f1f4,
     elevated: 0xffffff,
@@ -85,6 +90,7 @@ pub const LIGHT: Palette = Palette {
 
 pub const DARK: Palette = Palette {
     bg: 0x1b1b1d,
+    tab_active: 0x1b1b1d,
     panel: 0x1e1e20,
     panel_alt: 0x212124,
     elevated: 0x27272b,
@@ -116,37 +122,499 @@ pub const DARK: Palette = Palette {
     warning_border: 0x3b3524,
 };
 
-/// Light mode is the default for new installations.
-static LIGHT_MODE: AtomicBool = AtomicBool::new(true);
+/// One selectable appearance: the built-in OpenLiterature palettes and the
+/// themes Zed ships in `assets/themes` (One, Ayu and Gruvbox).
+pub struct ThemeChoice {
+    pub id: &'static str,
+    pub name_zh: &'static str,
+    pub name_en: &'static str,
+    pub light: bool,
+    pub palette: Palette,
+}
+
+impl ThemeChoice {
+    pub fn name(&self) -> &'static str {
+        if crate::i18n::is_zh() {
+            self.name_zh
+        } else {
+            self.name_en
+        }
+    }
+}
+
+pub const THEMES: &[ThemeChoice] = &[
+    ThemeChoice {
+        id: "light",
+        name_zh: "默认亮色",
+        name_en: "Default Light",
+        light: true,
+        palette: LIGHT,
+    },
+    ThemeChoice {
+        id: "dark",
+        name_zh: "默认暗色",
+        name_en: "Default Dark",
+        light: false,
+        palette: DARK,
+    },
+    ThemeChoice {
+        id: "one-dark",
+        name_zh: "One Dark",
+        name_en: "One Dark",
+        light: false,
+        palette: Palette {
+            bg: 0x3b414d,
+            tab_active: 0x282c33,
+            panel: 0x2f343e,
+            panel_alt: 0x2f343e,
+            elevated: 0x2f343e,
+            hover: 0x363c46,
+            active: 0x454a56,
+            border: 0x464b57,
+            border_soft: 0x363c46,
+            selection: 0x293b5b,
+            selection_hover: 0x454a56,
+            text: 0xdce0e5,
+            text_strong: 0xdce0e5,
+            muted: 0xa9afbc,
+            faint: 0x878a98,
+            accent: 0x74ade8,
+            green: 0xa1c181,
+            yellow: 0xdec184,
+            red: 0xd07277,
+            purple: 0xb477cf,
+            cyan: 0x6eb4bf,
+            orange: 0xbf956a,
+            titlebar_bg: 0x3b414d,
+            titlebar_text: 0xdce0e5,
+            statusbar_bg: 0x3b414d,
+            warning_bg: 0x414245,
+            warning_border: 0x5d4c2f,
+        },
+    },
+    ThemeChoice {
+        id: "one-light",
+        name_zh: "One Light",
+        name_en: "One Light",
+        light: true,
+        palette: Palette {
+            bg: 0xdcdcdd,
+            tab_active: 0xfafafa,
+            panel: 0xebebec,
+            panel_alt: 0xebebec,
+            elevated: 0xebebec,
+            hover: 0xdfdfe0,
+            active: 0xcacaca,
+            border: 0xc9c9ca,
+            border_soft: 0xdfdfe0,
+            selection: 0xcbcdf6,
+            selection_hover: 0xcacaca,
+            text: 0x242529,
+            text_strong: 0x242529,
+            muted: 0x58585a,
+            faint: 0x7e8086,
+            accent: 0x5c78e2,
+            green: 0x669f59,
+            yellow: 0xa48819,
+            red: 0xd36151,
+            purple: 0xa349ab,
+            cyan: 0x3a82b7,
+            orange: 0xad6e26,
+            titlebar_bg: 0xdcdcdd,
+            titlebar_text: 0x242529,
+            statusbar_bg: 0xdcdcdd,
+            warning_bg: 0xfaf2e6,
+            warning_border: 0xf4e7d1,
+        },
+    },
+    ThemeChoice {
+        id: "ayu-dark",
+        name_zh: "Ayu Dark",
+        name_en: "Ayu Dark",
+        light: false,
+        palette: Palette {
+            bg: 0x313337,
+            tab_active: 0x0d1016,
+            panel: 0x1f2127,
+            panel_alt: 0x1f2127,
+            elevated: 0x1f2127,
+            hover: 0x2d2f34,
+            active: 0x3e4043,
+            border: 0x3f4043,
+            border_soft: 0x2d2f34,
+            selection: 0x1b4a6e,
+            selection_hover: 0x3e4043,
+            text: 0xbfbdb6,
+            text_strong: 0xbfbdb6,
+            muted: 0x8a8986,
+            faint: 0x696a6a,
+            accent: 0x5ac1fe,
+            green: 0xaad84c,
+            yellow: 0xfeb454,
+            red: 0xef7177,
+            purple: 0xd2a6fe,
+            cyan: 0x95e5cb,
+            orange: 0xfe8f40,
+            titlebar_bg: 0x313337,
+            titlebar_text: 0xbfbdb6,
+            statusbar_bg: 0x313337,
+            warning_bg: 0x572815,
+            warning_border: 0x754221,
+        },
+    },
+    ThemeChoice {
+        id: "ayu-light",
+        name_zh: "Ayu Light",
+        name_en: "Ayu Light",
+        light: true,
+        palette: Palette {
+            bg: 0xdcddde,
+            tab_active: 0xfcfcfc,
+            panel: 0xececed,
+            panel_alt: 0xececed,
+            elevated: 0xececed,
+            hover: 0xdfe0e1,
+            active: 0xcfd0d2,
+            border: 0xcfd1d2,
+            border_soft: 0xdfe0e1,
+            selection: 0xc4daf6,
+            selection_hover: 0xcfd0d2,
+            text: 0x5c6166,
+            text_strong: 0x5c6166,
+            muted: 0x8b8e92,
+            faint: 0xa9acae,
+            accent: 0x3b9ee5,
+            green: 0x85b304,
+            yellow: 0xf1ad49,
+            red: 0xef7271,
+            purple: 0xa37acc,
+            cyan: 0x4dbf99,
+            orange: 0xf98d3f,
+            titlebar_bg: 0xdcddde,
+            titlebar_text: 0x5c6166,
+            statusbar_bg: 0xdcddde,
+            warning_bg: 0xffeeda,
+            warning_border: 0xffe1be,
+        },
+    },
+    ThemeChoice {
+        id: "ayu-mirage",
+        name_zh: "Ayu Mirage",
+        name_en: "Ayu Mirage",
+        light: false,
+        palette: Palette {
+            bg: 0x464a52,
+            tab_active: 0x242835,
+            panel: 0x353944,
+            panel_alt: 0x353944,
+            elevated: 0x353944,
+            hover: 0x43464f,
+            active: 0x53565d,
+            border: 0x53565d,
+            border_soft: 0x43464f,
+            selection: 0x24556f,
+            selection_hover: 0x53565d,
+            text: 0xcccac2,
+            text_strong: 0xcccac2,
+            muted: 0x9a9a98,
+            faint: 0x7b7d7f,
+            accent: 0x72cffe,
+            green: 0xd5fe80,
+            yellow: 0xfecf72,
+            red: 0xf18779,
+            purple: 0xdebffe,
+            cyan: 0x95e5cb,
+            orange: 0xfead66,
+            titlebar_bg: 0x464a52,
+            titlebar_text: 0xcccac2,
+            statusbar_bg: 0x464a52,
+            warning_bg: 0x574018,
+            warning_border: 0x765a29,
+        },
+    },
+    ThemeChoice {
+        id: "gruvbox-dark",
+        name_zh: "Gruvbox Dark",
+        name_en: "Gruvbox Dark",
+        light: false,
+        palette: Palette {
+            bg: 0x4c4642,
+            tab_active: 0x282828,
+            panel: 0x3a3735,
+            panel_alt: 0x3a3735,
+            elevated: 0x3a3735,
+            hover: 0x494340,
+            active: 0x5b524c,
+            border: 0x5b534d,
+            border_soft: 0x494340,
+            selection: 0x303a36,
+            selection_hover: 0x5b524c,
+            text: 0xfbf1c7,
+            text_strong: 0xfbf1c7,
+            muted: 0xc5b597,
+            faint: 0x998b78,
+            accent: 0x83a598,
+            green: 0xb7bb26,
+            yellow: 0xf9bd2f,
+            red: 0xfb4a35,
+            purple: 0xd3869b,
+            cyan: 0x8ec07c,
+            orange: 0xfd801b,
+            titlebar_bg: 0x4c4642,
+            titlebar_text: 0xfbf1c7,
+            statusbar_bg: 0x4c4642,
+            warning_bg: 0x572e10,
+            warning_border: 0x754916,
+        },
+    },
+    ThemeChoice {
+        id: "gruvbox-light",
+        name_zh: "Gruvbox Light",
+        name_en: "Gruvbox Light",
+        light: true,
+        palette: Palette {
+            bg: 0xd9c8a4,
+            tab_active: 0xfbf1c7,
+            panel: 0xecddb4,
+            panel_alt: 0xecddb4,
+            elevated: 0xecddb4,
+            hover: 0xddcca7,
+            active: 0xc8b899,
+            border: 0xc8b899,
+            border_soft: 0xddcca7,
+            selection: 0xadc5cc,
+            selection_hover: 0xc8b899,
+            text: 0x282828,
+            text_strong: 0x282828,
+            muted: 0x5f5650,
+            faint: 0x897b6e,
+            accent: 0x0b6678,
+            green: 0x797410,
+            yellow: 0xb57615,
+            red: 0x9d0308,
+            purple: 0x8f3f70,
+            cyan: 0x437b59,
+            orange: 0xaf3a04,
+            titlebar_bg: 0xd9c8a4,
+            titlebar_text: 0x282828,
+            statusbar_bg: 0xd9c8a4,
+            warning_bg: 0xf5e2d0,
+            warning_border: 0xebccab,
+        },
+    },
+];
+
+/// The light palette is the default for new installations.
+static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(0);
+
+pub fn active_theme() -> &'static ThemeChoice {
+    let index = ACTIVE_THEME
+        .load(Ordering::Relaxed)
+        .min(THEMES.len().saturating_sub(1));
+    &THEMES[index]
+}
+
+pub fn theme_by_id(id: &str) -> Option<&'static ThemeChoice> {
+    THEMES.iter().find(|theme| theme.id == id)
+}
+
+pub fn set_theme(id: &str) -> &'static ThemeChoice {
+    let index = THEMES.iter().position(|theme| theme.id == id).unwrap_or(0);
+    ACTIVE_THEME.store(index, Ordering::Relaxed);
+    &THEMES[index]
+}
 
 pub fn colors() -> &'static Palette {
-    if is_light_mode() { &LIGHT } else { &DARK }
+    &active_theme().palette
 }
 
 pub fn is_light_mode() -> bool {
-    LIGHT_MODE.load(Ordering::Relaxed)
+    active_theme().light
 }
 
-pub fn set_light_mode(light: bool) {
-    LIGHT_MODE.store(light, Ordering::Relaxed);
+/// The opposite appearance, keeping the same theme family where possible.
+pub fn toggle_theme_id() -> &'static str {
+    match active_theme().id {
+        "one-dark" => "one-light",
+        "one-light" => "one-dark",
+        "ayu-dark" | "ayu-mirage" => "ayu-light",
+        "ayu-light" => "ayu-dark",
+        "gruvbox-dark" => "gruvbox-light",
+        "gruvbox-light" => "gruvbox-dark",
+        "dark" => "light",
+        _ => "dark",
+    }
 }
 
 pub const SANS: &str = "IBM Plex Sans";
 pub const MONO: &str = "Lilex";
 
-/// Font schemes offered in Settings. The third column is a short description.
-pub const FONT_SCHEMES: &[(&str, &str, &str)] = &[
-    (SANS, "IBM Plex Sans", "内置 · 西文"),
-    ("Segoe UI", "Segoe UI", "Windows 系统"),
-    ("Microsoft YaHei UI", "微软雅黑", "中文阅读"),
-    ("Noto Sans CJK SC", "思源黑体", "开源中文"),
-    ("Source Han Sans SC", "思源黑体 SC", "开源中文"),
-    ("LXGW WenKai", "霞鹜文楷", "书写感"),
-    ("SimSun", "宋体", "传统中文"),
-    ("Georgia", "Georgia", "衬线英文"),
-    ("Inter", "Inter", "现代无衬线"),
-    ("Lilex", "Lilex", "等宽"),
-    ("JetBrains Mono", "JetBrains Mono", "等宽"),
+/// A font family offered in Settings. Latin and CJK fallbacks stay in place
+/// when the chosen family is missing, so system fonts are optional rather
+/// than required.
+pub struct FontScheme {
+    pub family: &'static str,
+    pub label: &'static str,
+    pub label_en: &'static str,
+    pub detail_zh: &'static str,
+    pub detail_en: &'static str,
+}
+
+impl FontScheme {
+    pub fn label(&self) -> &'static str {
+        if crate::i18n::is_zh() {
+            self.label
+        } else {
+            self.label_en
+        }
+    }
+
+    pub fn detail(&self) -> &'static str {
+        crate::i18n::translate(self.detail_zh, self.detail_en)
+    }
+}
+
+pub const FONT_SCHEMES: &[FontScheme] = &[
+    FontScheme {
+        family: SANS,
+        label_en: SANS,
+        label: "IBM Plex Sans",
+        detail_zh: "内置 · Zed UI",
+        detail_en: "Bundled · Zed UI",
+    },
+    FontScheme {
+        family: "Inter",
+        label_en: "Inter",
+        label: "Inter",
+        detail_zh: "现代无衬线",
+        detail_en: "Modern sans serif",
+    },
+    FontScheme {
+        family: "Segoe UI",
+        label_en: "Segoe UI",
+        label: "Segoe UI",
+        detail_zh: "Windows 系统",
+        detail_en: "Windows system",
+    },
+    FontScheme {
+        family: "SF Pro Text",
+        label_en: "SF Pro Text",
+        label: "SF Pro Text",
+        detail_zh: "macOS 系统",
+        detail_en: "macOS system",
+    },
+    FontScheme {
+        family: "Helvetica Neue",
+        label_en: "Helvetica Neue",
+        label: "Helvetica Neue",
+        detail_zh: "经典西文",
+        detail_en: "Classic Latin",
+    },
+    FontScheme {
+        family: "PingFang SC",
+        label_en: "PingFang SC",
+        label: "苹方",
+        detail_zh: "macOS 中文",
+        detail_en: "macOS Chinese",
+    },
+    FontScheme {
+        family: "Microsoft YaHei UI",
+        label_en: "Microsoft YaHei UI",
+        label: "微软雅黑",
+        detail_zh: "Windows 中文",
+        detail_en: "Windows Chinese",
+    },
+    FontScheme {
+        family: "Noto Sans CJK SC",
+        label_en: "Noto Sans CJK SC",
+        label: "思源黑体",
+        detail_zh: "开源中文",
+        detail_en: "Open-source Chinese",
+    },
+    FontScheme {
+        family: "Noto Sans SC",
+        label_en: "Noto Sans SC",
+        label: "Noto Sans SC",
+        detail_zh: "开源中文",
+        detail_en: "Open-source Chinese",
+    },
+    FontScheme {
+        family: "Source Han Sans SC",
+        label_en: "Source Han Sans SC",
+        label: "思源黑体 SC",
+        detail_zh: "开源中文",
+        detail_en: "Open-source Chinese",
+    },
+    FontScheme {
+        family: "LXGW WenKai",
+        label_en: "LXGW WenKai",
+        label: "霞鹜文楷",
+        detail_zh: "书写感",
+        detail_en: "Handwriting feel",
+    },
+    FontScheme {
+        family: "SimSun",
+        label_en: "SimSun",
+        label: "宋体",
+        detail_zh: "传统中文衬线",
+        detail_en: "Traditional Chinese serif",
+    },
+    FontScheme {
+        family: "Georgia",
+        label_en: "Georgia",
+        label: "Georgia",
+        detail_zh: "衬线英文",
+        detail_en: "Serif Latin",
+    },
+    FontScheme {
+        family: "Lilex",
+        label_en: "Lilex",
+        label: "Lilex",
+        detail_zh: "内置 · Zed 等宽",
+        detail_en: "Bundled · Zed mono",
+    },
+    FontScheme {
+        family: "JetBrains Mono",
+        label_en: "JetBrains Mono",
+        label: "JetBrains Mono",
+        detail_zh: "编程等宽",
+        detail_en: "Programming mono",
+    },
+    FontScheme {
+        family: "IBM Plex Mono",
+        label_en: "IBM Plex Mono",
+        label: "IBM Plex Mono",
+        detail_zh: "Zed 等宽家族",
+        detail_en: "Zed mono family",
+    },
+    FontScheme {
+        family: "SF Mono",
+        label_en: "SF Mono",
+        label: "SF Mono",
+        detail_zh: "macOS 等宽",
+        detail_en: "macOS mono",
+    },
+    FontScheme {
+        family: "Cascadia Code",
+        label_en: "Cascadia Code",
+        label: "Cascadia Code",
+        detail_zh: "Windows 等宽",
+        detail_en: "Windows mono",
+    },
+    FontScheme {
+        family: "Fira Code",
+        label_en: "Fira Code",
+        label: "Fira Code",
+        detail_zh: "编程连字",
+        detail_en: "Programming ligatures",
+    },
+    FontScheme {
+        family: "Menlo",
+        label_en: "Menlo",
+        label: "Menlo",
+        detail_zh: "macOS 等宽",
+        detail_en: "macOS mono",
+    },
 ];
 
 static UI_FONT: RwLock<Option<String>> = RwLock::new(None);
@@ -218,6 +686,8 @@ pub fn set_reading_typography(font_size: f32, line_height: f32) {
 }
 
 pub fn apply_ui_config(ui: &crate::config::UiConfig) {
+    crate::i18n::set_lang(crate::i18n::Lang::from_code(&ui.language));
+    set_theme(&ui.theme);
     set_ui_font(&ui.font_family);
     set_ui_font_size(ui.ui_font_size);
     set_reading_typography(ui.font_size, ui.line_height);
@@ -242,6 +712,14 @@ pub const TAG_PALETTE: &[u32] = &[
 
 pub const TOP_BAR_H: Pixels = px(46.0);
 pub const TAB_BAR_H: Pixels = px(35.0);
+/// Obsidian's workspace tabs keep a 200px base width. Tabs do not grow past
+/// that default; when the strip runs out they shrink equally, down to zero.
+/// (Obsidian also caps custom themes at 320px, which cannot be reached with
+/// the default 200px base.)
+pub const TAB_WIDTH: Pixels = px(200.0);
+/// Inset between the workspace edge and the first/last tab (Obsidian uses
+/// 6px on the tab strip).
+pub const TAB_STRIP_PAD_X: Pixels = px(6.0);
 pub const CRUMB_H: Pixels = px(28.0);
 pub const TABLE_HEADER_H: Pixels = px(28.0);
 pub const ROW_H: Pixels = px(48.0);
@@ -261,13 +739,45 @@ pub fn sans_font() -> Font {
         .ok()
         .and_then(|family| family.clone())
         .unwrap_or_else(|| SANS.to_string());
-    let mut fallbacks = vec![
-        "Microsoft YaHei UI".to_string(),
-        "Microsoft YaHei".to_string(),
-        "Segoe UI".to_string(),
-        "Noto Sans CJK SC".to_string(),
-        "Noto Sans SC".to_string(),
-    ];
+    let mut fallbacks = match crate::i18n::lang() {
+        crate::i18n::Lang::Ja => vec![
+            "Hiragino Sans".to_string(),
+            "Yu Gothic UI".to_string(),
+            "Yu Gothic".to_string(),
+            "Meiryo".to_string(),
+            "Noto Sans JP".to_string(),
+            "Microsoft YaHei UI".to_string(),
+        ],
+        crate::i18n::Lang::Ko => vec![
+            "Apple SD Gothic Neo".to_string(),
+            "Malgun Gothic".to_string(),
+            "Noto Sans KR".to_string(),
+            "Microsoft YaHei UI".to_string(),
+        ],
+        crate::i18n::Lang::ZhTw => vec![
+            "PingFang TC".to_string(),
+            "Microsoft JhengHei".to_string(),
+            "Noto Sans TC".to_string(),
+            "Microsoft YaHei UI".to_string(),
+        ],
+        _ => vec![
+            "Microsoft YaHei UI".to_string(),
+            "Microsoft YaHei".to_string(),
+            "Noto Sans CJK SC".to_string(),
+            "Noto Sans SC".to_string(),
+        ],
+    };
+    fallbacks.extend(
+        [
+            "Segoe UI",
+            "Helvetica Neue",
+            "Arial",
+            "Arial Unicode MS",
+            "Noto Sans",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
     if family == MONO {
         fallbacks.insert(0, "Consolas".to_string());
     }
@@ -330,5 +840,63 @@ mod tests {
         assert_eq!(ui_font_px(10.0, 4.0), ui_font_px(10.0, UI_FONT_MIN));
         assert_eq!(ui_font_px(10.0, 99.0), ui_font_px(10.0, UI_FONT_MAX));
         assert!(ui_font_px(10.0, UI_FONT_MAX) > ui_font_px(10.0, UI_FONT_MIN));
+    }
+
+    #[test]
+    fn theme_catalog_ids_are_unique_and_cover_both_appearances() {
+        let mut ids = THEMES.iter().map(|theme| theme.id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), THEMES.len());
+        assert!(THEMES.iter().any(|theme| theme.light));
+        assert!(THEMES.iter().any(|theme| !theme.light));
+
+        let one_dark = theme_by_id("one-dark").unwrap();
+        assert!(!one_dark.light);
+        assert_eq!(one_dark.palette.bg, 0x3b414d);
+        assert_eq!(one_dark.palette.tab_active, 0x282c33);
+        assert!(theme_by_id("gruvbox-light").unwrap().light);
+        assert!(theme_by_id("missing").is_none());
+    }
+
+    #[test]
+    fn switching_themes_updates_the_palette_and_toggle_pair() {
+        let original = active_theme().id;
+        set_theme("one-dark");
+        assert!(!is_light_mode());
+        assert_eq!(colors().bg, 0x3b414d);
+        assert_eq!(toggle_theme_id(), "one-light");
+
+        set_theme("one-light");
+        assert!(is_light_mode());
+        assert_eq!(toggle_theme_id(), "one-dark");
+
+        set_theme("ayu-mirage");
+        assert_eq!(toggle_theme_id(), "ayu-light");
+        set_theme("gruvbox-light");
+        assert_eq!(toggle_theme_id(), "gruvbox-dark");
+
+        set_theme("not-a-theme");
+        assert_eq!(active_theme().id, "light");
+        set_theme(original);
+    }
+
+    #[test]
+    fn font_schemes_are_unique_and_include_bundled_families() {
+        assert!(FONT_SCHEMES.len() >= 18);
+        let mut families = FONT_SCHEMES
+            .iter()
+            .map(|scheme| scheme.family)
+            .collect::<Vec<_>>();
+        families.sort_unstable();
+        families.dedup();
+        assert_eq!(families.len(), FONT_SCHEMES.len());
+        assert_eq!(FONT_SCHEMES[0].family, SANS);
+        assert!(FONT_SCHEMES.iter().any(|scheme| scheme.family == MONO));
+        assert!(
+            FONT_SCHEMES
+                .iter()
+                .all(|scheme| !scheme.detail_zh.is_empty() && !scheme.detail_en.is_empty())
+        );
     }
 }
