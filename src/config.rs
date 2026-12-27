@@ -33,6 +33,9 @@ pub struct ColumnPref {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
+    /// Interface language code, for example `zh-CN`, `en`, `ja` or `de`.
+    /// Older configs fall back to Simplified Chinese.
+    pub language: String,
     /// Color theme id from `theme::THEMES`, for example `light`, `one-dark` or
     /// `gruvbox-dark`. Older configs fall back to the default light theme.
     pub theme: String,
@@ -50,6 +53,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            language: "zh-CN".to_string(),
             theme: "light".to_string(),
             font_family: crate::theme::SANS.to_string(),
             ui_font_size: crate::theme::UI_FONT_DEFAULT,
@@ -1100,9 +1104,11 @@ mod tests {
         let mut value = serde_json::to_value(Config::default()).unwrap();
         value["ui"].as_object_mut().unwrap().remove("ui_font_size");
         value["ui"].as_object_mut().unwrap().remove("theme");
+        value["ui"].as_object_mut().unwrap().remove("language");
         let config: Config = serde_json::from_value(value).unwrap();
         assert_eq!(config.ui.ui_font_size, 14.0);
         assert_eq!(config.ui.theme, "light");
+        assert_eq!(config.ui.language, "zh-CN");
     }
 
     fn provider_with_key(id: &str, api_key: &str) -> crate::agent::config::ProviderConfig {

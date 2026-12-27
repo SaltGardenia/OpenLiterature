@@ -16,8 +16,12 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
     prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
-use gpui_component::InteractiveElementExt as _;
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::{
+    InteractiveElementExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    input::{Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+};
 use gpui_platform::application;
 
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
@@ -7428,14 +7432,37 @@ impl OpenLiterature {
         self.set_theme(theme::toggle_theme_id(), window, cx);
     }
 
-    fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
+    fn set_language(&mut self, lang: i18n::Lang, window: &mut Window, cx: &mut Context<Self>) {
         i18n::set_lang(lang);
+        self.ui.language = lang.code().to_string();
+        let save_error = config::save_ui(&self.ui).err();
         #[cfg(target_os = "macos")]
         install_macos_menu(cx);
+        self.agent
+            .update(cx, |agent, cx| agent.refresh_language(window, cx));
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(i18n::search_placeholder());
             cx.notify();
         });
+        self.import_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"));
+            cx.notify();
+        });
+        self.new_item_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("条目标题", "Entry title"));
+            cx.notify();
+        });
+        self.settings_path_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("书库文件夹路径", "Library folder path"));
+            cx.notify();
+        });
+        let web_inputs = self.web_url_inputs.values().cloned().collect::<Vec<_>>();
+        for input in web_inputs {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(tr!("输入网址", "Enter a URL"));
+                cx.notify();
+            });
+        }
         if let Some(palette) = self.palette {
             let placeholder = match palette.mode {
                 PaletteMode::Commands => i18n::command_placeholder(),
@@ -7446,18 +7473,16 @@ impl OpenLiterature {
                 cx.notify();
             });
         }
-        self.set_status(
-            if lang == i18n::Lang::Zh {
-                "已切换到中文"
-            } else {
-                "Switched to English"
-            },
-            cx,
-        );
+        if let Some(error) = save_error {
+            self.set_status(format!("{}: {error:#}", tr!("保存失败", "Save failed")), cx);
+        } else {
+            self.set_status(lang.native().to_string(), cx);
+        }
+        cx.notify();
     }
 
-    fn toggle_language_action(&mut self, cx: &mut Context<Self>) {
-        self.set_language(i18n::lang().next(), cx);
+    fn toggle_language_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_language(i18n::lang().next(), window, cx);
     }
 
     fn choose_ui_font(&mut self, family: &str, cx: &mut Context<Self>) {
@@ -10088,8 +10113,8 @@ impl OpenLiterature {
         self.toggle_theme_action(window, cx);
     }
 
-    fn toggle_language(&mut self, _: &ToggleLanguage, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_language_action(cx);
+    fn toggle_language(&mut self, _: &ToggleLanguage, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_language_action(window, cx);
     }
 
     fn open_settings_action(
@@ -19856,70 +19881,41 @@ impl OpenLiterature {
         )
     }
 
+    fn render_language_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = i18n::lang();
+        let weak = cx.weak_entity();
+        Button::new("language-select")
+            .label(current.native())
+            .dropdown_caret(true)
+            .with_variant(ButtonVariant::Ghost)
+            .w(px(240.))
+            .h(theme::ui_metric(34.))
+            .px(px(10.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .text_size(theme::ui_text(11.))
+            .text_color(rgb(theme::colors().text))
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in i18n::LANGUAGES {
+                    let lang = option.lang;
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(option.native)
+                            .checked(lang == current)
+                            .on_click(move |_, window, app| {
+                                let _ = weak.update(app, |this, cx| {
+                                    this.set_language(lang, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let chinese = i18n::is_zh();
-        let option = |id: &'static str,
-                      icon_name: &'static str,
-                      title: &'static str,
-                      detail: &'static str,
-                      active: bool,
-                      selected: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_start()
-                .gap_2()
-                .p(px(12.))
-                .rounded(px(7.))
-                .bg(rgb(if active {
-                    theme::colors().selection
-                } else {
-                    theme::colors().panel_alt
-                }))
-                .border_1()
-                .border_color(rgb(if active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().border
-                }))
-                .cursor_pointer()
-                .hover(|style| style.border_color(rgb(theme::colors().accent)))
-                .child(ui::icon(
-                    icon_name,
-                    16.,
-                    if active {
-                        theme::colors().accent
-                    } else {
-                        theme::colors().muted
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(theme::ui_text(11.5))
-                                .font_weight(theme::semibold())
-                                .text_color(rgb(theme::colors().text_strong))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::ui_text(9.5))
-                                .line_height(theme::ui_text(14.))
-                                .text_color(rgb(theme::colors().muted))
-                                .child(detail),
-                        ),
-                )
-                .child(div().flex_1())
-                .when(selected, |element| {
-                    element.child(ui::icon("check", 13., theme::colors().accent))
-                })
-        };
         let heading = |title: &'static str, detail: &'static str| {
             div()
                 .flex()
@@ -19990,40 +19986,13 @@ impl OpenLiterature {
                         ),
                     ))
                     .child(ui::section_label(tr!("界面语言", "LANGUAGE")))
+                    .child(self.render_language_select(cx))
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                option(
-                                    "language-zh",
-                                    "book-open",
-                                    "中文",
-                                    tr!("中文界面与提示", "Chinese interface and messages"),
-                                    chinese,
-                                    chinese,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_language(i18n::Lang::Zh, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                option(
-                                    "language-en",
-                                    "book-open",
-                                    "English",
-                                    tr!("英文界面与提示", "English interface and messages"),
-                                    !chinese,
-                                    !chinese,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_language(i18n::Lang::En, cx);
-                                    },
-                                )),
-                            ),
+                        hint(tr!(
+                            "界面文案会立即切换，语言偏好保存在当前书库的 config/config.json。",
+                            "Interface copy switches immediately; the preference is saved in this workspace's config/config.json."
+                        )
+                        .to_string()),
                     )
                     .child(ui::divider())
                     .child(ui::section_label(tr!("界面字号", "INTERFACE SIZE")))
@@ -20034,7 +20003,7 @@ impl OpenLiterature {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(160.))
                                     .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("整体字号", "UI font size")),
@@ -20156,7 +20125,7 @@ impl OpenLiterature {
                                                     .text_color(rgb(
                                                         theme::colors().text_strong,
                                                     ))
-                                                    .child(scheme.label),
+                                                    .child(scheme.label()),
                                             )
                                             .child(div().flex_1())
                                             .when(active, |row| {
@@ -20191,7 +20160,7 @@ impl OpenLiterature {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(80.))
                                     .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("阅读字号", "Reading size")),
@@ -20254,7 +20223,7 @@ impl OpenLiterature {
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(80.))
                                     .text_size(theme::ui_text(10.))
                                     .text_color(rgb(theme::colors().text))
                                     .child(tr!("行距", "Line height")),
@@ -22271,10 +22240,10 @@ fn effective_column_width(column: &ColumnState) -> f32 {
 
 fn column_label(key: &str) -> String {
     if let Some(column) = CORE_COLUMNS.iter().find(|column| column.key == key) {
-        return if i18n::is_zh() { column.zh } else { column.en }.to_string();
+        return i18n::translate(column.zh, column.en).to_string();
     }
     if let Some((zh, en)) = meta::extra_field_label(key) {
-        return if i18n::is_zh() { zh } else { en }.to_string();
+        return i18n::translate(zh, en).to_string();
     }
     match key {
         "title" => tr!("标题", "Title"),
@@ -22320,7 +22289,7 @@ fn field_label(field: EditField) -> &'static str {
         EditField::Issn => "ISSN",
         EditField::Isbn => "ISBN",
         EditField::Metadata(key) => meta::extra_field_label(key)
-            .map(|(zh, en)| if i18n::is_zh() { zh } else { en })
+            .map(|(zh, en)| i18n::translate(zh, en))
             .unwrap_or(key),
         EditField::Abstract => tr!("摘要", "Abstract"),
     }

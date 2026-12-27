@@ -465,137 +465,162 @@ pub const MONO: &str = "Lilex";
 pub struct FontScheme {
     pub family: &'static str,
     pub label: &'static str,
+    pub label_en: &'static str,
     pub detail_zh: &'static str,
     pub detail_en: &'static str,
 }
 
 impl FontScheme {
-    pub fn detail(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         if crate::i18n::is_zh() {
-            self.detail_zh
+            self.label
         } else {
-            self.detail_en
+            self.label_en
         }
+    }
+
+    pub fn detail(&self) -> &'static str {
+        crate::i18n::translate(self.detail_zh, self.detail_en)
     }
 }
 
 pub const FONT_SCHEMES: &[FontScheme] = &[
     FontScheme {
         family: SANS,
+        label_en: SANS,
         label: "IBM Plex Sans",
         detail_zh: "内置 · Zed UI",
         detail_en: "Bundled · Zed UI",
     },
     FontScheme {
         family: "Inter",
+        label_en: "Inter",
         label: "Inter",
         detail_zh: "现代无衬线",
         detail_en: "Modern sans serif",
     },
     FontScheme {
         family: "Segoe UI",
+        label_en: "Segoe UI",
         label: "Segoe UI",
         detail_zh: "Windows 系统",
         detail_en: "Windows system",
     },
     FontScheme {
         family: "SF Pro Text",
+        label_en: "SF Pro Text",
         label: "SF Pro Text",
         detail_zh: "macOS 系统",
         detail_en: "macOS system",
     },
     FontScheme {
         family: "Helvetica Neue",
+        label_en: "Helvetica Neue",
         label: "Helvetica Neue",
         detail_zh: "经典西文",
         detail_en: "Classic Latin",
     },
     FontScheme {
         family: "PingFang SC",
+        label_en: "PingFang SC",
         label: "苹方",
         detail_zh: "macOS 中文",
         detail_en: "macOS Chinese",
     },
     FontScheme {
         family: "Microsoft YaHei UI",
+        label_en: "Microsoft YaHei UI",
         label: "微软雅黑",
         detail_zh: "Windows 中文",
         detail_en: "Windows Chinese",
     },
     FontScheme {
         family: "Noto Sans CJK SC",
+        label_en: "Noto Sans CJK SC",
         label: "思源黑体",
         detail_zh: "开源中文",
         detail_en: "Open-source Chinese",
     },
     FontScheme {
         family: "Noto Sans SC",
+        label_en: "Noto Sans SC",
         label: "Noto Sans SC",
         detail_zh: "开源中文",
         detail_en: "Open-source Chinese",
     },
     FontScheme {
         family: "Source Han Sans SC",
+        label_en: "Source Han Sans SC",
         label: "思源黑体 SC",
         detail_zh: "开源中文",
         detail_en: "Open-source Chinese",
     },
     FontScheme {
         family: "LXGW WenKai",
+        label_en: "LXGW WenKai",
         label: "霞鹜文楷",
         detail_zh: "书写感",
         detail_en: "Handwriting feel",
     },
     FontScheme {
         family: "SimSun",
+        label_en: "SimSun",
         label: "宋体",
         detail_zh: "传统中文衬线",
         detail_en: "Traditional Chinese serif",
     },
     FontScheme {
         family: "Georgia",
+        label_en: "Georgia",
         label: "Georgia",
         detail_zh: "衬线英文",
         detail_en: "Serif Latin",
     },
     FontScheme {
         family: "Lilex",
+        label_en: "Lilex",
         label: "Lilex",
         detail_zh: "内置 · Zed 等宽",
         detail_en: "Bundled · Zed mono",
     },
     FontScheme {
         family: "JetBrains Mono",
+        label_en: "JetBrains Mono",
         label: "JetBrains Mono",
         detail_zh: "编程等宽",
         detail_en: "Programming mono",
     },
     FontScheme {
         family: "IBM Plex Mono",
+        label_en: "IBM Plex Mono",
         label: "IBM Plex Mono",
         detail_zh: "Zed 等宽家族",
         detail_en: "Zed mono family",
     },
     FontScheme {
         family: "SF Mono",
+        label_en: "SF Mono",
         label: "SF Mono",
         detail_zh: "macOS 等宽",
         detail_en: "macOS mono",
     },
     FontScheme {
         family: "Cascadia Code",
+        label_en: "Cascadia Code",
         label: "Cascadia Code",
         detail_zh: "Windows 等宽",
         detail_en: "Windows mono",
     },
     FontScheme {
         family: "Fira Code",
+        label_en: "Fira Code",
         label: "Fira Code",
         detail_zh: "编程连字",
         detail_en: "Programming ligatures",
     },
     FontScheme {
         family: "Menlo",
+        label_en: "Menlo",
         label: "Menlo",
         detail_zh: "macOS 等宽",
         detail_en: "macOS mono",
@@ -671,6 +696,7 @@ pub fn set_reading_typography(font_size: f32, line_height: f32) {
 }
 
 pub fn apply_ui_config(ui: &crate::config::UiConfig) {
+    crate::i18n::set_lang(crate::i18n::Lang::from_code(&ui.language));
     set_theme(&ui.theme);
     set_ui_font(&ui.font_family);
     set_ui_font_size(ui.ui_font_size);
@@ -723,13 +749,45 @@ pub fn sans_font() -> Font {
         .ok()
         .and_then(|family| family.clone())
         .unwrap_or_else(|| SANS.to_string());
-    let mut fallbacks = vec![
-        "Microsoft YaHei UI".to_string(),
-        "Microsoft YaHei".to_string(),
-        "Segoe UI".to_string(),
-        "Noto Sans CJK SC".to_string(),
-        "Noto Sans SC".to_string(),
-    ];
+    let mut fallbacks = match crate::i18n::lang() {
+        crate::i18n::Lang::Ja => vec![
+            "Hiragino Sans".to_string(),
+            "Yu Gothic UI".to_string(),
+            "Yu Gothic".to_string(),
+            "Meiryo".to_string(),
+            "Noto Sans JP".to_string(),
+            "Microsoft YaHei UI".to_string(),
+        ],
+        crate::i18n::Lang::Ko => vec![
+            "Apple SD Gothic Neo".to_string(),
+            "Malgun Gothic".to_string(),
+            "Noto Sans KR".to_string(),
+            "Microsoft YaHei UI".to_string(),
+        ],
+        crate::i18n::Lang::ZhTw => vec![
+            "PingFang TC".to_string(),
+            "Microsoft JhengHei".to_string(),
+            "Noto Sans TC".to_string(),
+            "Microsoft YaHei UI".to_string(),
+        ],
+        _ => vec![
+            "Microsoft YaHei UI".to_string(),
+            "Microsoft YaHei".to_string(),
+            "Noto Sans CJK SC".to_string(),
+            "Noto Sans SC".to_string(),
+        ],
+    };
+    fallbacks.extend(
+        [
+            "Segoe UI",
+            "Helvetica Neue",
+            "Arial",
+            "Arial Unicode MS",
+            "Noto Sans",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
     if family == MONO {
         fallbacks.insert(0, "Consolas".to_string());
     }
