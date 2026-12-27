@@ -14806,6 +14806,7 @@ impl OpenLiterature {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w(px(0.))
                             .gap_1()
                             .child(
                                 div()
@@ -15180,6 +15181,9 @@ impl OpenLiterature {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w(px(0.))
                                             .text_size(theme::ui_text(8.5))
                                             .font_family(theme::MONO)
                                             .text_color(rgb(theme::colors().faint))
@@ -15372,6 +15376,7 @@ impl OpenLiterature {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w(px(0.))
                             .gap_1()
                             .child(
                                 div()
@@ -18687,6 +18692,9 @@ impl OpenLiterature {
                             .gap_2()
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(0.))
                                     .text_size(theme::ui_text(9.))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))
@@ -21717,6 +21725,9 @@ impl OpenLiterature {
                             .gap_2()
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(0.))
                                     .text_size(theme::ui_text(9.5))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().faint))

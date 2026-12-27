@@ -1393,7 +1393,7 @@ impl CitationGraphPage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(360.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -1548,6 +1548,12 @@ impl CitationGraphPage {
                         .gap_2()
                         .child(
                             div()
+                                .flex()
+                                .flex_col()
+                                .flex_basis(px(200.))
+                                .flex_grow(1.)
+                                .flex_shrink(1.)
+                                .min_w(px(0.))
                                 .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(message),
@@ -1954,7 +1960,7 @@ impl CitationGraphPage {
 
         self.card()
             .flex_1()
-            .min_w(px(520.))
+            .min_w(px(0.))
             .child(
                 self.card_title(
                     "network",
@@ -2894,6 +2900,7 @@ impl CitationGraphPage {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
                     .gap_1()
                     .child(
                         div()

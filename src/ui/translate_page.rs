@@ -355,6 +355,7 @@ impl TranslatePage {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
                     .gap_1()
                     .child(
                         div()
@@ -441,7 +442,7 @@ impl TranslatePage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(380.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -501,13 +502,12 @@ impl TranslatePage {
     }
 
     fn status_strip(&self) -> Div {
-        let mut strip = div().flex().flex_col().gap_2();
+        let mut strip = div().w_full().flex().flex_col().gap_2();
         if let Some((ok, message)) = self.configuration_note() {
             strip = strip.child(
                 div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
+                    .relative()
+                    .w_full()
                     .p(px(9.))
                     .rounded(px(7.))
                     .bg(rgb(if ok {
@@ -521,7 +521,7 @@ impl TranslatePage {
                     } else {
                         theme::colors().warning_border
                     }))
-                    .child(ui::icon(
+                    .child(div().absolute().left(px(9.)).top(px(9.)).child(ui::icon(
                         "info",
                         11.,
                         if ok {
@@ -529,10 +529,11 @@ impl TranslatePage {
                         } else {
                             theme::colors().orange
                         },
-                    ))
+                    )))
                     .child(
                         div()
-                            .flex_1()
+                            .w_full()
+                            .pl(px(19.))
                             .text_size(theme::ui_text(9.))
                             .line_height(theme::ui_text(14.))
                             .text_color(rgb(theme::colors().text))
@@ -543,15 +544,14 @@ impl TranslatePage {
         if let Some((ok, message)) = &self.notice {
             strip = strip.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                    .relative()
+                    .w_full()
                     .p(px(9.))
                     .rounded(px(7.))
                     .bg(rgb(theme::colors().panel_alt))
                     .border_1()
                     .border_color(rgb(theme::colors().border_soft))
-                    .child(ui::icon(
+                    .child(div().absolute().left(px(9.)).top(px(9.)).child(ui::icon(
                         if *ok { "check" } else { "info" },
                         11.,
                         if *ok {
@@ -559,9 +559,11 @@ impl TranslatePage {
                         } else {
                             theme::colors().orange
                         },
-                    ))
+                    )))
                     .child(
                         div()
+                            .w_full()
+                            .pl(px(19.))
                             .text_size(theme::ui_text(9.))
                             .text_color(rgb(theme::colors().text))
                             .child(message.clone()),
@@ -592,6 +594,7 @@ impl TranslatePage {
             providers = providers.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .p(px(12.))
@@ -603,6 +606,10 @@ impl TranslatePage {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_basis(px(160.))
+                            .flex_grow(1.)
+                            .flex_shrink(1.)
+                            .min_w(px(0.))
                             .gap_1()
                             .child(
                                 div()
@@ -621,10 +628,11 @@ impl TranslatePage {
                                     )),
                             ),
                     )
-                    .child(div().flex_1())
                     .child(
                         div()
                             .id("translate-open-models-empty")
+                            .ml(px(30.))
+                            .flex_shrink_0()
                             .h(px(26.))
                             .px(px(10.))
                             .flex()
@@ -650,10 +658,12 @@ impl TranslatePage {
                 self.selected_agent_model() && self.config.provider_id == provider.id;
             let mut header = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
+                        .min_w(px(0.))
                         .text_size(theme::ui_text(10.))
                         .font_weight(theme::semibold())
                         .text_color(rgb(theme::colors().text_strong))
@@ -661,6 +671,9 @@ impl TranslatePage {
                 )
                 .child(
                     div()
+                        .max_w(px(320.))
+                        .min_w(px(0.))
+                        .truncate()
                         .text_size(theme::ui_text(8.))
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
@@ -786,6 +799,7 @@ impl TranslatePage {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
                     .gap_1()
                     .child(
                         div()
@@ -821,6 +835,9 @@ impl TranslatePage {
                     .gap_2()
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
                             .text_size(theme::ui_text(8.))
                             .line_height(theme::ui_text(12.))
                             .text_color(rgb(theme::colors().faint))
@@ -981,7 +998,7 @@ impl TranslatePage {
                 div()
                     .ml(px(4.))
                     .flex_1()
-                    .min_w(px(280.))
+                    .min_w(px(0.))
                     .h(px(27.))
                     .px(px(8.))
                     .flex()
@@ -1115,7 +1132,7 @@ impl TranslatePage {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(240.))
+                            .min_w(px(0.))
                             .h(px(28.))
                             .px(px(8.))
                             .flex()

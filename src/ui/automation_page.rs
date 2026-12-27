@@ -988,7 +988,7 @@ impl AutomationPage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(420.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -1364,6 +1364,8 @@ impl AutomationPage {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
                     .gap_0p5()
                     .child(
                         div()
@@ -1384,7 +1386,6 @@ impl AutomationPage {
                             }),
                     ),
             )
-            .child(div().flex_1())
             .child(actions)
     }
 
