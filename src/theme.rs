@@ -128,7 +128,6 @@ pub struct ThemeChoice {
     pub id: &'static str,
     pub name_zh: &'static str,
     pub name_en: &'static str,
-    pub source: &'static str,
     pub light: bool,
     pub palette: Palette,
 }
@@ -148,7 +147,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "light",
         name_zh: "默认亮色",
         name_en: "Default Light",
-        source: "OpenLiterature",
         light: true,
         palette: LIGHT,
     },
@@ -156,7 +154,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "dark",
         name_zh: "默认暗色",
         name_en: "Default Dark",
-        source: "OpenLiterature",
         light: false,
         palette: DARK,
     },
@@ -164,7 +161,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "one-dark",
         name_zh: "One Dark",
         name_en: "One Dark",
-        source: "Zed",
         light: false,
         palette: Palette {
             bg: 0x3b414d,
@@ -200,7 +196,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "one-light",
         name_zh: "One Light",
         name_en: "One Light",
-        source: "Zed",
         light: true,
         palette: Palette {
             bg: 0xdcdcdd,
@@ -236,7 +231,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "ayu-dark",
         name_zh: "Ayu Dark",
         name_en: "Ayu Dark",
-        source: "Zed",
         light: false,
         palette: Palette {
             bg: 0x313337,
@@ -272,7 +266,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "ayu-light",
         name_zh: "Ayu Light",
         name_en: "Ayu Light",
-        source: "Zed",
         light: true,
         palette: Palette {
             bg: 0xdcddde,
@@ -308,7 +301,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "ayu-mirage",
         name_zh: "Ayu Mirage",
         name_en: "Ayu Mirage",
-        source: "Zed",
         light: false,
         palette: Palette {
             bg: 0x464a52,
@@ -344,7 +336,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "gruvbox-dark",
         name_zh: "Gruvbox Dark",
         name_en: "Gruvbox Dark",
-        source: "Zed",
         light: false,
         palette: Palette {
             bg: 0x4c4642,
@@ -380,7 +371,6 @@ pub const THEMES: &[ThemeChoice] = &[
         id: "gruvbox-light",
         name_zh: "Gruvbox Light",
         name_en: "Gruvbox Light",
-        source: "Zed",
         light: true,
         palette: Palette {
             bg: 0xd9c8a4,

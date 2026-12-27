@@ -20491,16 +20491,6 @@ impl OpenLiterature {
                                 let name = choice.name();
                                 let palette = choice.palette;
                                 let active = active_theme_id == theme_id;
-                                let appearance = if choice.light {
-                                    tr!("亮色", "Light")
-                                } else {
-                                    tr!("暗色", "Dark")
-                                };
-                                let source = if choice.source == "Zed" {
-                                    "Zed"
-                                } else {
-                                    tr!("内置", "Built-in")
-                                };
                                 let swatch = |color: u32, border: u32| {
                                     div()
                                         .size(px(16.))
@@ -20514,7 +20504,7 @@ impl OpenLiterature {
                                         format!("theme-{theme_id}").into(),
                                     ))
                                     .w(px(220.))
-                                    .h(theme::ui_metric(88.))
+                                    .h(theme::ui_metric(76.))
                                     .flex()
                                     .flex_col()
                                     .justify_center()
@@ -20582,12 +20572,6 @@ impl OpenLiterature {
                                                 palette.cyan,
                                                 palette.border,
                                             )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::ui_text(8.5))
-                                            .text_color(rgb(palette.muted))
-                                            .child(format!("{source} · {appearance}")),
                                     )
                             })),
                     )
