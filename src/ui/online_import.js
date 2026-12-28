@@ -12,6 +12,10 @@
   // article/listing adapter below.
   var source = "";
   if (host.indexOf("scholar.google.") === 0) source = "scholar";
+  else if (matchHost("cnki.net")) source = "cnki";
+  else if (matchHost("wanfangdata.com.cn")) source = "wanfang";
+  else if (matchHost("cqvip.com")) source = "vip";
+  else if (matchHost("sinomed.ac.cn")) source = "sinomed";
   else if (matchHost("scopus.com")) source = "scopus";
   else if (host === "openaccess.thecvf.com") source = "cvf";
   else if (matchHost("arxiv.org")) source = "arxiv";
@@ -45,7 +49,11 @@
     source === "scholar" ||
     source === "scopus" ||
     source === "cvf" ||
-    source === "arxiv"
+    source === "arxiv" ||
+    source === "cnki" ||
+    source === "wanfang" ||
+    source === "vip" ||
+    source === "sinomed"
       ? source
       : "generic";
 
@@ -127,6 +135,83 @@
       hash = (hash * 33) ^ text.charCodeAt(i);
     }
     return prefix + "-" + (hash >>> 0).toString(36);
+  };
+
+  var textAt = function (root, selectors) {
+    for (var s = 0; s < selectors.length; s++) {
+      var nodes = root.querySelectorAll(selectors[s]);
+      for (var i = 0; i < nodes.length; i++) {
+        var text = clean(nodes[i].textContent);
+        if (text) return text;
+      }
+    }
+    return "";
+  };
+
+  var hrefAt = function (root, selectors) {
+    for (var s = 0; s < selectors.length; s++) {
+      var nodes = root.querySelectorAll(selectors[s]);
+      for (var i = 0; i < nodes.length; i++) {
+        var href = absolute(nodes[i].getAttribute("href"));
+        if (href) return href;
+      }
+    }
+    return "";
+  };
+
+  var cleanPerson = function (value) {
+    return clean(value)
+      .replace(/[\[\(（][^\]\)）]*[\]\)）]/g, "")
+      .replace(/\d+$/g, "")
+      .replace(/[†‡*∗]/g, "")
+      .replace(/^[,\s;；、]+|[,\s;；、]+$/g, "");
+  };
+
+  var namesIn = function (value) {
+    var names = [];
+    var parts = String(value || "").split(/[;；,，、]/);
+    for (var i = 0; i < parts.length; i++) {
+      var name = cleanPerson(parts[i]);
+      if (name && name.length <= 80 && names.indexOf(name) === -1) names.push(name);
+    }
+    return names;
+  };
+
+  var namesFrom = function (root, selectors) {
+    var names = [];
+    for (var s = 0; s < selectors.length; s++) {
+      var nodes = root.querySelectorAll(selectors[s]);
+      for (var i = 0; i < nodes.length; i++) {
+        var found = namesIn(nodes[i].textContent);
+        for (var n = 0; n < found.length; n++) {
+          if (names.indexOf(found[n]) === -1) names.push(found[n]);
+        }
+      }
+    }
+    return names;
+  };
+
+  /// Reads a value from CNKI row labels or CQVIP horizontal detail fields.
+  var labeledValue = function (labels) {
+    var nodes = document.querySelectorAll(
+      '[class^="rowtit"], .horizontalData-name, .Container-item-title',
+    );
+    for (var i = 0; i < nodes.length; i++) {
+      var label = clean(nodes[i].textContent)
+        .replace(/[：:]\s*$/, "")
+        .replace(/\s/g, "");
+      if (labels.indexOf(label) === -1) continue;
+      var row = nodes[i].parentElement;
+      if (!row) continue;
+      var clone = row.cloneNode(true);
+      var labelNode = clone.querySelector(
+        '[class^="rowtit"], .horizontalData-name, .Container-item-title',
+      );
+      if (labelNode) labelNode.remove();
+      var value = clean(clone.textContent).replace(/^[：:]\s*/, "");
+      if (value) return value;
+    }
+    return "";
   };
 
   var installStyle = function () {
@@ -344,6 +429,312 @@
         abstract: "",
       });
     }
+  };
+
+  var cnkiTitle = function (heading) {
+    if (!heading) return "";
+    var clone = heading.cloneNode(true);
+    var remove = ["br + span", ".type", ".mt-trans", "#corr-video"];
+    for (var i = 0; i < remove.length; i++) {
+      var nodes = clone.querySelectorAll(remove[i]);
+      for (var n = 0; n < nodes.length; n++) nodes[n].remove();
+    }
+    return stripTitlePrefix(clone.textContent).replace(/\s+/g, " ").trim();
+  };
+
+  var cnkiArticle = function () {
+    var heading =
+      document.querySelector(".wx-tit > h1") || document.querySelector(".wx-tit h1");
+    if (!heading) return null;
+    var title = cnkiTitle(heading);
+    if (!title || title.length < 4) return null;
+    var authorRoot = document.querySelector("#authorpart");
+    var authors = [];
+    if (authorRoot) {
+      var links = authorRoot.querySelectorAll("a");
+      if (links.length) {
+        for (var i = 0; i < links.length; i++) {
+          var name = cleanPerson(links[i].textContent);
+          if (name && authors.indexOf(name) === -1) authors.push(name);
+        }
+      } else {
+        authors = namesIn(authorRoot.textContent);
+      }
+    }
+    var pubInfo = textAt(document, [".top-tip"]);
+    var publication = clean(pubInfo.split(/[.。]/)[0]);
+    var meta = {
+      id: uniqueId("cnki", location.href),
+      branch: "web",
+      url: location.href,
+      pdfUrl: hrefAt(document, [
+        ".btn-dlpdf a[href]",
+        "#pdfDown[href]",
+        'a[href*="/download/"][href*="filename="]',
+      ]),
+      doi: labeledValue(["DOI"]) || doiFromUrl(location.href),
+      title: title,
+      authors: authors,
+      publication: publication,
+      // Online-first articles print the publication date outside `.top-tip`.
+      year: yearFrom(pubInfo) || yearFrom(textAt(document, [".head-time"])),
+      abstract: textAt(document, [".abstract-text", ".abstract"]),
+    };
+    return { heading: heading, meta: meta };
+  };
+
+  var cnki = function () {
+    var article = cnkiArticle();
+    if (article) {
+      addButton(article.heading, article.meta);
+      return;
+    }
+    var rows = document.querySelectorAll(".result-table-list > tbody > tr");
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var link =
+        row.querySelector(".name a[href]") ||
+        row.querySelector('a[href*="dbcode="][href*="filename="]');
+      if (!link) continue;
+      var title = stripTitlePrefix(
+        clean((row.querySelector(".name") || link).textContent),
+      );
+      if (title.length < 4 || title.length > 400) continue;
+      var rowText = clean(row.textContent);
+      var authors = namesFrom(row, [".author a"]);
+      if (!authors.length) authors = namesFrom(row, [".author"]);
+      addButton(link, {
+        id: uniqueId("cnki", absolute(link.getAttribute("href")) || title),
+        branch: "web",
+        url: absolute(link.getAttribute("href")),
+        pdfUrl: hrefAt(row, ['a[href$=".pdf"]']),
+        doi: doiFrom(rowText),
+        title: title,
+        authors: authors,
+        publication: textAt(row, [".source"]),
+        year: yearFrom(textAt(row, [".date"]) || rowText),
+        abstract: "",
+      });
+    }
+    if (!rows.length) generic();
+  };
+
+  var wanfangArticle = function () {
+    var titleNode = document.querySelector(".detailTitleCN");
+    if (!titleNode) return null;
+    var clone = titleNode.cloneNode(true);
+    var miner = clone.querySelector(".miner");
+    if (miner) miner.remove();
+    var title = clean(clone.textContent);
+    if (!title || title.length < 3) return null;
+    var pubInfo = textAt(document, [".publishData > .item + *", ".publishData"]);
+    return {
+      heading: titleNode,
+      meta: {
+        id: uniqueId("wanfang", location.href),
+        branch: "web",
+        url: location.href,
+        pdfUrl: hrefAt(document, ['a[href*="oss.wanfangdata.com.cn"]']),
+        doi: clean(textAt(document, [".doiStyle a", ".doiStyle"])) ||
+          labeledValue(["DOI"]) ||
+          doiFromUrl(location.href),
+        title: title,
+        authors: namesFrom(document, [
+          ".author.detailTitle .itemUrl a",
+          ".author .itemUrl a",
+          ".author.detailTitle a",
+        ]),
+        publication: clean(textAt(document, [".periodicalName"]).replace(/\(([^)]+)\)$/, "（$1）")),
+        year: yearFrom(pubInfo),
+        abstract: textAt(document, [".summary > .item + *", ".abstract > .itemUrl", ".abstract"]),
+      },
+    };
+  };
+
+  var wanfang = function () {
+    var article = wanfangArticle();
+    if (article) {
+      addButton(article.heading, article.meta);
+      return;
+    }
+    var rows = document.querySelectorAll("div.normal-list");
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var titleNode = row.querySelector(".title");
+      var hidden = textAt(row, ["span.title-id-hidden"]);
+      if (!titleNode || !hidden) continue;
+      var parts = hidden.split("_");
+      var type = parts[0] || "periodical";
+      var id = parts[1] || "";
+      if (!id) continue;
+      var url = "https://d.wanfangdata.com.cn/" + type + "/" + id;
+      var title = stripTitlePrefix(clean(titleNode.textContent));
+      if (title.length < 4) continue;
+      addButton(titleNode, {
+        id: uniqueId("wanfang", url),
+        branch: "web",
+        url: url,
+        pdfUrl: "",
+        doi: doiFrom(clean(row.textContent)),
+        title: title,
+        authors: namesFrom(row, [".author a", ".author"]),
+        publication: textAt(row, [".source"]),
+        year: yearFrom(clean(row.textContent)),
+        abstract: "",
+      });
+    }
+    var items = document.querySelectorAll("wf-article-list > wf-article-item");
+    for (var j = 0; j < items.length; j++) {
+      var item = items[j];
+      var input = item.querySelector("input[value]");
+      var docuid = item.querySelector("input[docuid]");
+      if (!input || !docuid) continue;
+      var itemTitle = clean(input.getAttribute("value"));
+      if (itemTitle.length < 4) continue;
+      addButton(input, {
+        id: uniqueId("wanfang", docuid.getAttribute("docuid")),
+        branch: "web",
+        url:
+          "https://d.wanfangdata.com.cn/periodical/" +
+          encodeURIComponent(docuid.getAttribute("docuid")),
+        pdfUrl: "",
+        doi: "",
+        title: itemTitle,
+        authors: [],
+        publication: "",
+        year: "",
+        abstract: "",
+      });
+    }
+    if (!rows.length && !items.length) generic();
+  };
+
+  var vip = function () {
+    var titleNode =
+      document.querySelector(".titleName") ||
+      document.querySelector(".article-title") ||
+      document.querySelector("h1");
+    var isArticle = /\/doc\/[a-z]+\/\d+/i.test(location.pathname);
+    if (titleNode && (isArticle || document.querySelector(".titleDescription"))) {
+      var title = stripTitlePrefix(clean(titleNode.textContent));
+      if (title.length >= 3) {
+        addButton(titleNode, {
+          id: uniqueId("vip", location.href),
+          branch: "web",
+          url: location.href,
+          pdfUrl: hrefAt(document, ['a[href$=".pdf"]', 'a[href*="/pdf"]']),
+          doi: labeledValue(["DOI"]) || doiFromUrl(location.href),
+          title: title,
+          authors: namesFrom(document, [
+            ".author a",
+            ".writer a",
+            ".author-list a",
+            '[class*="author"] a',
+          ]),
+          publication: textAt(document, [
+            ".journal-name",
+            ".periodical-name",
+            ".source",
+          ]),
+          year: yearFrom(location.pathname) || yearFrom(textAt(document, [".titleDescription"])),
+          abstract: textAt(document, [
+            ".article-abstract",
+            ".abstract",
+            ".summary",
+            '[class*="abstract"]',
+          ]),
+        });
+        return;
+      }
+    }
+    var links = document.querySelectorAll(
+      '.searchTitle a.title, .periodical-detail .cell > a[href*="/doc/"]',
+    );
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var titleText = stripTitlePrefix(clean(link.textContent));
+      if (titleText.length < 4) continue;
+      var card =
+        link.closest("li, .search-item, .result-item, .periodical-detail .cell") ||
+        link.parentElement;
+      addButton(link, {
+        id: uniqueId("vip", absolute(link.getAttribute("href")) || titleText),
+        branch: "web",
+        url: absolute(link.getAttribute("href")),
+        pdfUrl: "",
+        doi: doiFrom(clean(card ? card.textContent : "")),
+        title: titleText,
+        authors: namesFrom(card || document, [".author a", ".author"]),
+        publication: textAt(card || document, [".source", ".journal-name"]),
+        year: yearFrom(clean(card ? card.textContent : "")),
+        abstract: "",
+      });
+    }
+    if (!links.length) generic();
+  };
+
+  var sinomed = function () {
+    var titleNode =
+      document.querySelector(".detailTitle") ||
+      document.querySelector(".article-title") ||
+      document.querySelector(".titleName") ||
+      document.querySelector("h1");
+    var isArticle = /\/detail\.do|\/detail\//i.test(location.pathname + location.search);
+    if (titleNode && isArticle) {
+      var title = stripTitlePrefix(clean(titleNode.textContent));
+      if (title.length >= 3) {
+        addButton(titleNode, {
+          id: uniqueId("sinomed", location.href),
+          branch: "web",
+          url: location.href,
+          pdfUrl: hrefAt(document, ['a[href$=".pdf"]', 'a[href*="/pdf"]']),
+          doi: labeledValue(["DOI"]) || doiFromUrl(location.href),
+          title: title,
+          authors: namesFrom(document, [
+            ".author a",
+            ".authors a",
+            ".authorList a",
+            '[class*="author"] a',
+          ]),
+          publication: clean(
+            textAt(document, [
+              ".journal",
+              ".source",
+              ".periodical",
+              '[class*="source"]',
+            ]),
+          ).replace(/\b(?:19|20)\d{2}\b.*$/, "").trim(),
+          year: yearFrom(textAt(document, [".source", ".journal"])) || yearFrom(location.href),
+          abstract: textAt(document, [
+            ".abstract",
+            ".summary",
+            '[class*="abstract"]',
+          ]),
+        });
+        return;
+      }
+    }
+    var links = document.querySelectorAll(
+      'a[href*="detail.do"], a[href*="/detail/"]',
+    );
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var titleText = stripTitlePrefix(clean(link.textContent));
+      if (titleText.length < 4 || titleText.length > 400) continue;
+      addButton(link, {
+        id: uniqueId("sinomed", absolute(link.getAttribute("href")) || titleText),
+        branch: "web",
+        url: absolute(link.getAttribute("href")),
+        pdfUrl: "",
+        doi: doiFrom(clean(link.parentElement ? link.parentElement.textContent : "")),
+        title: titleText,
+        authors: [],
+        publication: "",
+        year: yearFrom(clean(link.parentElement ? link.parentElement.textContent : "")),
+        abstract: "",
+      });
+    }
+    if (!links.length) generic();
   };
 
   var arxiv = function () {
@@ -612,6 +1003,10 @@
     if (site === "scholar") scholar();
     else if (site === "scopus") scopus();
     else if (site === "cvf") cvf();
+    else if (site === "cnki") cnki();
+    else if (site === "wanfang") wanfang();
+    else if (site === "vip") vip();
+    else if (site === "sinomed") sinomed();
     else if (site === "arxiv") arxiv();
     else if (site === "generic") generic();
   };

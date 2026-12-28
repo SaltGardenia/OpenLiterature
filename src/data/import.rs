@@ -182,19 +182,25 @@ pub fn import_web_page(root: &Path, request: &WebImportRequest) -> Result<PageIm
     // A resolver API knows the paper's own title; the page may only expose the
     // site name (OpenReview forum pages do not carry citation tags).
     let prefer_title = fetched.is_some();
-    if fetched.is_none() && !paper.doi.is_empty() {
-        fetched = fetch_crossref(&agent, &paper.doi).ok();
-        prefer_authors = fetched.is_some();
-    }
-    if fetched.is_none() && is_http_url(&paper.url) && !looks_like_pdf(&paper.url) {
-        fetched = fetch_text(&agent, &paper.url)
-            .ok()
-            .and_then(|html| parse_web_metadata(&html, &paper.url));
-        prefer_authors = false;
-    }
-    if fetched.is_none() && paper.title.trim().len() >= 12 {
-        fetched = fetch_crossref_search(&agent, &paper.title).ok();
-        prefer_authors = fetched.is_some();
+    // Chinese databases gate server-side requests, so their rows import from
+    // the metadata the embedded page already collected. Refetching the URL can
+    // return a login/CAPTCHA page and a Crossref title search may match a
+    // different article.
+    if resolver != OnlineResolver::Page {
+        if fetched.is_none() && !paper.doi.is_empty() {
+            fetched = fetch_crossref(&agent, &paper.doi).ok();
+            prefer_authors = fetched.is_some();
+        }
+        if fetched.is_none() && is_http_url(&paper.url) && !looks_like_pdf(&paper.url) {
+            fetched = fetch_text(&agent, &paper.url)
+                .ok()
+                .and_then(|html| parse_web_metadata(&html, &paper.url));
+            prefer_authors = false;
+        }
+        if fetched.is_none() && paper.title.trim().len() >= 12 {
+            fetched = fetch_crossref_search(&agent, &paper.title).ok();
+            prefer_authors = fetched.is_some();
+        }
     }
     if let Some(fetched) = fetched {
         if prefer_title && !fetched.title.trim().is_empty() {
@@ -1554,7 +1560,7 @@ fn fetch_by_resolver(
         OnlineResolver::SemanticScholar => fetch_semantic_scholar(agent, paper).ok(),
         OnlineResolver::OpenAlex => fetch_openalex(agent, paper).ok(),
         OnlineResolver::Inspire => fetch_inspire(agent, paper).ok(),
-        OnlineResolver::Doi | OnlineResolver::Generic => None,
+        OnlineResolver::Doi | OnlineResolver::Generic | OnlineResolver::Page => None,
     }
 }
 
