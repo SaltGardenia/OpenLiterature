@@ -31,10 +31,11 @@ pub enum OnlineField {
     Chemistry,
     SocialScience,
     Multidisciplinary,
+    Chinese,
 }
 
 impl OnlineField {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ComputerScience,
         Self::Engineering,
         Self::Biomedicine,
@@ -42,6 +43,7 @@ impl OnlineField {
         Self::Chemistry,
         Self::SocialScience,
         Self::Multidisciplinary,
+        Self::Chinese,
     ];
 
     pub fn label(self) -> &'static str {
@@ -54,6 +56,7 @@ impl OnlineField {
                 Self::Chemistry => "化学",
                 Self::SocialScience => "社会科学与经济",
                 Self::Multidisciplinary => "综合与开放获取",
+                Self::Chinese => "中文文献",
             },
             match self {
                 Self::ComputerScience => "Computer science & AI",
@@ -63,6 +66,7 @@ impl OnlineField {
                 Self::Chemistry => "Chemistry",
                 Self::SocialScience => "Social science & economics",
                 Self::Multidisciplinary => "Multidisciplinary & open access",
+                Self::Chinese => "Chinese databases",
             }
         )
     }
@@ -76,6 +80,7 @@ impl OnlineField {
             Self::Chemistry => "database",
             Self::SocialScience => "library",
             Self::Multidisciplinary => "book-open",
+            Self::Chinese => "database",
         }
     }
 }
@@ -98,6 +103,9 @@ pub enum OnlineResolver {
     Inspire,
     /// The page URL embeds a DOI (publishers and DOI-native repositories).
     Doi,
+    /// The embedded page already carries the metadata; do not refetch the URL
+    /// or search Crossref (Chinese databases often gate server-side requests).
+    Page,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,7 +144,7 @@ impl std::hash::Hash for OnlineSource {
     }
 }
 
-pub static SOURCES: [OnlineSource; 29] = [
+pub static SOURCES: [OnlineSource; 33] = [
     OnlineSource {
         id: "arxiv",
         name: "arXiv",
@@ -496,6 +504,58 @@ pub static SOURCES: [OnlineSource; 29] = [
         resolver: OnlineResolver::Generic,
         default_enabled: false,
     },
+    OnlineSource {
+        id: "cnki",
+        name: "CNKI 中国知网",
+        url: "https://kns.cnki.net/",
+        field: OnlineField::Chinese,
+        description: (
+            "中文期刊、学位论文、会议与报纸全文库",
+            "Chinese journals, theses, conference papers and newspapers",
+        ),
+        icon: "library",
+        resolver: OnlineResolver::Page,
+        default_enabled: false,
+    },
+    OnlineSource {
+        id: "wanfang",
+        name: "Wanfang 万方数据",
+        url: "https://www.wanfangdata.com.cn/",
+        field: OnlineField::Chinese,
+        description: (
+            "中文期刊、学位论文、会议与科技报告",
+            "Chinese journals, theses, conference papers and reports",
+        ),
+        icon: "database",
+        resolver: OnlineResolver::Page,
+        default_enabled: false,
+    },
+    OnlineSource {
+        id: "vip",
+        name: "VIP 维普期刊",
+        url: "https://www.cqvip.com/",
+        field: OnlineField::Chinese,
+        description: (
+            "中文科技期刊与引文数据库",
+            "Chinese science and technology journals and citations",
+        ),
+        icon: "file-text",
+        resolver: OnlineResolver::Page,
+        default_enabled: false,
+    },
+    OnlineSource {
+        id: "sinomed",
+        name: "SinoMed 中国生物医学文献",
+        url: "https://www.sinomed.ac.cn/",
+        field: OnlineField::Chinese,
+        description: (
+            "中国生物医学文献服务系统（CBM）",
+            "Chinese Biomedical Literature Service System (CBM)",
+        ),
+        icon: "eye",
+        resolver: OnlineResolver::Page,
+        default_enabled: false,
+    },
 ];
 
 pub fn source(id: &str) -> Option<&'static OnlineSource> {
@@ -643,9 +703,24 @@ mod tests {
             "ssrn",
             "nber",
             "openalex",
+            "cnki",
+            "wanfang",
+            "vip",
+            "sinomed",
         ] {
             assert!(source(id).is_some(), "missing {id}");
         }
+        for id in ["cnki", "wanfang", "vip", "sinomed"] {
+            let entry = source(id).unwrap();
+            assert_eq!(entry.resolver, OnlineResolver::Page);
+            assert!(!entry.default_enabled, "{id} should be opt-in");
+        }
+        assert!(
+            SOURCES
+                .iter()
+                .any(|source| source.field == OnlineField::Chinese),
+            "Chinese databases section is empty"
+        );
     }
 
     #[test]
