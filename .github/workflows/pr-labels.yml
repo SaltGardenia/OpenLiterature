@@ -16,10 +16,18 @@ name: pr-labels
 # 作为普通字符串交给脚本处理，绝不拼进 ${{ }} 表达式当代码执行。
 #
 # 只在 base 为 dev 时运行：dev 是唯一需要靠 PR 标题推导版本号的分支。
+#
+# 版本 PR 用 paths-ignore 在事件层过滤：它的作者是 github-actions[bot]，GitHub 会
+# 把这类 pull_request 运行停在 action_required 等人工批准，job 级 if 拦不住
+# （run 先被创建，批准前不会求值 job 条件，合并时还会被结算成 failure）。版本 PR
+# 标题由 release-please 生成，本来就不需要标题校验，路径过滤则连 run 都不产生。
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
     branches: [dev]
+    paths-ignore:
+      - version.txt
+      - .release-please-manifest.json
 
 permissions:
   contents: read
@@ -28,9 +36,8 @@ permissions:
 
 jobs:
   title-type-label:
-    # release-please 的版本 PR 由 github-actions[bot] 创建。GitHub 会把这类
-    # pull_request 运行停在 action_required，未及时批准就过期并显示为失败；
-    # 版本 PR 的标题由 release-please 生成，不需要再跑这里的标题校验。
+    # 兜底：版本 PR 若混入非版本文件，paths-ignore 不生效，run 仍会被创建；
+    # 它的标题由 release-please 生成，不需要再走一遍标题校验。
     if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     runs-on: ubuntu-latest
     steps:

@@ -159,12 +159,12 @@ jobs:
         id: release
         uses: googleapis/release-please-action@v5
         with:
-          # 用 GITHUB_TOKEN 创建的 PR 不会触发其他 workflow（GitHub 的递归保护），
-          # 所以版本 PR 上跑不了 CI。配一个 PAT 或 GitHub App token 作为
-          # RELEASE_PLEASE_TOKEN 可绕开；不配也能跑，只是版本 PR 没有状态检查。
-          #
-          # 若 main 配置了 required status checks，则必须配这个 token：
-          # 否则 promote.yml 开的 PR 永远等不到检查，auto-merge 会一直挂着。
+          # 用 GITHUB_TOKEN 创建的 PR，作者是 github-actions[bot]，GitHub 会把它的
+          # pull_request 运行停在 action_required 等人工批准（ci / pr-labels 已用
+          # paths-ignore 在事件层过滤版本 PR，所以它们的 run 不会产生）。
+          # 配 PAT 或 GitHub App token 作为 RELEASE_PLEASE_TOKEN 的理由在 promote：
+          # main 若配置 required status checks，GITHUB_TOKEN 创建的 PR 不会再触发
+          # 其他 workflow，promote.yml 的 auto-merge 会一直等不到检查。
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           target-branch: dev
           config-file: release-please-config.json

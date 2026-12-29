@@ -4,9 +4,20 @@ name: ci
 # merged, which is too late to catch platform-only compile errors. This check
 # compiles the Windows target on every dev PR; macOS and Linux are covered by
 # the local test command and the release matrix.
+#
+# 版本 PR 必须在这里被 paths-ignore 过滤掉，不能只靠 job 级 if：
+# release-please 用 GITHUB_TOKEN 开 PR，作者是 github-actions[bot]，GitHub 会把
+# 这类 pull_request 运行停在 action_required 等人工批准。门禁发生在 run 创建的
+# 时刻，job 条件还轮不到求值；挂起的 run 不会执行也不会消耗额度，却会在 PR 合并
+# 时被结算成 failure，只剩红叉。路径过滤在事件层生效，能满足「连 run 都不产生」。
+# 版本 PR 只改 version.txt 与 .release-please-manifest.json，见 release-please-config.json
+# 的 skip-changelog。
 on:
   pull_request:
     branches: [dev]
+    paths-ignore:
+      - version.txt
+      - .release-please-manifest.json
 
 concurrency:
   group: ci-${{ github.event.pull_request.number }}
@@ -17,9 +28,8 @@ permissions:
 
 jobs:
   windows-build-check:
-    # release-please PRs are authored by github-actions[bot]; GitHub parks
-    # their pull_request runs as action_required until a human approves them.
-    # Their content is version metadata only, so skip the duplicate check.
+    # 兜底：版本 PR 若混入非版本文件，paths-ignore 不生效，run 仍会被创建；
+    # 这里跳过实际构建，避免给纯版本元数据做一次无意义的 Windows 编译。
     if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     runs-on: windows-latest
     timeout-minutes: 30
