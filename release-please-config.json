@@ -3,6 +3,8 @@
   "release-type": "simple",
   "initial-version": "0.1.0",
   "draft-pull-request": true,
+  "draft": true,
+  "force-tag-creation": true,
   "include-v-in-tag": true,
   "include-component-in-tag": false,
 
