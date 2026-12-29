@@ -167,8 +167,9 @@ jobs:
         uses: googleapis/release-please-action@v5
         with:
           # 用 GITHUB_TOKEN 创建的 PR，作者是 github-actions[bot]，GitHub 会把它的
-          # pull_request 运行停在 action_required 等人工批准（ci / pr-labels 已用
-          # paths-ignore 在事件层过滤版本 PR，所以它们的 run 不会产生）。
+          # pull_request 运行停在 action_required 等人工批准（pr-labels 已用
+          # paths-ignore 在事件层过滤版本 PR，所以它的 run 不会产生；代码测试
+          # 由本地 scripts/test.sh 承担，Actions 不再跑）。
           # 配 PAT 或 GitHub App token 作为 RELEASE_PLEASE_TOKEN 的理由在 promote：
           # main 若配置 required status checks，GITHUB_TOKEN 创建的 PR 不会再触发
           # 其他 workflow，promote.yml 的 auto-merge 会一直等不到检查。
