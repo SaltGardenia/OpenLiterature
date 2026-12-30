@@ -2477,7 +2477,9 @@ impl OpenLiterature {
         let selected = filtered
             .first()
             .map(|index| loaded.library.items[*index].id);
-        let search_input = cx.new(|cx| TextInput::new(i18n::search_placeholder(), cx));
+        // The titlebar search field stays unlabeled; the icon and shortcut
+        // keycap already identify it.
+        let search_input = cx.new(|cx| TextInput::new("", cx));
         let palette_input = cx.new(|cx| TextInput::new(i18n::command_placeholder(), cx));
         let onboarding_input = cx.new(|cx| {
             TextInput::with_content(
@@ -7974,7 +7976,7 @@ impl OpenLiterature {
         self.agent
             .update(cx, |agent, cx| agent.refresh_language(window, cx));
         self.search_input.update(cx, |input, cx| {
-            input.set_placeholder(i18n::search_placeholder());
+            input.set_placeholder("");
             cx.notify();
         });
         self.import_input.update(cx, |input, cx| {
@@ -11759,7 +11761,7 @@ impl OpenLiterature {
             let viewport_width = f32::from(window.viewport_size().width);
             // Keep the centered group clear of the search field and the
             // Windows/Linux caption buttons on very narrow windows.
-            let reserve_right = 336.0
+            let reserve_right = 272.0
                 + if cfg!(target_os = "macos") {
                     0.0
                 } else {
@@ -11815,7 +11817,7 @@ impl OpenLiterature {
                 // Linux append minimize/maximize/close after this child, so the
                 // field naturally sits just left of the caption buttons there.
                 div()
-                    .w(px(320.))
+                    .w(px(256.))
                     .h(theme::ui_metric(30.))
                     .mr(px(8.))
                     .on_children_prepainted({
