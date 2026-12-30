@@ -17140,13 +17140,17 @@ impl OpenLiterature {
             .px(px(24.));
         let mut card = div().w_full().max_w(px(720.)).flex().flex_col().gap_4();
 
-        let mut actions = div().flex().flex_wrap().gap_2();
-        actions = actions
+        // The home page doubles as the tab launcher: every page the menus can
+        // open is offered here, including a blank browser tab.
+        let launcher = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
             .child(self.home_action(
-                "home-all-items",
-                "library",
-                tr!("打开全部文献", "Open all items"),
-                tr!("浏览与筛选书库", "Browse and filter the library"),
+                "home-open-library",
+                "table",
+                tr!("总览", "Overview"),
+                tr!("浏览与筛选全部文献", "Browse and filter every item"),
                 cx,
                 |this, _, _, cx| {
                     this.filter = ViewFilter::All;
@@ -17155,29 +17159,186 @@ impl OpenLiterature {
                 },
             ))
             .child(self.home_action(
-                "home-new-item",
-                "plus",
-                tr!("新建条目", "New entry"),
-                tr!("创建独立条目文件夹", "Create an item folder"),
+                "home-open-agent",
+                "sparkles",
+                "Agent",
+                tr!("检索、写笔记与自动化", "Search, notes and automations"),
                 cx,
-                |this, _, window, cx| this.open_new_item(window, cx),
+                |this, _, _, cx| this.open_agent_tab(cx),
             ))
             .child(self.home_action(
-                "home-new-folder",
-                "folder-plus",
-                tr!("新建文件夹", "New folder"),
-                tr!("在当前目录下创建", "Create in the selected folder"),
+                "home-open-browser",
+                "globe",
+                tr!("浏览器", "Browser"),
+                tr!("空白浏览器标签页", "A blank browser tab"),
                 cx,
-                |this, _, window, cx| this.open_fs_dialog(window, cx),
+                |this, _, window, cx| {
+                    this.open_browser_tab(None, window, cx);
+                },
             ))
             .child(self.home_action(
-                "home-open-folder",
-                "folder-open",
-                tr!("打开数据文件夹", "Open data folder"),
-                tr!("在文件资源管理器中查看", "Show in File Explorer"),
+                "home-open-bookmarks",
+                "star",
+                tr!("书签管理器", "Bookmarks"),
+                tr!("管理收藏的网页", "Manage saved web pages"),
                 cx,
-                |this, _, _, cx| this.open_data_folder(cx),
+                |this, _, _, cx| this.open_bookmark_manager_tab(cx),
             ));
+
+        let mut views = div().flex().flex_wrap().gap_2();
+        views = views
+            .child(self.home_chip(
+                "home-view-stats",
+                "columns",
+                tr!("文献库统计图", "Library statistics"),
+                cx,
+                |this, _, _, cx| this.open_library_stats_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-view-graph",
+                "network",
+                tr!("双链关系图", "Backlink graph"),
+                cx,
+                |this, _, _, cx| this.open_graph_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-view-citation",
+                "network",
+                tr!("引用关系图", "Citation graph"),
+                cx,
+                |this, _, _, cx| this.open_citation_graph_tab(cx),
+            ));
+
+        let mut tools = div().flex().flex_wrap().gap_2();
+        tools = tools
+            .child(self.home_chip(
+                "home-tool-autodl",
+                "globe",
+                "AutoDL",
+                cx,
+                |this, _, window, cx| {
+                    this.open_browser_url("https://www.autodl.com/login", window, cx);
+                },
+            ))
+            .child(self.home_chip(
+                "home-tool-overleaf",
+                "globe",
+                "Overleaf",
+                cx,
+                |this, _, window, cx| {
+                    this.open_browser_url("https://cn.overleaf.com/login", window, cx);
+                },
+            ))
+            .child(self.home_chip(
+                "home-tool-ccfddl",
+                "globe",
+                "CCFDDL",
+                cx,
+                |this, _, window, cx| {
+                    this.open_web_page_tab(WebPageKind::Ccfddl, window, cx);
+                },
+            ))
+            .child(self.home_chip(
+                "home-tool-bib",
+                "download",
+                tr!("导出 BibTeX", "Export BibTeX"),
+                cx,
+                |this, _, _, cx| this.open_bib_export_tab(cx),
+            ));
+
+        let mut settings = div().flex().flex_wrap().gap_2();
+        settings = settings
+            .child(self.home_chip(
+                "home-set-settings",
+                "settings",
+                tr!("OpenLiterature 设置", "Settings"),
+                cx,
+                |this, _, window, cx| this.open_settings(window, cx),
+            ))
+            .child(self.home_chip(
+                "home-set-templates",
+                "file-plus",
+                tr!("笔记模板", "Note templates"),
+                cx,
+                |this, _, _, cx| this.open_templates_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-set-translate",
+                "globe",
+                tr!("划词翻译", "Selection translation"),
+                cx,
+                |this, _, _, cx| this.open_translate_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-set-fulltranslate",
+                "book-open",
+                tr!("全文翻译", "Full translation"),
+                cx,
+                |this, _, _, cx| this.open_full_translate_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-set-agent",
+                "plug",
+                tr!("Agent 配置", "Agent setup"),
+                cx,
+                |this, _, _, cx| this.open_agent_config_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-set-automations",
+                "clock",
+                tr!("自动化任务", "Automations"),
+                cx,
+                |this, _, window, cx| this.open_automations_tab(window, cx),
+            ))
+            .child(self.home_chip(
+                "home-set-prompts",
+                "sparkles",
+                tr!("提示词", "Prompts"),
+                cx,
+                |this, _, _, cx| this.open_prompts_tab(cx),
+            ))
+            .child(self.home_chip(
+                "home-set-skills",
+                "book-open",
+                tr!("技能", "Skills"),
+                cx,
+                |this, _, _, cx| this.open_agent_tool_page(AgentToolPage::Skills, cx),
+            ))
+            .child(
+                self.home_chip("home-set-mcp", "network", "MCP", cx, |this, _, _, cx| {
+                    this.open_agent_tool_page(AgentToolPage::Mcp, cx)
+                }),
+            )
+            .child(self.home_chip(
+                "home-set-models",
+                "sparkles",
+                tr!("模型", "Models"),
+                cx,
+                |this, _, _, cx| this.open_agent_tool_page(AgentToolPage::Models, cx),
+            ));
+
+        // Every enabled online library is a page of its own in the menus, so
+        // the launcher lists them individually next to the editor.
+        let sources = self.online_sources.borrow().menu_sources();
+        let mut online = div().flex().flex_wrap().gap_2();
+        for source in sources {
+            online = online.child(self.home_chip(
+                ElementId::Name(format!("home-source-{}", source.id).into()),
+                source.icon,
+                source.name,
+                cx,
+                move |this, _, window, cx| {
+                    this.open_web_page_tab(WebPageKind::from_source(source), window, cx);
+                },
+            ));
+        }
+        online = online.child(self.home_chip(
+            "home-sources-edit",
+            "pencil",
+            tr!("编辑在线文献库", "Edit online libraries"),
+            cx,
+            |this, _, _, cx| this.open_online_sources_tab(cx),
+        ));
 
         card = card
             .child(
@@ -17241,7 +17402,22 @@ impl OpenLiterature {
                     .text_color(rgb(theme::colors().faint))
                     .child(self.library_root.display().to_string()),
             )
-            .child(actions);
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(ui::section_label(tr!("打开标签页", "OPEN A TAB")))
+                    .child(launcher)
+                    .child(ui::section_label(tr!("视图", "VIEWS")))
+                    .child(views)
+                    .child(ui::section_label(tr!("在线文献库", "ONLINE LIBRARIES")))
+                    .child(online)
+                    .child(ui::section_label(tr!("工具", "TOOLS")))
+                    .child(tools)
+                    .child(ui::section_label(tr!("设置", "SETTINGS")))
+                    .child(settings),
+            );
 
         if !self.library.items.is_empty() {
             let mut recent = div().flex().flex_col().gap_1();
@@ -17340,6 +17516,42 @@ impl OpenLiterature {
                             .text_color(rgb(theme::colors().muted))
                             .child(detail),
                     ),
+            )
+    }
+
+    /// A compact launcher entry for one openable tab on the home page.
+    fn home_chip(
+        &self,
+        id: impl Into<ElementId>,
+        icon_name: &'static str,
+        title: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .h(px(34.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .bg(rgb(theme::colors().panel))
+            .border_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .hover(|style| {
+                style
+                    .border_color(rgb(theme::colors().accent))
+                    .bg(rgb(theme::colors().hover))
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(on_click))
+            .child(ui::icon(icon_name, 12., theme::colors().muted))
+            .child(
+                div()
+                    .text_size(theme::ui_text(10.5))
+                    .text_color(rgb(theme::colors().text))
+                    .child(title),
             )
     }
 
