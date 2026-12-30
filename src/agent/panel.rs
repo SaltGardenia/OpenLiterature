@@ -9003,8 +9003,6 @@ impl Render for AgentPanel {
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().panel))
-            .border_l_1()
-            .border_color(rgb(theme::colors().border))
             .child(self.header(cx))
             .child(self.transcript(cx))
             .child(self.reference_bar(cx))

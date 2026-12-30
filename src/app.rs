@@ -26,6 +26,14 @@ use gpui_platform::application;
 
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
+// Layered shell geometry: the workspace and Agent cards float above the
+// window backdrop, inset from the edges and separated from each other.
+const SHELL_CARD_GAP: f32 = 12.;
+const SHELL_CARD_TOP: f32 = 10.;
+const SHELL_CARD_SIDE: f32 = 12.;
+const SHELL_CARD_BOTTOM: f32 = 12.;
+const SHELL_CARD_RADIUS: f32 = 14.;
+
 /// Synthetic item id for a PDF opened from outside the library. It never
 /// reaches the database; annotations go to an app-data folder instead.
 const STANDALONE_FILE_ID: i64 = -1;
@@ -10840,10 +10848,53 @@ impl Render for OpenLiterature {
         if self.show_sidebar {
             body = body.child(self.render_sidebar(cx));
         }
-        body = body.child(self.render_workspace(window, cx));
+        // Layered shell: the sidebar and top bar stay on the window backdrop
+        // while the workspace and the Agent panel float above it as two
+        // independent rounded cards.
+        let mut stage = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .gap(px(SHELL_CARD_GAP))
+            .pt(px(SHELL_CARD_TOP))
+            .pr(px(SHELL_CARD_SIDE))
+            .pb(px(SHELL_CARD_BOTTOM))
+            .pl(px(SHELL_CARD_SIDE));
+        stage = stage.child(
+            div()
+                .id("workspace-card")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .rounded(px(SHELL_CARD_RADIUS))
+                .bg(rgb(theme::colors().bg))
+                .border_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .shadow_md()
+                .child(self.render_workspace(window, cx)),
+        );
         if self.show_details {
-            body = body.child(self.agent.clone());
+            stage = stage.child(
+                div()
+                    .id("agent-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(self.agent_width))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .rounded(px(SHELL_CARD_RADIUS))
+                    .bg(rgb(theme::colors().panel))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .shadow_md()
+                    .child(self.agent.clone()),
+            );
         }
+        body = body.child(stage);
         if self.show_sidebar {
             body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
         }
@@ -10855,7 +10906,7 @@ impl Render for OpenLiterature {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::colors().bg))
+            .bg(rgb(theme::canvas()))
             .text_color(rgb(theme::colors().text))
             .font(theme::sans_font())
             .text_size(theme::ui_text(13.))
@@ -11050,9 +11101,7 @@ impl OpenLiterature {
             .h(theme::TOP_BAR_H)
             .flex()
             .items_center()
-            .bg(rgb(theme::colors().panel))
-            .border_b_1()
-            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::canvas()))
             .child(
                 // Reserve the traffic-light / window-edge area without showing
                 // an app icon or wordmark in the titlebar.
@@ -12736,8 +12785,10 @@ impl OpenLiterature {
                 }),
             );
         handle = match panel {
-            ResizePanel::Sidebar => handle.left(px(self.sidebar_width - 4.)),
-            ResizePanel::Agent => handle.right(px(self.agent_width - 4.)),
+            // Centre the grab zone on the floating card's edge inside the
+            // shell gap on either side of the workspace.
+            ResizePanel::Sidebar => handle.left(px(self.sidebar_width + SHELL_CARD_SIDE - 4.)),
+            ResizePanel::Agent => handle.right(px(self.agent_width + SHELL_CARD_SIDE - 4.)),
         };
         handle.into_any_element()
     }
@@ -12788,14 +12839,11 @@ impl OpenLiterature {
         }
 
         let mut header = div()
-            // Keep the divider level with the workspace tab bar's bottom edge.
             .h(theme::TAB_BAR_H)
             .flex()
             .items_center()
             .justify_between()
             .px(px(10.))
-            .border_b_1()
-            .border_color(rgb(theme::colors().border_soft))
             .child(
                 div()
                     .flex()
@@ -12956,9 +13004,6 @@ impl OpenLiterature {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(theme::colors().panel))
-            .border_r_1()
-            .border_color(rgb(theme::colors().border))
             .child(header)
             .child(tree)
             .child(footer)

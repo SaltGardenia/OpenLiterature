@@ -432,6 +432,22 @@ pub fn is_light_mode() -> bool {
     active_theme().light
 }
 
+/// Window backdrop behind the floating workspace and Agent cards.
+///
+/// The shell is layered: the sidebar and top bar sit on this backdrop while
+/// the main workspace and Agent panel are two independent rounded cards above
+/// it. The cards keep the theme's `bg`, so the backdrop takes a darker step of
+/// the same hue and the cards read as elevated surfaces in every theme.
+pub fn canvas() -> u32 {
+    let base = colors().bg;
+    let factor = if is_light_mode() { 0.94 } else { 0.82 };
+    let channel = |shift: u32| {
+        let value = ((base >> shift) & 0xff) as f32 * factor;
+        (value.round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
 /// The opposite appearance, keeping the same theme family where possible.
 pub fn toggle_theme_id() -> &'static str {
     match active_theme().id {
