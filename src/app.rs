@@ -11443,21 +11443,9 @@ impl Render for OpenLiterature {
             .pr(px(SHELL_CARD_SIDE))
             .pb(px(SHELL_CARD_BOTTOM))
             .pl(px(SHELL_CARD_SIDE));
-        stage = stage.child(
-            div()
-                .id("workspace-card")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .rounded(px(SHELL_CARD_RADIUS))
-                .bg(rgb(theme::colors().bg))
-                .border_1()
-                .border_color(rgb(theme::colors().border_soft))
-                .child(self.render_workspace(window, cx))
-                .child(self.render_card_corners()),
-        );
+        // Every pane floats on the backdrop as its own rounded card, so the
+        // stage only arranges them; the cards themselves carry the shell look.
+        stage = stage.child(self.render_workspace(window, cx));
         body = body.child(stage);
         if self.show_sidebar {
             body = body.child(self.render_panel_resize_handle(ResizePanel::Sidebar, cx));
@@ -14424,7 +14412,6 @@ impl OpenLiterature {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .bg(rgb(theme::colors().bg))
             .on_mouse_move(cx.listener(Self::work_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::work_mouse_up))
             .child(self.render_pane_node(&root, window, cx))
@@ -15001,34 +14988,18 @@ impl OpenLiterature {
                 }),
             );
         divider = match axis {
+            // The gap between the floating pane cards doubles as the resize
+            // handle, matching the shell's card spacing.
             SplitAxis::Horizontal => divider
-                .w(px(5.))
+                .w(px(SHELL_CARD_GAP))
                 .h_full()
                 .cursor(gpui::CursorStyle::ResizeLeftRight),
             SplitAxis::Vertical => divider
-                .h(px(5.))
+                .h(px(SHELL_CARD_GAP))
                 .w_full()
                 .cursor(gpui::CursorStyle::ResizeUpDown),
         };
-        divider
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(2.))
-                    .w(px(1.))
-                    .bg(rgb(theme::colors().border_soft))
-                    .when(axis == SplitAxis::Vertical, |line| {
-                        line.top(px(2.))
-                            .bottom_auto()
-                            .left_0()
-                            .right_0()
-                            .w_full()
-                            .h(px(1.))
-                    }),
-            )
-            .into_any_element()
+        divider.into_any_element()
     }
 
     fn split_fraction(&self, split_id: u64) -> Option<f32> {
@@ -15118,7 +15089,11 @@ impl OpenLiterature {
             .min_w(px(0.))
             .min_h(px(0.))
             .h_full()
+            .overflow_hidden()
+            .rounded(px(SHELL_CARD_RADIUS))
             .bg(rgb(theme::colors().bg))
+            .border_1()
+            .border_color(rgb(theme::colors().border_soft))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -15134,7 +15109,8 @@ impl OpenLiterature {
                     .flex_1()
                     .min_h(px(0.))
                     .child(self.render_tab_content(active, window, cx)),
-            );
+            )
+            .child(self.render_card_corners());
         if let Some(drag) = &self.tab_drag
             && drag.started
             && let Some(drop) = drag.drop
@@ -15164,7 +15140,7 @@ impl OpenLiterature {
             if let Some(overlay) = preview {
                 body = body.child(
                     overlay
-                        .rounded(px(theme::RADIUS_CONTROL))
+                        .rounded(px(SHELL_CARD_RADIUS))
                         .bg(rgba((theme::colors().accent << 8) | 0x1e))
                         .border_1()
                         .border_color(rgb(theme::colors().accent))
