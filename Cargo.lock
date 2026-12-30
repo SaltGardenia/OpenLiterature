@@ -4551,6 +4551,7 @@ dependencies = [
  "gpui_platform",
  "hayro",
  "hmac",
+ "image 0.25.10",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
