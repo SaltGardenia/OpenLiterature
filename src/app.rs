@@ -17735,6 +17735,10 @@ impl OpenLiterature {
                 rows = rows.child(
                     div()
                         .id(ElementId::named_usize("search-result", index))
+                        // The list scrolls, so rows must keep their two-line
+                        // content height instead of shrinking to `min_h` and
+                        // clipping the preview line.
+                        .flex_shrink_0()
                         .min_h(px(44.))
                         .px(px(8.))
                         .py(px(5.))
@@ -17778,6 +17782,7 @@ impl OpenLiterature {
                                         .min_w(px(0.))
                                         .truncate()
                                         .text_size(theme::ui_text(11.))
+                                        .line_height(theme::ui_text(14.))
                                         .text_color(rgb(if selected {
                                             theme::colors().text_strong
                                         } else {
@@ -17792,6 +17797,7 @@ impl OpenLiterature {
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(13.))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(secondary),
                         ),
