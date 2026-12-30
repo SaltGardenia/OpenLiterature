@@ -3835,22 +3835,6 @@ impl AgentPanel {
                     }))
                     .child(ui::icon("plus", 12., theme::colors().muted)),
             )
-            .child(
-                div()
-                    .id("close-agent-panel")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("折叠右侧边栏", "Collapse right sidebar")))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(AgentEvent::CloseSidebar);
-                    }))
-                    .child(ui::icon("chevron-right", 11., theme::colors().muted)),
-            )
     }
 
     fn empty_state(&mut self, cx: &mut Context<Self>) -> Div {
@@ -8997,14 +8981,11 @@ impl Render for AgentPanel {
         let menu_open = self.model_menu;
         let mut panel = div()
             .relative()
-            .w(px(self.width))
+            .w_full()
             .h_full()
-            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().panel))
-            .border_l_1()
-            .border_color(rgb(theme::colors().border))
             .child(self.header(cx))
             .child(self.transcript(cx))
             .child(self.reference_bar(cx))

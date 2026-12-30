@@ -19,6 +19,7 @@ gpui-component = "1.1.0"
 # backend falls back to `NoopTextSystem` and renders no text at all.
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 hmac = "0.13"
+image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
 regex = "1"
 roxmltree = "0.21"

@@ -432,6 +432,86 @@ pub fn is_light_mode() -> bool {
     active_theme().light
 }
 
+// Unified corner radii. Nested surfaces follow `outer = inner + gap`, so a tab
+// inset six pixels into the work card reads as one continuous silhouette.
+/// The floating work-area card.
+pub const RADIUS_CARD: f32 = 16.;
+/// Menus, popovers and dialogs.
+pub const RADIUS_POPUP: f32 = 12.;
+/// Tabs and menu pills.
+pub const RADIUS_TAB: f32 = 10.;
+/// Inputs, menu buttons and compact controls.
+pub const RADIUS_CONTROL: f32 = 8.;
+/// Badges and small chips.
+pub const RADIUS_CHIP: f32 = 6.;
+
+fn mix_channel(a: u32, b: u32, t: f32) -> u32 {
+    (a as f32 + (b as f32 - a as f32) * t).round() as u32
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    (mix_channel((a >> 16) & 0xff, (b >> 16) & 0xff, t) << 16)
+        | (mix_channel((a >> 8) & 0xff, (b >> 8) & 0xff, t) << 8)
+        | mix_channel(a & 0xff, b & 0xff, t)
+}
+
+/// Window backdrop behind the floating work cards.
+///
+/// The shell is layered: the sidebar and top bar sit on this backdrop while the
+/// work area floats above it as rounded cards. Light themes use a flat white
+/// shell so the cards, which keep the theme's slightly cooler white, stay
+/// distinguishable from it; dark themes take a darker step of the theme hue so
+/// the cards read as elevated surfaces.
+pub fn canvas() -> u32 {
+    if is_light_mode() {
+        return 0xffffff;
+    }
+    let base = colors().bg;
+    let channel = |shift: u32| {
+        let value = ((base >> shift) & 0xff) as f32 * 0.82;
+        (value.round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+/// Ambient field blobs for dark themes: warm apricot, soft green, pink and
+/// blue-grey, blended into the backdrop as a diffuse gradient (no visible
+/// banding or edges). Light themes use the flat white shell instead.
+fn backdrop_blobs() -> [((f32, f32), f32, u32); 5] {
+    [
+        // Warm apricot, upper left above and beside the card.
+        ((0.14, 0.02), 0.42, 0xf08c46),
+        // Soft green, middle of the left column.
+        ((0.06, 0.58), 0.45, 0x5da853),
+        // Pink, lower left corner.
+        ((0.18, 0.98), 0.40, 0xf2789b),
+        // Blue-grey, lower right corner.
+        ((0.94, 0.86), 0.45, 0x8ca8cd),
+        // A faint pink wash keeps the top strip from reading as plain white.
+        ((0.78, 0.02), 0.34, 0xf2789b),
+    ]
+}
+
+/// Backdrop color at a normalized point of the window (0..1). Used both for
+/// the ambient backdrop image and for the card corner patches, so the two
+/// always agree. Light themes are a flat white; dark themes carry the ambient
+/// pastel field.
+pub fn backdrop_sample(x: f32, y: f32) -> u32 {
+    if is_light_mode() {
+        return 0xffffff;
+    }
+    let mut color = canvas();
+    for ((bx, by), radius, hue) in backdrop_blobs() {
+        let dx = x - bx;
+        let dy = y - by;
+        let distance = (dx * dx + dy * dy).sqrt();
+        // Smooth radial falloff, strongest at the blob centre.
+        let falloff = (1.0 - (distance / radius).clamp(0.0, 1.0)).powf(1.7);
+        color = mix_rgb(color, hue, falloff * 0.26);
+    }
+    color
+}
+
 /// The opposite appearance, keeping the same theme family where possible.
 pub fn toggle_theme_id() -> &'static str {
     match active_theme().id {
