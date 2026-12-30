@@ -455,27 +455,28 @@ fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
         | mix_channel(a & 0xff, b & 0xff, t)
 }
 
-/// Window backdrop behind the floating work card.
+/// Window backdrop behind the floating work cards.
 ///
 /// The shell is layered: the sidebar and top bar sit on this backdrop while the
-/// work area floats above it as one rounded card. The backdrop keeps the
-/// theme's hue but takes a darker step so the card reads as elevated in every
-/// theme; the corners of the card sample this color so its rounded edge never
-/// shows a square residue.
+/// work area floats above it as rounded cards. Light themes use a flat white
+/// shell so the cards, which keep the theme's slightly cooler white, stay
+/// distinguishable from it; dark themes take a darker step of the theme hue so
+/// the cards read as elevated surfaces.
 pub fn canvas() -> u32 {
+    if is_light_mode() {
+        return 0xffffff;
+    }
     let base = colors().bg;
-    let factor = if is_light_mode() { 0.94 } else { 0.82 };
     let channel = |shift: u32| {
-        let value = ((base >> shift) & 0xff) as f32 * factor;
+        let value = ((base >> shift) & 0xff) as f32 * 0.82;
         (value.round() as u32) << shift
     };
     channel(16) | channel(8) | channel(0)
 }
 
-/// Ambient field blobs: warm apricot, soft green, pink and blue-grey, blended
-/// into the backdrop as a diffuse gradient (no visible banding or edges). The
-/// blobs sit along the exposed backdrop strip (sidebar and window margins) so
-/// the shell actually shows the palette instead of hiding it under the card.
+/// Ambient field blobs for dark themes: warm apricot, soft green, pink and
+/// blue-grey, blended into the backdrop as a diffuse gradient (no visible
+/// banding or edges). Light themes use the flat white shell instead.
 fn backdrop_blobs() -> [((f32, f32), f32, u32); 5] {
     [
         // Warm apricot, upper left above and beside the card.
@@ -492,25 +493,21 @@ fn backdrop_blobs() -> [((f32, f32), f32, u32); 5] {
 }
 
 /// Backdrop color at a normalized point of the window (0..1). Used both for
-/// the ambient gradient image and for the card's corner patches, so the two
-/// always agree.
+/// the ambient backdrop image and for the card corner patches, so the two
+/// always agree. Light themes are a flat white; dark themes carry the ambient
+/// pastel field.
 pub fn backdrop_sample(x: f32, y: f32) -> u32 {
-    let light = is_light_mode();
-    let mut color = if light {
-        // Light themes: a near-white field so the pastels stay airy.
-        mix_rgb(canvas(), 0xffffff, 0.45)
-    } else {
-        // Dark themes: the pastels only tint the dark field.
-        canvas()
-    };
+    if is_light_mode() {
+        return 0xffffff;
+    }
+    let mut color = canvas();
     for ((bx, by), radius, hue) in backdrop_blobs() {
         let dx = x - bx;
         let dy = y - by;
         let distance = (dx * dx + dy * dy).sqrt();
         // Smooth radial falloff, strongest at the blob centre.
         let falloff = (1.0 - (distance / radius).clamp(0.0, 1.0)).powf(1.7);
-        let strength = if light { 0.55 } else { 0.26 };
-        color = mix_rgb(color, hue, falloff * strength);
+        color = mix_rgb(color, hue, falloff * 0.26);
     }
     color
 }

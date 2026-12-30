@@ -1976,6 +1976,8 @@ struct OpenLiterature {
     split_bounds: Rc<RefCell<HashMap<u64, f32>>>,
     /// Measured spans of the top-bar menu buttons, keyed by menu index.
     menu_spans: Rc<RefCell<HashMap<usize, (f32, f32)>>>,
+    /// Total width of the menu button group, so the bar can center it.
+    menu_width: Rc<Cell<f32>>,
     /// Top-bar menu hover pill: hovered menu index and its measured span.
     menu_hover: Rc<Cell<Option<(usize, f32, f32)>>>,
     /// Previous pill span, so the indicator animates from where it was.
@@ -2815,6 +2817,7 @@ impl OpenLiterature {
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             menu_spans: Rc::new(RefCell::new(HashMap::new())),
+            menu_width: Rc::new(Cell::new(0.0)),
             menu_hover: Rc::new(Cell::new(None)),
             menu_pill: Rc::new(Cell::new((0.0, 0.0))),
             backdrop_cache: None,
@@ -11649,68 +11652,6 @@ impl OpenLiterature {
             ))
     }
 
-    /// Centered pills for every pane's active tab, matching the titlebar pill
-    /// in the reference UI. The focused pane's pill is highlighted.
-    fn render_top_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .min_w(px(0.))
-            .overflow_hidden();
-        for pane in &self.panes {
-            let Some(active) = pane.active else {
-                continue;
-            };
-            let Some(tab) = self.tabs.iter().find(|tab| tab.id == active) else {
-                continue;
-            };
-            let focused = pane.id == self.active_pane;
-            let pane_id = pane.id;
-            let tab_id = tab.id;
-            row = row.child(
-                div()
-                    .id(ElementId::Name(format!("top-tab-{tab_id}").into()))
-                    .h(px(23.))
-                    .px(px(9.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w(px(0.))
-                    .max_w(px(220.))
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .when(focused, |pill| {
-                        pill.bg(rgb(theme::colors().elevated))
-                            .border_1()
-                            .border_color(rgb(theme::colors().border_soft))
-                            .shadow_xs()
-                    })
-                    .cursor_pointer()
-                    .text_size(theme::ui_text(10.))
-                    .text_color(rgb(if focused {
-                        theme::colors().text_strong
-                    } else {
-                        theme::colors().muted
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.focus_pane(pane_id);
-                        this.activate_tab(tab_id);
-                        cx.notify();
-                    }))
-                    .child(ui::icon(self.tab_icon(tab), 10., theme::colors().muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(self.tab_title(tab)),
-                    ),
-            );
-        }
-        row.into_any_element()
-    }
-
     fn render_top_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let search_focused = self
             .search_input
@@ -11729,12 +11670,24 @@ impl OpenLiterature {
         let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
         let overview_active = page_is(&PageKind::Library);
         let mut menu_bar = div()
-            .id("menu-bar")
-            .relative()
             .flex()
             .items_center()
             .gap_1()
-            .mr(px(6.))
+            .on_children_prepainted({
+                let cell = self.menu_width.clone();
+                move |bounds, window, cx| {
+                    if let (Some(first), Some(last)) = (bounds.first(), bounds.last()) {
+                        let width = f32::from(last.right() - first.left());
+                        // Repaint once so the bar can center the measured group.
+                        if width > 0.0 && (cell.get() - width).abs() > 0.5 {
+                            cell.set(width);
+                            cx.notify(window.current_view());
+                        }
+                    }
+                }
+            })
+            .id("menu-bar")
+            .relative()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 // The moving pill only lives while the pointer stays on the bar.
                 if !*hovered && this.menu_hover.get().is_some() {
@@ -11801,6 +11754,22 @@ impl OpenLiterature {
                 .into_any_element(),
             );
         }
+        let menu_width = self.menu_width.get();
+        let menu_left = if menu_width > 0.0 {
+            let viewport_width = f32::from(window.viewport_size().width);
+            // Keep the centered group clear of the search field and the
+            // Windows/Linux caption buttons on very narrow windows.
+            let reserve_right = 336.0
+                + if cfg!(target_os = "macos") {
+                    0.0
+                } else {
+                    140.0
+                };
+            let max_left = (viewport_width - menu_width - reserve_right).max(0.0);
+            ((viewport_width - menu_width) / 2.).clamp(0.0, max_left)
+        } else {
+            0.
+        };
         let top_bar = top_bar
             .child(
                 // Reserve the traffic-light / window-edge area without showing
@@ -11813,26 +11782,33 @@ impl OpenLiterature {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(self.sidebar_toggle_button(cx))
-            .child(menu_bar)
-            // The active tab of every pane stays centered in the free middle
-            // stretch of the bar, next to the menus instead of under them.
             .child(
                 div()
-                    .id("titlebar-center")
+                    .id("titlebar-drag")
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
                     .window_control_area(WindowControlArea::Drag)
                     // macOS fills the screen on a titlebar double-click
                     // instead of entering the green button's fullscreen space.
                     .when(cfg!(target_os = "macos"), |this| {
                         this.on_double_click(|_, window, _| window.zoom_window())
-                    })
-                    .child(self.render_top_tabs(cx)),
+                    }),
+            )
+            // The menu buttons themselves are centered in the titlebar. The
+            // layer is as wide as the button group, so it never covers the
+            // sidebar toggle or the search field.
+            .child(
+                div()
+                    .id("titlebar-menus")
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(px(menu_left))
+                    .flex()
+                    .items_center()
+                    .when(menu_width > 0.0, |layer| layer.w(px(menu_width)))
+                    .child(menu_bar),
             )
             .child(
                 // Pin the search field to the right edge on macOS. Windows and
@@ -15207,7 +15183,12 @@ impl OpenLiterature {
                             .border_color(rgb(theme::colors().border_soft))
                             .shadow_xs()
                     })
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    // The tab strip sits on `panel_alt`, which is very close to
+                    // the plain hover tone; the darker `active` step keeps the
+                    // hovered tab visibly distinct from the strip behind it.
+                    .when(!is_active, |tab| {
+                        tab.hover(|style| style.bg(rgb(theme::colors().active)))
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -15351,7 +15332,9 @@ impl OpenLiterature {
                     .rounded(px(theme::RADIUS_CONTROL))
                     .cursor_pointer()
                     .tooltip(ui::tooltip(tr!("新建标签页", "New tab")))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    // Match the tab hover step so the affordance stays visible
+                    // against the strip's own tone.
+                    .hover(|style| style.bg(rgb(theme::colors().active)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = this.next_tab_id;
                         this.next_tab_id += 1;
@@ -24566,7 +24549,9 @@ impl gpui::Element for MenuHoverPill {
         window.paint_quad(gpui::quad(
             bounds,
             gpui::Corners::all(px(theme::RADIUS_CONTROL)),
-            rgb(theme::colors().elevated),
+            // The bar itself is white in light themes, so the indicator uses
+            // the soft hover tone instead of `elevated` to stay visible.
+            rgb(theme::colors().hover),
             gpui::Edges::<Pixels>::default(),
             gpui::transparent_black(),
             gpui::BorderStyle::default(),
