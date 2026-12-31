@@ -742,6 +742,39 @@ impl PaperWorkspace {
         cx.notify();
     }
 
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
+    }
+
+    /// Replace the in-memory document with the file on disk. Used after an
+    /// Overleaf sync pulled changes; open editors would otherwise keep the
+    /// pre-sync source and overwrite those edits on the next save.
+    pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(disk) = fs::read_to_string(&self.tex_path) else {
+            return;
+        };
+        if disk == self.source && disk == self.disk_source {
+            return;
+        }
+        self.save_generation = self.save_generation.wrapping_add(1);
+        self.source = disk.clone();
+        self.disk_source = disk.clone();
+        self.baseline_source = disk.clone();
+        self.baseline_blocks = tex::parse_blocks(&self.baseline_source);
+        self.dirty = false;
+        self.save_error = None;
+        self.merge_session = None;
+        self.editing_block = None;
+        self.block_editor = None;
+        self.document_title =
+            papers::document_title(&self.source).unwrap_or_else(|| self.document_title.clone());
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(disk, window, cx));
+        self.rebuild_rich(cx);
+        self.compile(cx);
+        cx.notify();
+    }
+
     fn load_pdf(&mut self, cx: &mut Context<Self>) {
         let Some(pdf_path) = self.pdf_path.clone() else {
             self.page = None;
