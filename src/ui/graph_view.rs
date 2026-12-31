@@ -279,6 +279,13 @@ impl GraphView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            let cleared = self.pan_drag.take().is_some() | self.drag.take().is_some();
+            if cleared {
+                cx.notify();
+            }
+            return;
+        }
         if let Some((start, pan_start)) = self.pan_drag {
             if !event.dragging() {
                 return;
@@ -654,6 +661,11 @@ impl Render for GraphView {
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 this.on_scroll(event, cx);
+            }))
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _, cx| {
+                let factor = (1.0 + event.delta).clamp(0.8, 1.25);
+                this.set_zoom((this.zoom * factor).clamp(0.45, 2.6), cx);
+                cx.stop_propagation();
             }))
             .child(
                 canvas(

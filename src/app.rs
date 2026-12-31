@@ -11720,18 +11720,26 @@ impl Render for OpenLiterature {
             .child(self.render_top_bar(window, cx))
             .child(body);
 
-        // A drag that ends outside the workspace still has to clear its ghost,
-        // so the whole window releases tab and divider drags as a fallback.
-        root = root.on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                let dropped_tab = this.tab_drag.take().is_some();
-                let dropped_split = this.split_drag.take().is_some();
-                if dropped_tab || dropped_split {
+        // Track drags at the window level so a divider keeps following the
+        // pointer across the sidebar and top bar, and so a release that lands
+        // outside the pane still ends the drag.
+        root = root
+            .on_mouse_move(cx.listener(Self::work_mouse_move))
+            .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.split_drag.take().is_some() {
                     cx.notify();
                 }
-            }),
-        );
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    let dropped_tab = this.tab_drag.take().is_some();
+                    let dropped_split = this.split_drag.take().is_some();
+                    if dropped_tab || dropped_split {
+                        cx.notify();
+                    }
+                }),
+            );
         #[cfg(target_os = "macos")]
         {
             root = root
@@ -13685,6 +13693,12 @@ impl OpenLiterature {
             .size_full()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.column_resize = None;
+                    this.persist_columns();
+                    cx.notify();
+                    return;
+                }
                 if let Some(column) = this.columns.get_mut(index) {
                     let delta = f32::from(event.position.x) - start_x;
                     column.width = (start_width + delta).clamp(44.0, 720.0);
@@ -13748,6 +13762,11 @@ impl OpenLiterature {
             .occlude()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.panel_resize = None;
+                    cx.notify();
+                    return;
+                }
                 let delta = f32::from(event.position.x) - start_x;
                 let ResizePanel::Sidebar = panel;
                 this.sidebar_width = (start_width + delta).clamp(170.0, 480.0);
@@ -15675,7 +15694,6 @@ impl OpenLiterature {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .on_mouse_move(cx.listener(Self::work_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::work_mouse_up))
             .child(self.render_pane_node(&root, window, cx))
     }
@@ -16708,6 +16726,16 @@ impl OpenLiterature {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A macOS three-finger drag can end without a mouse-up reaching the
+        // window. Any move without the left button held therefore finishes the
+        // drag instead of letting the divider follow the pointer.
+        if event.pressed_button != Some(MouseButton::Left) {
+            let cleared = self.split_drag.take().is_some() | self.tab_drag.take().is_some();
+            if cleared {
+                cx.notify();
+            }
+            return;
+        }
         if let Some(split) = &self.split_drag {
             let current = match split.axis {
                 SplitAxis::Horizontal => f32::from(event.position.x),

@@ -3019,6 +3019,9 @@ impl PaperWorkspace {
                 }
             })
             .id("paper-pdf-area")
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_pdf_split(f32::from(event.position.x), cx);
+            }))
             .flex_1()
             .min_w(px(0.))
             .h_full()
@@ -3026,6 +3029,28 @@ impl PaperWorkspace {
             .child(self.reference_pane(split, cx))
             .child(self.pdf_divider(cx))
             .child(self.preview_pane(PreviewSizing::Flex, cx))
+    }
+
+    fn update_pdf_split(&mut self, position_x: f32, cx: &mut Context<Self>) {
+        let Some((start_x, start_split)) = self.pdf_drag else {
+            return;
+        };
+        let total = self.pdf_area_width.get();
+        if total <= 1.0 {
+            return;
+        }
+        let delta = (position_x - start_x) / total;
+        self.pdf_split = (start_split + delta).clamp(0.18, 0.82);
+        cx.notify();
+    }
+
+    fn update_notes_resize(&mut self, position_x: f32, cx: &mut Context<Self>) {
+        let Some((start_x, start_width)) = self.notes_drag else {
+            return;
+        };
+        let delta = position_x - start_x;
+        self.notes_panel_width = (start_width - delta).clamp(220.0, 520.0);
+        cx.notify();
     }
 
     fn pdf_divider(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3048,16 +3073,7 @@ impl PaperWorkspace {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                let Some((start_x, start_split)) = this.pdf_drag else {
-                    return;
-                };
-                let total = this.pdf_area_width.get();
-                if total <= 1.0 {
-                    return;
-                }
-                let delta = (f32::from(event.position.x) - start_x) / total;
-                this.pdf_split = (start_split + delta).clamp(0.18, 0.82);
-                cx.notify();
+                this.update_pdf_split(f32::from(event.position.x), cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -3086,6 +3102,13 @@ impl PaperWorkspace {
         let mut pane = div()
             .w(relative(split))
             .min_w(px(180.))
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _, cx| {
+                let factor = (1.0 + event.delta).clamp(0.8, 1.25);
+                this.reference.fit_width = false;
+                this.reference.zoom = (this.reference.zoom * factor).clamp(0.35, 3.0);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .h_full()
@@ -4150,6 +4173,16 @@ impl PaperWorkspace {
                 pane.flex_1().min_w(px(220.))
             })
             .relative()
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _, cx| {
+                let factor = (1.0 + event.delta).clamp(0.8, 1.25);
+                this.fit_width = false;
+                this.zoom = (this.zoom * factor).clamp(0.35, 3.0);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_notes_resize(f32::from(event.position.x), cx);
+            }))
             .flex()
             .flex_col()
             .h_full()
@@ -5367,12 +5400,7 @@ impl PaperWorkspace {
                         }),
                     )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        let Some((start_x, start_width)) = this.notes_drag else {
-                            return;
-                        };
-                        let delta = f32::from(event.position.x) - start_x;
-                        this.notes_panel_width = (start_width - delta).clamp(220.0, 520.0);
-                        cx.notify();
+                        this.update_notes_resize(f32::from(event.position.x), cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
@@ -6380,6 +6408,25 @@ impl Render for PaperWorkspace {
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().bg))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                // Three-finger drags can end without a mouse-up. Releasing
+                // the left button finishes every pointer drag.
+                if event.pressed_button == Some(MouseButton::Left) {
+                    return;
+                }
+                let mut changed = false;
+                changed |= this.pdf_drag.take().is_some();
+                changed |= this.notes_drag.take().is_some();
+                if this.page_slider_drag {
+                    this.page_slider_drag = false;
+                    changed = true;
+                }
+                changed |= this.selection_drag.take().is_some();
+                changed |= this.box_drag.take().is_some();
+                if changed {
+                    cx.notify();
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
                 let with_command = modifiers.platform || modifiers.control;
