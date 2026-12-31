@@ -13952,10 +13952,10 @@ impl OpenLiterature {
                 div()
                     .id("titlebar-sync-all")
                     .h(px(24.))
-                    .px(px(7.))
+                    .w(px(24.))
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .justify_center()
                     .rounded(px(theme::RADIUS_CHIP))
                     .cursor_pointer()
                     .tooltip(ui::tooltip(tr!(
@@ -13975,13 +13975,7 @@ impl OpenLiterature {
                         } else {
                             theme::colors().muted
                         },
-                    ))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(9.))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("同步", "Sync")),
-                    ),
+                    )),
             )
             .child(trash)
     }
@@ -14138,29 +14132,6 @@ impl OpenLiterature {
             }
         }
 
-        let footer = div()
-            .flex_shrink_0()
-            .pt(px(6.))
-            .pb(px(6.))
-            .border_t_1()
-            .border_color(rgb(theme::colors().border_soft))
-            .child(
-                div()
-                    .mx(px(6.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(theme::ui_text(8.5))
-                    .line_height(theme::ui_text(12.))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().faint))
-                    .child(
-                        self.papers_root
-                            .strip_prefix(&self.library_root)
-                            .map(|path| format!("{}/", path.display()))
-                            .unwrap_or_else(|_| self.papers_root.display().to_string()),
-                    ),
-            );
-
         div()
             .w(px(self.sidebar_width))
             .h_full()
@@ -14170,7 +14141,6 @@ impl OpenLiterature {
             .child(scope)
             .child(header)
             .child(tree)
-            .child(footer)
     }
 
     /// Point the papers tree at the current library. Called whenever the
