@@ -343,6 +343,36 @@ struct PageSelection {
     rects: Vec<(f32, f32, f32, f32)>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PaperViewPrefs {
+    theme: usize,
+    paper: usize,
+    notes_font_scale: f32,
+    pdf_split: f32,
+}
+
+impl Default for PaperViewPrefs {
+    fn default() -> Self {
+        Self {
+            theme: 0,
+            paper: 0,
+            notes_font_scale: 1.0,
+            pdf_split: 0.5,
+        }
+    }
+}
+
+fn paper_view_prefs_path() -> std::path::PathBuf {
+    crate::config::app_config_dir().join("paper_view.json")
+}
+
+fn load_paper_view_prefs() -> PaperViewPrefs {
+    std::fs::read_to_string(paper_view_prefs_path())
+        .ok()
+        .and_then(|data| serde_json::from_str(&data).ok())
+        .unwrap_or_default()
+}
+
 /// Secondary PDF pane used as a reference while writing.
 struct ReferencePane {
     page_index: usize,
@@ -455,6 +485,8 @@ pub struct PaperWorkspace {
     revision_view: RevisionView,
     /// Block whose revision details are expanded.
     revision_open: Option<usize>,
+    /// Block highlighted after an inverse search from the PDF.
+    focused_block: Option<usize>,
     rich_blocks: Vec<TexBlock>,
     math_images: HashMap<String, Option<MathImage>>,
     math_pending: HashSet<String>,
@@ -515,6 +547,7 @@ impl PaperWorkspace {
                 .default_value(source.clone())
         });
         let notes = papers::annotations::load(&tex_path);
+        let view_prefs = load_paper_view_prefs();
         let pdf_search_input = cx.new(|cx| TextInput::new(tr!("搜索 PDF", "Search PDF"), cx));
         let editor_subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
@@ -566,7 +599,7 @@ impl PaperWorkspace {
             pdf_version: 0,
             reference: ReferencePane::new(Rc::new(Cell::new(None))),
             reference_width: Rc::new(Cell::new(0.0)),
-            pdf_split: 0.5,
+            pdf_split: view_prefs.pdf_split.clamp(0.18, 0.82),
             pdf_drag: None,
             pdf_area_width: Rc::new(Cell::new(0.0)),
             show_reference: true,
@@ -580,8 +613,8 @@ impl PaperWorkspace {
             pdf_outline_open: false,
             pdf_outline_mode: OutlineMode::Wheel,
             outline_entries: Vec::new(),
-            pdf_theme: 0,
-            pdf_paper: 0,
+            pdf_theme: view_prefs.theme.min(PDF_THEMES.len() - 1),
+            pdf_paper: view_prefs.paper.min(PDF_PAPERS.len() - 1),
             pdf_appearance_open: false,
             page_words: Vec::new(),
             selection_drag: None,
@@ -592,7 +625,7 @@ impl PaperWorkspace {
             comment_subscription: None,
             notes,
             notes_panel_open: false,
-            notes_font_scale: 1.0,
+            notes_font_scale: view_prefs.notes_font_scale.clamp(0.8, 1.6),
             notes_panel_width: 286.0,
             notes_drag: None,
             editing_note: None,
@@ -616,6 +649,7 @@ impl PaperWorkspace {
             revision_plan: papers::revision::RevisionPlan::default(),
             revision_view: RevisionView::All,
             revision_open: None,
+            focused_block: None,
             rich_blocks: Vec::new(),
             math_images: HashMap::new(),
             math_pending: HashSet::new(),
@@ -674,6 +708,18 @@ impl PaperWorkspace {
         if source != self.source {
             self.source = source;
         }
+        let disk = fs::read_to_string(&self.tex_path).unwrap_or_default();
+        if disk != self.disk_source && disk != self.source {
+            let message = tr!(
+                "文件已被外部修改，请用富文本的「推送」合并",
+                "The file changed on disk; use Push in the rich view to merge"
+            )
+            .to_string();
+            self.save_error = Some(message.clone());
+            cx.emit(PaperEvent::Error(message));
+            cx.notify();
+            return;
+        }
         match fs::write(&self.tex_path, &self.source) {
             Ok(()) => {
                 self.dirty = false;
@@ -725,7 +771,14 @@ impl PaperWorkspace {
         let page_index = self.page_index;
         let cache = paper_preview_dir(&self.tex_path).join(format!("v{}", self.pdf_version));
         let theme_index = self.pdf_theme.min(PDF_THEMES.len() - 1);
-        let tint = PDF_THEMES[theme_index].tint;
+        let paper_index = self.pdf_paper.min(PDF_PAPERS.len() - 1);
+        let paper_dark = paper_index >= 6;
+        let invert = theme_index >= 10 || paper_dark;
+        let tint = if paper_dark {
+            PDF_PAPERS[paper_index].1
+        } else {
+            PDF_THEMES[theme_index].tint
+        };
         self.rendering = true;
         self.page_words.clear();
         self.selection = None;
@@ -921,7 +974,14 @@ impl PaperWorkspace {
         let page_index = self.reference.page_index;
         let cache = paper_preview_dir(&self.tex_path).join(format!("v{}", self.pdf_version));
         let theme_index = self.pdf_theme.min(PDF_THEMES.len() - 1);
-        let tint = PDF_THEMES[theme_index].tint;
+        let paper_index = self.pdf_paper.min(PDF_PAPERS.len() - 1);
+        let paper_dark = paper_index >= 6;
+        let invert = theme_index >= 10 || paper_dark;
+        let tint = if paper_dark {
+            PDF_PAPERS[paper_index].1
+        } else {
+            PDF_THEMES[theme_index].tint
+        };
         self.reference.rendering = true;
         self.reference.task = Some(cx.spawn(async move |this, cx| {
             let rendered = cx
@@ -1025,8 +1085,6 @@ impl PaperWorkspace {
             self.pdf_version = self.pdf_version.wrapping_add(1);
             let keep = format!("v{}", self.pdf_version);
             prune_preview_versions(&paper_preview_dir(&self.tex_path), &keep);
-            self.page_index = 0;
-            self.reference.page_index = 0;
             self.reference.page = None;
             self.load_pdf(cx);
             self.load_reference(cx);
@@ -1039,6 +1097,21 @@ impl PaperWorkspace {
             self.set_status(message, cx);
         }
         cx.notify();
+    }
+
+    fn save_paper_view_prefs(&self) {
+        let prefs = PaperViewPrefs {
+            theme: self.pdf_theme,
+            paper: self.pdf_paper,
+            notes_font_scale: self.notes_font_scale,
+            pdf_split: self.pdf_split,
+        };
+        if let Ok(data) = serde_json::to_string_pretty(&prefs)
+            && let Some(parent) = paper_view_prefs_path().parent()
+        {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::write(paper_view_prefs_path(), data);
+        }
     }
 
     fn set_status(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1520,6 +1593,11 @@ impl PaperWorkspace {
             });
             return;
         }
+        let offset = papers::line_start_offset(&self.source, hit.line);
+        self.focused_block = self
+            .rich_blocks
+            .iter()
+            .position(|block| block.span.start <= offset && block.span.end >= offset);
         self.jump_to_line(hit.line, window, cx);
         self.set_status(
             tr!(
@@ -2147,6 +2225,37 @@ impl PaperWorkspace {
                 cx.notify();
             });
         }));
+    }
+
+    /// Shift-double-click a rich block to locate it in the PDF.
+    fn jump_block_to_pdf(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(block) = self.rich_blocks.get(index) else {
+            return;
+        };
+        let line = self.source[..block.span.start.min(self.source.len())]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
+        let Some(pdf) = self.pdf_path.clone() else {
+            self.set_status(
+                tr!("还没有 PDF，请先编译", "No PDF yet — compile first").to_string(),
+                cx,
+            );
+            return;
+        };
+        match papers::forward_search(&self.toolchain, &self.dir, &pdf, &self.tex_path, line, 0) {
+            Some(hit) => {
+                self.page_index =
+                    (hit.page.saturating_sub(1)).min(self.page_count.saturating_sub(1));
+                self.render_page(cx);
+                cx.notify();
+            }
+            None => self.set_status(
+                tr!("SyncTeX 未找到对应页", "SyncTeX found no page").to_string(),
+                cx,
+            ),
+        }
     }
 
     /// Turn a rich block into an inline source editor. The draft keeps the
@@ -2872,6 +2981,7 @@ impl PaperWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.pdf_drag = None;
+                    this.save_paper_view_prefs();
                     cx.notify();
                 }),
             )
@@ -3363,7 +3473,15 @@ impl PaperWorkspace {
                 .flex_1()
                 .min_w(px(0.))
                 .child(self.rich_block(index, block, cx));
-            let mut row = div().w_full().flex().items_start().gap_2().child(content);
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_2()
+                .when(self.focused_block == Some(index), |row| {
+                    row.rounded(px(5.)).bg(rgb(theme::colors().selection))
+                })
+                .child(content);
             if let Some(revision) = self.revision_plan.blocks.get(index).and_then(Clone::clone) {
                 row = row.child(self.revision_badge(index, &revision, cx));
             }
@@ -3374,7 +3492,11 @@ impl PaperWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             if event.click_count >= 2 {
-                                this.begin_block_edit(index, window, cx);
+                                if event.modifiers.shift {
+                                    this.jump_block_to_pdf(index, cx);
+                                } else {
+                                    this.begin_block_edit(index, window, cx);
+                                }
                             }
                         }),
                     )
@@ -4368,6 +4490,14 @@ impl PaperWorkspace {
                 .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                     this.drag_selection(event, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        if event.click_count >= 2 {
+                            this.inverse_search(event, window, cx);
+                        }
+                    }),
+                )
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.finish_selection(window, cx)),
@@ -4388,12 +4518,20 @@ impl PaperWorkspace {
                 }))
                 .child(img(page.path.clone()).w(px(width)).h(px(height)));
             let theme = &PDF_THEMES[self.pdf_theme.min(PDF_THEMES.len() - 1)];
-            if theme.alpha > 0 && self.pdf_theme < 10 {
+            if theme.alpha > 0 && self.pdf_theme < 10 && self.pdf_paper < 6 {
                 view = view.child(
                     div()
                         .absolute()
                         .inset_0()
                         .bg(rgba((theme.tint << 8) | u32::from(theme.alpha))),
+                );
+            }
+            if self.pdf_paper > 0 && self.pdf_paper < 6 {
+                view = view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba((PDF_PAPERS[self.pdf_paper].1 << 8) | 0x24)),
                 );
             }
             for (note_index, note) in self
@@ -5014,7 +5152,7 @@ impl PaperWorkspace {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(theme::ui_text(8.))
+                                    .text_size(theme::ui_text(8. * self.notes_font_scale))
                                     .font_family(theme::MONO)
                                     .text_color(rgb(theme::colors().accent))
                                     .child(format!("第 {} 页", page + 1)),
@@ -5106,8 +5244,8 @@ impl PaperWorkspace {
                         card.child(
                             div()
                                 .w_full()
-                                .text_size(theme::ui_text(8.5))
-                                .line_height(theme::ui_text(12.))
+                                .text_size(theme::ui_text(8.5 * self.notes_font_scale))
+                                .line_height(theme::ui_text(12. * self.notes_font_scale))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(body),
                         )
@@ -5198,6 +5336,7 @@ impl PaperWorkspace {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notes_font_scale =
                                     (this.notes_font_scale - 0.1).clamp(0.8, 1.6);
+                                this.save_paper_view_prefs();
                                 cx.notify();
                             }))
                             .child(
@@ -5221,6 +5360,7 @@ impl PaperWorkspace {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notes_font_scale =
                                     (this.notes_font_scale + 0.1).clamp(0.8, 1.6);
+                                this.save_paper_view_prefs();
                                 cx.notify();
                             }))
                             .child(
@@ -5281,6 +5421,7 @@ impl PaperWorkspace {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pdf_theme = index;
+                        this.save_paper_view_prefs();
                         this.render_page(cx);
                         this.render_reference(cx);
                         cx.notify();
@@ -5327,6 +5468,9 @@ impl PaperWorkspace {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pdf_paper = index;
+                        this.save_paper_view_prefs();
+                        this.render_page(cx);
+                        this.render_reference(cx);
                         cx.notify();
                     }))
                     .child(
