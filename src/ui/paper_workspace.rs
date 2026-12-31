@@ -2605,7 +2605,7 @@ impl PaperWorkspace {
                 theme::colors().panel_alt
             }))
             .when(open, |chip| {
-                chip.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                chip.hover(|style| style.bg(rgb(theme::colors().selection)))
             })
             .when(!open, |chip| {
                 chip.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -3368,15 +3368,13 @@ impl PaperWorkspace {
                     .flex()
                     .items_center()
                     .rounded(px(4.))
-                    .when(selected, |button| {
-                        button
-                            .bg(rgb(theme::colors().elevated))
-                            .shadow_sm()
-                            .hover(|style| style.bg(rgb(theme::colors().selection)))
+                    .bg(if selected {
+                        rgb(theme::colors().elevated)
+                    } else {
+                        rgba(0x00000000)
                     })
-                    .when(!selected, |button| {
-                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
-                    })
+                    .when(selected, |button| button.shadow_sm())
+                    .hover(|style| style.bg(rgb(theme::colors().elevated)).shadow_sm())
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.set_view_mode(mode, cx)))
                     .child(
@@ -3514,14 +3512,14 @@ impl PaperWorkspace {
                                     .items_center()
                                     .rounded(px(4.))
                                     .cursor_pointer()
-                                    .when(selected, |button| {
-                                        button
-                                            .bg(rgb(theme::colors().elevated))
-                                            .shadow_sm()
-                                            .hover(|style| style.bg(rgb(theme::colors().selection)))
+                                    .bg(if selected {
+                                        rgb(theme::colors().elevated)
+                                    } else {
+                                        rgba(0x00000000)
                                     })
-                                    .when(!selected, |button| {
-                                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .when(selected, |button| button.shadow_sm())
+                                    .hover(|style| {
+                                        style.bg(rgb(theme::colors().elevated)).shadow_sm()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.revision_view = view;
@@ -4477,9 +4475,9 @@ impl PaperWorkspace {
                                     .rounded(px(theme::RADIUS_CHIP))
                                     .cursor_pointer()
                                     .when(self.selection_box, |button| {
-                                        button.bg(rgb(theme::colors().selection)).hover(|style| {
-                                            style.bg(rgb(theme::colors().selection_hover))
-                                        })
+                                        button
+                                            .bg(rgb(theme::colors().selection))
+                                            .hover(|style| style.bg(rgb(theme::colors().selection)))
                                     })
                                     .when(!self.selection_box, |button| {
                                         button.hover(|style| style.bg(rgb(theme::colors().hover)))

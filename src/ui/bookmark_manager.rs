@@ -412,7 +412,7 @@ impl BookmarkManagerPage {
                 .cursor_pointer()
                 .when(selected, |row| {
                     row.bg(rgb(theme::colors().selection))
-                        .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        .hover(|style| style.bg(rgb(theme::colors().selection)))
                 })
                 .when(!selected, |row| {
                     row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -492,7 +492,7 @@ impl BookmarkManagerPage {
                     .cursor_pointer()
                     .when(selected, |row| {
                         row.bg(rgb(theme::colors().selection))
-                            .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                            .hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!selected, |row| {
                         row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -653,7 +653,7 @@ impl BookmarkManagerPage {
             .cursor_pointer()
             .when(selected, |row| {
                 row.bg(rgb(theme::colors().selection))
-                    .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    .hover(|style| style.bg(rgb(theme::colors().selection)))
             })
             .when(!selected, |row| {
                 row.hover(|style| style.bg(rgb(theme::colors().hover)))

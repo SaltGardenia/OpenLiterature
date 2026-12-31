@@ -849,7 +849,7 @@ impl FullTranslatePage {
                 theme::colors().border_soft
             }))
             .when(active, |element| {
-                element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                element.hover(|style| style.bg(rgb(theme::colors().selection)))
             })
             .when(!active, |element| {
                 element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -1448,7 +1448,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -1508,7 +1508,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .opacity(if locked { 0.55 } else { 1.0 })
-                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if locked {
                             this.coco_message = Some((
@@ -1640,7 +1640,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -1709,7 +1709,7 @@ impl FullTranslatePage {
                             }))
                             .cursor_pointer()
                             .when(auto_open, |element| {
-                                element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                                element.hover(|style| style.bg(rgb(theme::colors().selection)))
                             })
                             .when(!auto_open, |element| {
                                 element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -1969,7 +1969,7 @@ impl FullTranslatePage {
                             theme::colors().border_soft
                         }))
                         .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .hover(|style| style.border_color(rgb(theme::colors().muted)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_agent(provider_id.clone(), model_id.clone(), cx);
                         }))
@@ -2027,7 +2027,7 @@ impl FullTranslatePage {
                 theme::colors().border_soft
             }))
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .hover(|style| style.border_color(rgb(theme::colors().muted)))
             .on_click(cx.listener(|this, _, _, cx| this.choose_google(cx)))
             .child(ui::icon(
                 "globe",
@@ -2140,7 +2140,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2185,7 +2185,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2231,7 +2231,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2286,7 +2286,7 @@ impl FullTranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))

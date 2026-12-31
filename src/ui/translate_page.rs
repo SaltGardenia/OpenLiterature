@@ -726,7 +726,7 @@ impl TranslatePage {
                             theme::colors().border_soft
                         }))
                         .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .hover(|style| style.border_color(rgb(theme::colors().muted)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_agent(provider_id.clone(), model_id.clone(), cx);
                         }))
@@ -784,7 +784,7 @@ impl TranslatePage {
                 theme::colors().border_soft
             }))
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .hover(|style| style.border_color(rgb(theme::colors().muted)))
             .on_click(cx.listener(|this, _, _, cx| this.choose_google(cx)))
             .child(ui::icon(
                 "globe",
@@ -897,7 +897,7 @@ impl TranslatePage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -963,7 +963,7 @@ impl TranslatePage {
                 }))
                 .cursor_pointer()
                 .when(active, |element| {
-                    element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    element.hover(|style| style.bg(rgb(theme::colors().selection)))
                 })
                 .when(!active, |element| {
                     element.hover(|style| style.bg(rgb(theme::colors().hover)))

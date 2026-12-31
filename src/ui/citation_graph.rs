@@ -1354,7 +1354,7 @@ impl CitationGraphPage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2096,7 +2096,7 @@ impl CitationGraphPage {
                     })
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2135,7 +2135,7 @@ impl CitationGraphPage {
                     })
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2501,7 +2501,7 @@ impl CitationGraphPage {
                     })
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2685,7 +2685,7 @@ impl CitationGraphPage {
                     })
                     .cursor_pointer()
                     .when(selected, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!selected, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2800,7 +2800,7 @@ impl CitationGraphPage {
                     }))
                     .cursor_pointer()
                     .when(self.in_library_only, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!self.in_library_only, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))

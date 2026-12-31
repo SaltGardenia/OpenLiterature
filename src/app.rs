@@ -6242,7 +6242,7 @@ impl OpenLiterature {
                 theme::colors().border
             }))
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .hover(|style| style.border_color(rgb(theme::colors().muted)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_sync_backend(backend, cx);
             }))
@@ -11557,7 +11557,6 @@ impl OpenLiterature {
             } else {
                 theme::colors().text
             }))
-            .hover(|style| style.text_color(rgb(theme::colors().accent)))
             .id(ElementId::Name(format!("open-top-menu-{menu:?}").into()))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
@@ -13618,7 +13617,7 @@ impl OpenLiterature {
                     .when(selected, |element| {
                         element
                             .bg(rgb(theme::colors().selection))
-                            .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                            .hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!selected, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -13991,7 +13990,7 @@ impl OpenLiterature {
             .h_full()
             .occlude()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
+            .hover(|style| style.bg(rgba((theme::colors().muted << 8) | 0x22)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -14285,15 +14284,15 @@ impl OpenLiterature {
                     .gap_1()
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .when(selected, |button| {
-                        button
-                            .bg(rgb(theme::colors().elevated))
-                            .shadow_sm()
-                            .hover(|style| style.bg(rgb(theme::colors().selection)))
+                    .bg(if selected {
+                        rgb(theme::colors().elevated)
+                    } else {
+                        rgba(0x00000000)
                     })
-                    .when(!selected, |button| {
-                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
-                    })
+                    .when(selected, |button| button.shadow_sm())
+                    // Hover uses the same white surface as the selected pill;
+                    // it must never introduce a second selection color.
+                    .hover(|style| style.bg(rgb(theme::colors().elevated)).shadow_sm())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.sidebar_scope != scope {
                             this.sidebar_scope = scope;
@@ -14602,7 +14601,7 @@ impl OpenLiterature {
                 rgba(0x00000000)
             })
             .when(selected_row, |row| {
-                row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                row.hover(|style| style.bg(rgb(theme::colors().selection)))
             })
             .when(!selected_row, |row| {
                 row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -17180,7 +17179,7 @@ impl OpenLiterature {
                 rgba(0x00000000)
             })
             .when(selected_row, |row| {
-                row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                row.hover(|style| style.bg(rgb(theme::colors().selection)))
             })
             .when(!selected_row, |row| {
                 row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -18062,7 +18061,7 @@ impl OpenLiterature {
             .relative()
             .flex_shrink_0()
             .occlude()
-            .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
+            .hover(|style| style.bg(rgba((theme::colors().muted << 8) | 0x22)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -18312,11 +18311,16 @@ impl OpenLiterature {
                             .border_color(rgb(theme::colors().border_soft))
                             .shadow_xs()
                     })
-                    // The tab strip sits on `panel_alt`, which is very close to
-                    // the plain hover tone; the darker `active` step keeps the
-                    // hovered tab visibly distinct from the strip behind it.
+                    // Hover previews the exact active-tab surface instead of
+                    // introducing a separate hover color.
                     .when(!is_active, |tab| {
-                        tab.hover(|style| style.bg(rgb(theme::colors().active)))
+                        tab.hover(|style| {
+                            style
+                                .bg(rgb(theme::colors().elevated))
+                                .border_1()
+                                .border_color(rgb(theme::colors().border_soft))
+                                .shadow_xs()
+                        })
                     })
                     .cursor_pointer()
                     .on_mouse_down(
@@ -18925,7 +18929,7 @@ impl OpenLiterature {
                     .when(active, |element| {
                         element
                             .bg(rgb(theme::colors().selection))
-                            .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                            .hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -18960,7 +18964,7 @@ impl OpenLiterature {
                     .w(px(6.))
                     .h_full()
                     .cursor(gpui::CursorStyle::ResizeLeftRight)
-                    .hover(|style| style.bg(rgb(theme::colors().accent)))
+                    .hover(|style| style.bg(rgb(theme::colors().muted)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -19138,7 +19142,7 @@ impl OpenLiterature {
                     .border_1()
                     .border_color(rgb(theme::colors().border))
                     .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_template(open_path.clone(), window, cx);
                     }))
@@ -19590,7 +19594,7 @@ impl OpenLiterature {
                             theme::colors().border
                         }))
                         .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .hover(|style| style.border_color(rgb(theme::colors().muted)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             {
                                 let mut store = toggle_store.borrow_mut();
@@ -20894,7 +20898,7 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().panel))
             .border_1()
             .border_color(rgb(theme::colors().border))
-            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .hover(|style| style.border_color(rgb(theme::colors().muted)))
             .cursor_pointer()
             .on_click(cx.listener(on_click))
             .child(
@@ -21028,7 +21032,7 @@ impl OpenLiterature {
                             })
                             .hover(move |style| {
                                 style.bg(if selected {
-                                    rgb(theme::colors().selection_hover)
+                                    rgb(theme::colors().selection)
                                 } else {
                                     rgb(theme::colors().hover)
                                 })
@@ -21495,7 +21499,7 @@ impl OpenLiterature {
                                     .border_1()
                                     .border_color(rgb(theme::colors().border))
                                     .cursor_pointer()
-                                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_editor_tag(add_tag.clone(), cx);
                                     }))
@@ -21574,7 +21578,7 @@ impl OpenLiterature {
                     }))
                     .cursor_pointer()
                     .when(selected, |chip| {
-                        chip.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        chip.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!selected, |chip| {
                         chip.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -22001,7 +22005,7 @@ impl OpenLiterature {
                 ui::tag_chip(tag, tag_color)
                     .id(ElementId::named_usize("detail-tag", index))
                     .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
                     .tooltip(ui::tooltip(tr!("按此标签筛选", "Filter by this tag")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.apply_tag_filter(tag_name.clone(), cx);
@@ -22149,7 +22153,7 @@ impl OpenLiterature {
                         .font_family(theme::MONO)
                         .text_color(rgb(theme::colors().faint))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgb(theme::colors().accent)))
+                        .hover(|style| style.opacity(0.78))
                         .on_click(cx.listener({
                             let folder = item.folder.clone();
                             move |this, _, _, cx| {
@@ -22673,7 +22677,7 @@ impl OpenLiterature {
                             rgba(0x00000000)
                         })
                         .when(selected, |row| {
-                            row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                            row.hover(|style| style.bg(rgb(theme::colors().selection)))
                         })
                         .when(!selected, |row| {
                             row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -23769,7 +23773,7 @@ impl OpenLiterature {
                     })
                     .cursor_pointer()
                     .when(active, |row| {
-                        row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        row.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |row| {
                         row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -26018,7 +26022,7 @@ impl OpenLiterature {
                                         theme::colors().border
                                     }))
                                     .cursor_pointer()
-                                    .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                                    .hover(|style| style.border_color(rgb(theme::colors().muted)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_sync_interval(minutes, cx);
                                     }))
@@ -26878,9 +26882,7 @@ impl OpenLiterature {
                                     rgba(0x00000000)
                                 })
                                 .when(selected, |row| {
-                                    row.hover(|style| {
-                                        style.bg(rgb(theme::colors().selection_hover))
-                                    })
+                                    row.hover(|style| style.bg(rgb(theme::colors().selection)))
                                 })
                                 .when(!selected, |row| {
                                     row.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -26958,9 +26960,7 @@ impl OpenLiterature {
                                     rgba(0x00000000)
                                 })
                                 .when(selected, |row| {
-                                    row.hover(|style| {
-                                        style.bg(rgb(theme::colors().selection_hover))
-                                    })
+                                    row.hover(|style| style.bg(rgb(theme::colors().selection)))
                                 })
                                 .when(!selected, |row| {
                                     row.hover(|style| style.bg(rgb(theme::colors().hover)))

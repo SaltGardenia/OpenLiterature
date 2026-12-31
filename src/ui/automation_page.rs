@@ -972,7 +972,7 @@ impl AutomationPage {
             }))
             .cursor_pointer()
             .when(active, |element| {
-                element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                element.hover(|style| style.bg(rgb(theme::colors().selection)))
             })
             .when(!active, |element| {
                 element.hover(|style| style.bg(rgb(theme::colors().hover)))

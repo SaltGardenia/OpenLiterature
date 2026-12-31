@@ -614,7 +614,7 @@ impl BibExportPage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -832,7 +832,7 @@ impl BibExportPage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -918,7 +918,7 @@ impl BibExportPage {
                     }))
                     .cursor_pointer()
                     .when(active, |element| {
-                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
                     .when(!active, |element| {
                         element.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -1096,7 +1096,7 @@ impl BibExportPage {
                             }))
                             .cursor_pointer()
                             .when(self.config.auto_update, |element| {
-                                element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                                element.hover(|style| style.bg(rgb(theme::colors().selection)))
                             })
                             .when(!self.config.auto_update, |element| {
                                 element.hover(|style| style.bg(rgb(theme::colors().hover)))

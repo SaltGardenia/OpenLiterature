@@ -1496,7 +1496,7 @@ impl PdfWorkspace {
                         .border_1()
                         .border_color(rgba((theme::colors().accent << 8) | 0x45))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(rgba((theme::colors().accent << 8) | 0x28)))
+                        .hover(|style| style.opacity(0.85))
                         .tooltip(ui::tooltip(tr!(
                             "左侧 PDF、右侧 Markdown 并排阅读",
                             "Read the PDF and Markdown side by side"
@@ -2237,7 +2237,7 @@ impl PdfWorkspace {
                     .bg(rgba((theme::colors().accent << 8) | 0x22))
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
-                    .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x33)))
+                    .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
             })
             .when(!selected, |button| {
                 button.hover(|style| style.bg(rgb(theme::colors().hover)))
@@ -2749,7 +2749,7 @@ impl PdfWorkspace {
                                 .bg(rgba((theme::colors().accent << 8) | 0x22))
                                 .border_1()
                                 .border_color(rgb(theme::colors().accent))
-                                .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x33)))
+                                .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
                         })
                         .when(!selected, |button| {
                             button.hover(|style| style.bg(rgb(theme::colors().hover)))

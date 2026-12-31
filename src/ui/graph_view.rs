@@ -605,7 +605,7 @@ impl Render for GraphView {
                             .bg(rgb(dot_color))
                             .border_2()
                             .border_color(rgb(theme::colors().bg))
-                            .hover(|style| style.border_color(rgb(theme::colors().accent))),
+                            .hover(|style| style.border_color(rgb(theme::colors().muted))),
                     )
                     .child(
                         div()
@@ -866,7 +866,7 @@ impl Render for GraphView {
                             .when(self.settings_open, |button| {
                                 button
                                     .bg(rgb(theme::colors().selection))
-                                    .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                                    .hover(|style| style.bg(rgb(theme::colors().selection)))
                             })
                             .when(!self.settings_open, |button| {
                                 button.hover(|style| style.bg(rgb(theme::colors().hover)))
