@@ -28,9 +28,12 @@ use gpui_platform::application;
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
 // Layered shell geometry: the workspace and Agent cards float above the
-// window backdrop. One gap drives every seam in the shell, so the titlebar,
-// sidebar, workspace and split panes all sit on the same spacing rhythm.
+// window backdrop. One gap drives the sidebar, workspace and split-pane seams;
+// the titlebar uses its own tighter inset below.
 const SHELL_GAP: f32 = 8.;
+// The titlebar already carries its own vertical centering space, so its seam
+// to the content uses a tighter inset than the gaps between workspace cards.
+const TITLEBAR_GAP: f32 = 4.;
 const SHELL_CARD_RADIUS: f32 = theme::RADIUS_CARD;
 
 /// Synthetic item id for a PDF opened from outside the library. It never
@@ -342,10 +345,10 @@ pub fn run() {
                     let height = (visible.size.height.as_f32() - 80.0).clamp(540.0, 860.0);
                     window.resize(size(px(width), px(height)));
                 }
-                // Center the native traffic lights in the 46px titlebar
+                // Center the native traffic lights in the 42px titlebar
                 // instead of leaving them at AppKit's default titlebar height.
                 #[cfg(target_os = "macos")]
-                window.set_traffic_light_position(gpui::point(px(8.), px(15.)));
+                window.set_traffic_light_position(gpui::point(px(8.), px(14.)));
                 apply_windows_titlebar_theme(window);
                 let view = cx.new(|cx| {
                     OpenLiterature::new(
@@ -11676,7 +11679,7 @@ impl Render for OpenLiterature {
             .min_h(px(0.))
             // The same inset separates the titlebar from both columns, so the
             // sidebar and the workspace cards start on one horizontal line.
-            .pt(px(SHELL_GAP))
+            .pt(px(TITLEBAR_GAP))
             .overflow_hidden();
         if self.show_sidebar {
             body = body.child(self.render_sidebar(cx));

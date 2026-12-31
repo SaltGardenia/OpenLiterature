@@ -790,7 +790,7 @@ pub const TAG_PALETTE: &[u32] = &[
     0x3b6e9e, 0x8a5a2b, 0x6a5acd, 0x2f8f6f, 0xad4f4f, 0x7f7f2f, 0x8e5b9e,
 ];
 
-pub const TOP_BAR_H: Pixels = px(46.0);
+pub const TOP_BAR_H: Pixels = px(42.0);
 pub const TAB_BAR_H: Pixels = px(35.0);
 /// Obsidian's workspace tabs keep a 200px base width. Tabs do not grow past
 /// that default; when the strip runs out they shrink equally, down to zero.
