@@ -282,15 +282,6 @@ impl Engine {
         }
     }
 
-    pub fn next(self) -> Self {
-        match self {
-            Self::Latexmk => Self::LatexmkXe,
-            Self::LatexmkXe => Self::XeLatex,
-            Self::XeLatex => Self::PdfLatex,
-            Self::PdfLatex => Self::Latexmk,
-        }
-    }
-
     /// XeLaTeX documents usually load one of these packages.
     pub fn is_xe_document(source: &str) -> bool {
         ["fontspec", "ctex", "xeCJK", "unicode-math"]

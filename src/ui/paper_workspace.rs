@@ -14,11 +14,11 @@ use std::{
 };
 
 use gpui::{
-    Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, IntoElement, MouseButton,
-    MouseDownEvent, Pixels, Render, Subscription, Task, Window, div, img, prelude::*, px, relative,
-    rgb, rgba,
+    Bounds, ClipboardItem, Context, Div, ElementId, Entity, EventEmitter, IntoElement, MouseButton,
+    MouseDownEvent, Pixels, Render, Stateful, Subscription, Task, Window, div, img, prelude::*, px,
+    relative, rgb, rgba,
 };
-use gpui_component::input::{InputEvent, Position, Textarea, TextareaState};
+use gpui_component::input::{Editor, EditorState, InputEvent, Position};
 
 use crate::{
     i18n::tr,
@@ -49,6 +49,33 @@ enum CompilePhase {
     Failed,
 }
 
+/// How the paper page divides its space between source and PDF, mirroring
+/// Overleaf's layout menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaperLayout {
+    Split,
+    Editor,
+    Pdf,
+}
+
+impl PaperLayout {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Split => tr!("拆分视图", "Split view"),
+            Self::Editor => tr!("仅编辑器", "Editor only"),
+            Self::Pdf => tr!("仅 PDF", "PDF only"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Split => "columns",
+            Self::Editor => "code",
+            Self::Pdf => "file-text",
+        }
+    }
+}
+
 /// One rendered preview page. Sizes are CSS pixels at 100% zoom, i.e. PDF
 /// points.
 struct PageImage {
@@ -65,7 +92,7 @@ pub struct PaperWorkspace {
     main_tex: PathBuf,
     document_title: String,
     source: String,
-    editor: Entity<TextareaState>,
+    editor: Entity<EditorState>,
     dirty: bool,
     save_error: Option<String>,
     save_generation: u64,
@@ -84,6 +111,15 @@ pub struct PaperWorkspace {
     /// When set, the preview keeps the page fitted to the pane width instead
     /// of using the manual zoom.
     fit_width: bool,
+    /// Source/PDF layout chosen from the 布局 menu.
+    layout: PaperLayout,
+    layout_menu_open: bool,
+    engine_menu_open: bool,
+    /// The paper page's origin and the engine chip's rectangle in window
+    /// space, captured during prepaint so the engine dropdown can sit under
+    /// its button while still being painted by the page root.
+    page_origin: Rc<Cell<Option<(f32, f32)>>>,
+    engine_anchor: Rc<Cell<Option<(f32, f32, f32)>>>,
     /// Measured preview body width, so fit-to-width can track resizes.
     preview_width: Rc<Cell<f32>>,
     /// Window-space rectangle of the rendered page, captured during prepaint
@@ -125,9 +161,9 @@ impl PaperWorkspace {
             engine = Engine::LatexmkXe;
         }
         let editor = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            EditorState::new(window, cx)
+                .language("tex")
                 .default_value(source.clone())
-                .auto_grow(1, 24)
         });
         let editor_subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
@@ -178,6 +214,11 @@ impl PaperWorkspace {
             render_generation: 0,
             zoom: 1.0,
             fit_width: true,
+            layout: PaperLayout::Split,
+            layout_menu_open: false,
+            engine_menu_open: false,
+            page_origin: Rc::new(Cell::new(None)),
+            engine_anchor: Rc::new(Cell::new(None)),
             preview_width: Rc::new(Cell::new(0.0)),
             page_rect: Rc::new(Cell::new(None)),
             sync_marker: None,
@@ -379,15 +420,18 @@ impl PaperWorkspace {
         cx.notify();
     }
 
-    fn toggle_engine(&mut self, cx: &mut Context<Self>) {
-        let mut engine = self.engine.next();
-        for _ in 0..4 {
-            if self.toolchain.supports(engine) {
-                break;
-            }
-            engine = engine.next();
+    fn select_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if !self.toolchain.supports(engine) {
+            return;
         }
         self.engine = engine;
+        self.engine_menu_open = false;
+        cx.notify();
+    }
+
+    fn set_layout(&mut self, layout: PaperLayout, cx: &mut Context<Self>) {
+        self.layout = layout;
+        self.layout_menu_open = false;
         cx.notify();
     }
 
@@ -603,25 +647,51 @@ impl PaperWorkspace {
             )
             .child(
                 div()
-                    .id("paper-engine")
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .bg(rgb(theme::colors().panel))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("切换编译引擎", "Switch engine")))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_engine(cx)))
+                    .on_children_prepainted({
+                        let anchor = self.engine_anchor.clone();
+                        move |children: Vec<Bounds<Pixels>>, _, _| {
+                            if let Some(bounds) = children.first() {
+                                anchor.set(Some((
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.origin.y),
+                                    f32::from(bounds.size.width),
+                                )));
+                            }
+                        }
+                    })
                     .child(
                         div()
-                            .text_size(theme::ui_text(9.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().muted))
-                            .child(engine_label),
+                            .id("paper-engine")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(if self.engine_menu_open {
+                                theme::colors().active
+                            } else {
+                                theme::colors().panel
+                            }))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("选择编译引擎", "Choose compile engine")))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.engine_menu_open = !this.engine_menu_open;
+                                this.layout_menu_open = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.5))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(engine_label),
+                            )
+                            .child(ui::icon("chevron-down", 8., theme::colors().faint)),
                     ),
             )
             .child(
@@ -776,20 +846,51 @@ impl PaperWorkspace {
                     .child(ui::icon("external-link", 12., theme::colors().muted)),
             );
         }
+        bar = bar.child(
+            div()
+                .id("paper-layout")
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .bg(rgb(if self.layout_menu_open {
+                    theme::colors().active
+                } else {
+                    theme::colors().panel
+                }))
+                .cursor_pointer()
+                .tooltip(ui::tooltip(tr!("布局选项", "Layout options")))
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.layout_menu_open = !this.layout_menu_open;
+                    this.engine_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(ui::icon("columns", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(9.5))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("布局", "Layout")),
+                )
+                .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+        );
         bar
     }
 
     fn editor_pane(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut font = theme::sans_font();
-        font.family = theme::MONO.into();
-        let editor = Textarea::new(&self.editor)
+        let editor = Editor::new(&self.editor)
             .appearance(false)
             .bordered(false)
             .w_full()
             .h(relative(1.))
-            .font(font)
-            .text_size(theme::ui_text(11.5))
-            .line_height(theme::reading_line_height());
+            .font_family(theme::MONO)
+            .text_size(theme::ui_text(11.5));
         div()
             .flex()
             .flex_col()
@@ -855,7 +956,7 @@ impl PaperWorkspace {
             )
     }
 
-    fn preview_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn preview_pane(&mut self, full_width: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let page_label = if self.page_count == 0 {
             tr!("无预览", "No preview").to_string()
         } else {
@@ -876,13 +977,15 @@ impl PaperWorkspace {
                 }
             })
             .id("paper-preview-pane")
-            .w(relative(0.46))
-            .min_w(px(260.))
+            .when(full_width, |pane| pane.w_full())
+            .when(!full_width, |pane| pane.w(relative(0.46)).min_w(px(260.)))
             .flex()
             .flex_col()
             .h_full()
-            .border_l_1()
-            .border_color(rgb(theme::colors().border_soft))
+            .when(!full_width, |pane| {
+                pane.border_l_1()
+                    .border_color(rgb(theme::colors().border_soft))
+            })
             .child(
                 div()
                     .h(px(28.))
@@ -929,15 +1032,17 @@ impl PaperWorkspace {
                             .child(ui::icon("chevron-right", 10., theme::colors().muted)),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(8.5))
-                            .text_color(rgb(theme::colors().faint))
-                            .child(tr!(
-                                "双击 PDF 定位源码",
-                                "Double-click the PDF to find source"
-                            )),
-                    ),
+                    .when(self.layout != PaperLayout::Pdf, |header| {
+                        header.child(
+                            div()
+                                .text_size(theme::ui_text(8.5))
+                                .text_color(rgb(theme::colors().faint))
+                                .child(tr!(
+                                    "双击 PDF 定位源码",
+                                    "Double-click the PDF to find source"
+                                )),
+                        )
+                    }),
             );
 
         let mut body = div()
@@ -1033,24 +1138,31 @@ impl PaperWorkspace {
         if self.show_log {
             pane = pane.child(self.log_panel(cx));
         }
-        if let Some(note) = self.status_note.clone() {
-            pane = pane.child(
-                div()
-                    .flex_shrink_0()
-                    .mx(px(10.))
-                    .mb(px(8.))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(theme::RADIUS_CHIP))
-                    .bg(rgb(theme::colors().panel))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .text_size(theme::ui_text(9.))
-                    .text_color(rgb(theme::colors().muted))
-                    .child(note),
-            );
-        }
         pane
+    }
+
+    /// Small toast at the page's bottom-right corner, independent of which
+    /// panes are visible.
+    fn status_toast(&self) -> Option<Div> {
+        let note = self.status_note.clone()?;
+        Some(
+            div()
+                .absolute()
+                .right(px(12.))
+                .bottom(px(12.))
+                .max_w(px(360.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(theme::RADIUS_CHIP))
+                .bg(rgb(theme::colors().elevated))
+                .border_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .shadow_lg()
+                .text_size(theme::ui_text(9.))
+                .line_height(theme::ui_text(13.))
+                .text_color(rgb(theme::colors().muted))
+                .child(note),
+        )
     }
 
     fn log_panel(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1135,12 +1247,206 @@ impl PaperWorkspace {
         }
         panel
     }
+
+    /// Full-size transparent backdrop plus an anchored dropdown panel. The
+    /// overlay is a child of the page root so it paints above the editor and
+    /// preview instead of being clipped by them.
+    fn menu_overlay(&self, panel: impl IntoElement, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("paper-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.engine_menu_open = false;
+                        this.layout_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn menu_shell(&self, id: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .occlude()
+            .absolute()
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(theme::RADIUS_POPUP))
+            .shadow_lg()
+    }
+
+    fn engine_menu_overlay(&self, cx: &mut Context<Self>) -> Div {
+        const WIDTH: f32 = 196.0;
+        let (left, top) = match (self.engine_anchor.get(), self.page_origin.get()) {
+            (Some((ax, ay, aw)), Some((ox, oy))) => {
+                let right = ax + aw - ox;
+                ((right - WIDTH).max(8.), ay - oy + 27.)
+            }
+            _ => (8., f32::from(theme::TAB_BAR_H) + 6.),
+        };
+        let mut panel = self
+            .menu_shell("paper-engine-menu")
+            .left(px(left))
+            .top(px(top))
+            .w(px(WIDTH))
+            .child(
+                div()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .pb(px(5.))
+                    .child(ui::section_label(&tr!("编译引擎", "COMPILER"))),
+            );
+        for engine in [
+            Engine::Latexmk,
+            Engine::LatexmkXe,
+            Engine::XeLatex,
+            Engine::PdfLatex,
+        ] {
+            let supported = self.toolchain.supports(engine);
+            let selected = self.engine == engine;
+            let label = engine.label();
+            let mut item = div()
+                .id(ElementId::Name(
+                    format!("paper-engine-{}", engine.label()).into(),
+                ))
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(theme::RADIUS_CONTROL));
+            if supported {
+                item = item
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_engine(engine, cx)));
+            } else {
+                item = item.opacity(0.45);
+            }
+            item = item.child(
+                div()
+                    .w(px(12.))
+                    .flex()
+                    .justify_center()
+                    .when(selected, |slot| {
+                        slot.child(ui::icon("check", 10., theme::colors().accent))
+                    }),
+            );
+            item = item.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(theme::ui_text(9.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(if selected {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(label),
+            );
+            panel = panel.child(item);
+        }
+        self.menu_overlay(panel, cx)
+    }
+
+    fn layout_menu_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let mut panel = self
+            .menu_shell("paper-layout-menu")
+            .right(px(10.))
+            .top(px(f32::from(theme::TAB_BAR_H) + 6.))
+            .w(px(210.))
+            .child(
+                div()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .pb(px(5.))
+                    .child(ui::section_label(&tr!("布局选项", "LAYOUT"))),
+            );
+        for layout in [PaperLayout::Split, PaperLayout::Editor, PaperLayout::Pdf] {
+            let selected = self.layout == layout;
+            panel = panel.child(
+                div()
+                    .id(ElementId::Name(format!("paper-layout-{:?}", layout).into()))
+                    .h(px(30.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_layout(layout, cx)))
+                    .child(ui::icon(
+                        layout.icon(),
+                        12.,
+                        if selected {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(theme::ui_text(10.))
+                            .text_color(rgb(if selected {
+                                theme::colors().text_strong
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(layout.label()),
+                    )
+                    .when(selected, |item| {
+                        item.child(ui::icon("check", 11., theme::colors().accent))
+                    }),
+            );
+        }
+        self.menu_overlay(panel, cx)
+    }
 }
 
 impl Render for PaperWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let body = div().flex().flex_row().flex_1().min_h(px(0.));
+        let body = match self.layout {
+            PaperLayout::Split => body
+                .child(self.editor_pane(cx))
+                .child(self.preview_pane(false, cx)),
+            PaperLayout::Editor => body.child(self.editor_pane(cx)),
+            PaperLayout::Pdf => body.child(self.preview_pane(true, cx)),
+        };
+        let mut page = div()
+            .on_children_prepainted({
+                let origin = self.page_origin.clone();
+                move |children: Vec<Bounds<Pixels>>, _, _| {
+                    if let Some(bounds) = children.first() {
+                        origin.set(Some((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                        )));
+                    }
+                }
+            })
             .id("paper-workspace")
+            .relative()
             .w_full()
             .h_full()
             .flex()
@@ -1158,19 +1464,27 @@ impl Render for PaperWorkspace {
                         this.save(cx);
                         cx.stop_propagation();
                     }
+                    "escape" if this.engine_menu_open || this.layout_menu_open => {
+                        this.engine_menu_open = false;
+                        this.layout_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                     _ => {}
                 }
             }))
             .child(self.toolbar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(self.editor_pane(cx))
-                    .child(self.preview_pane(cx)),
-            )
+            .child(body);
+        if let Some(toast) = self.status_toast() {
+            page = page.child(toast);
+        }
+        if self.engine_menu_open {
+            page = page.child(self.engine_menu_overlay(cx));
+        }
+        if self.layout_menu_open {
+            page = page.child(self.layout_menu_overlay(cx));
+        }
+        page
     }
 }
 
