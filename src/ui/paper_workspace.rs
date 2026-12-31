@@ -424,6 +424,11 @@ pub struct PaperWorkspace {
     notes: Vec<papers::annotations::PaperNote>,
     notes_panel_open: bool,
     notes_font_scale: f32,
+    notes_panel_width: f32,
+    notes_drag: Option<(f32, f32)>,
+    editing_note: Option<u64>,
+    note_editor: Option<Entity<TextareaState>>,
+    note_editor_subscription: Option<Subscription>,
     page_slider_rect: Rc<Cell<Option<(f32, f32)>>>,
     page_slider_drag: bool,
     history_panel_open: bool,
@@ -588,6 +593,11 @@ impl PaperWorkspace {
             notes,
             notes_panel_open: false,
             notes_font_scale: 1.0,
+            notes_panel_width: 286.0,
+            notes_drag: None,
+            editing_note: None,
+            note_editor: None,
+            note_editor_subscription: None,
             page_slider_rect: Rc::new(Cell::new(None)),
             page_slider_drag: false,
             history_panel_open: false,
@@ -856,10 +866,10 @@ impl PaperWorkspace {
                 .spawn(async move {
                     let mut hits = Vec::new();
                     for page in 0..pages {
-                        if let Ok(words) = pdf::find_quote(&pdf, page, &query)
-                            && !words.is_empty()
-                        {
-                            hits.push((page, words));
+                        if let Ok(found) = pdf::find_quotes(&pdf, page, &query) {
+                            for words in found {
+                                hits.push((page, words));
+                            }
                         }
                     }
                     hits
@@ -1477,6 +1487,10 @@ impl PaperWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.show_reference && self.reference.page_index != self.page_index {
+            self.reference.page_index = self.page_index;
+            self.render_reference(cx);
+        }
         let Some((origin_x, origin_y, _, _)) = self.page_rect.get() else {
             return;
         };
@@ -2278,6 +2292,76 @@ impl PaperWorkspace {
         self.block_editor = None;
         self.block_editor_subscription = None;
         self.replace_source_range(previous.span.start, current.span.end, &joined, window, cx);
+    }
+
+    /// Enter at the end of a heading starts the paragraph below it.
+    fn enter_after_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (Some(index), Some(editor)) = (self.editing_block, self.block_editor.clone()) else {
+            return false;
+        };
+        if !matches!(
+            self.rich_blocks.get(index).map(|block| &block.kind),
+            Some(BlockKind::Section { .. })
+        ) {
+            return false;
+        }
+        let value = editor.read(cx).value().to_string();
+        let position = editor.read(cx).cursor_position();
+        let lines: Vec<&str> = value.split('\n').collect();
+        let last = lines.len().saturating_sub(1);
+        let at_end = position.line as usize == last
+            && position.character as usize
+                >= lines
+                    .get(last)
+                    .map(|line| line.chars().count())
+                    .unwrap_or(0);
+        if !at_end {
+            return false;
+        }
+        self.commit_block_edit(window, cx);
+        self.insert_paragraph(Some(index), window, cx);
+        true
+    }
+
+    fn wrap_block_selection(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.block_editor.clone() else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            let selected = editor.selected_value().to_string();
+            let text = format!("{prefix}{selected}{suffix}");
+            editor.replace(text, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn merge_previous_at_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.block_editor.clone() else {
+            return;
+        };
+        let position = editor.read(cx).cursor_position();
+        if position.line == 0 && position.character == 0 {
+            self.merge_block_with_previous(window, cx);
+        }
+    }
+
+    fn merge_next_at_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.block_editor.clone() else {
+            return;
+        };
+        let value = editor.read(cx).value().to_string();
+        let position = editor.read(cx).cursor_position();
+        let offset =
+            line_column_offset(&value, position.line as usize, position.character as usize);
+        if offset >= value.len() {
+            self.merge_block_with_next(window, cx);
+        }
     }
 
     /// Insert an editable paragraph after `after` (or before `\end{document}`).
@@ -3726,7 +3810,8 @@ impl PaperWorkspace {
             .gap_2()
             .pb(px(14.));
         for image in images {
-            let path = resolve_figure_path(&self.dir, image);
+            let path = figure_thumbnail(&self.tex_path, &self.dir, image)
+                .or_else(|| resolve_figure_path(&self.dir, image));
             match path {
                 Some(path) if is_thumbnail_path(&path) => {
                     if let Ok((width, height)) = image::image_dimensions(&path) {
@@ -4333,6 +4418,14 @@ impl PaperWorkspace {
                 if let Some(rect) = note.rects.first() {
                     view = view.child(
                         div()
+                            .id(ElementId::Name(
+                                format!("paper-note-badge-{}", note.id).into(),
+                            ))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notes_panel_open = true;
+                                cx.notify();
+                            }))
                             .absolute()
                             .left(px(rect.x * page.width * zoom - 8.))
                             .top(px(rect.y * page.height * zoom - 8.))
@@ -4395,11 +4488,8 @@ impl PaperWorkspace {
                         .bg(rgba((theme::colors().accent << 8) | 0x22)),
                 );
             }
-            if !self.pdf_search_hits.is_empty()
-                && let Some((_, words)) = self
-                    .pdf_search_hits
-                    .iter()
-                    .find(|(index, _)| *index == self.page_index)
+            if let Some((hit_page, words)) = self.pdf_search_hits.get(self.pdf_search_index)
+                && *hit_page == self.page_index
             {
                 for word in words {
                     view = view.child(
@@ -4485,6 +4575,9 @@ impl PaperWorkspace {
         }
         if self.history_panel_open {
             pane = pane.child(self.history_panel(cx));
+        }
+        if self.editing_note.is_some() {
+            pane = pane.child(self.note_editor_overlay(cx));
         }
         if self.show_log {
             pane = pane.child(self.log_panel(cx));
@@ -4626,6 +4719,150 @@ impl PaperWorkspace {
         )
     }
 
+    fn begin_note_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.notes.iter().find(|note| note.id == id) else {
+            return;
+        };
+        let text = note.note.clone();
+        let state = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx);
+            state.set_value(text, window, cx);
+            state
+        });
+        state.update(cx, |state, cx| state.focus(window, cx));
+        self.note_editor = Some(state);
+        self.note_editor_subscription = None;
+        self.editing_note = Some(id);
+        cx.notify();
+    }
+
+    fn save_note_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(editor)) = (self.editing_note, self.note_editor.clone()) else {
+            return;
+        };
+        let text = editor.read(cx).value().trim().to_string();
+        if let Some(note) = self.notes.iter_mut().find(|note| note.id == id) {
+            note.note = text;
+        }
+        if let Err(error) = papers::annotations::save(&self.tex_path, &self.notes) {
+            self.set_status(
+                format!(
+                    "{}: {error}",
+                    tr!("保存批注失败", "Saving annotation failed")
+                ),
+                cx,
+            );
+        }
+        self.editing_note = None;
+        self.note_editor = None;
+        self.note_editor_subscription = None;
+        cx.notify();
+    }
+
+    fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing_note = None;
+        self.note_editor = None;
+        self.note_editor_subscription = None;
+        cx.notify();
+    }
+
+    fn note_editor_overlay(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut card = div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .top(px(0.))
+            .bottom(px(0.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000060))
+            .child(
+                div()
+                    .w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p(px(12.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .bg(rgb(theme::colors().panel))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("编辑批注", "Edit annotation")),
+                    ),
+            );
+        if let Some(editor) = &self.note_editor {
+            card = card.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .p(px(6.))
+                    .child(
+                        Textarea::new(editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .min_h(px(120.))
+                            .text_size(theme::ui_text(9.5)),
+                    ),
+            );
+        }
+        card.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .id("paper-note-edit-cancel")
+                        .h(px(22.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_note_edit(cx)))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(tr!("取消", "Cancel")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("paper-note-edit-save")
+                        .h(px(22.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .bg(rgb(theme::colors().accent))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| this.save_note_edit(cx)))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .text_color(rgb(theme::colors().bg))
+                                .child(tr!("保存", "Save")),
+                        ),
+                ),
+        )
+    }
+
     fn remove_note(&mut self, id: u64, cx: &mut Context<Self>) {
         self.notes.retain(|note| note.id != id);
         if let Err(error) = papers::annotations::save(&self.tex_path, &self.notes) {
@@ -4747,6 +4984,8 @@ impl PaperWorkspace {
             let page = note.page;
             let quote = note.quote.clone();
             let body = note.note.clone();
+            let ai_quote = quote.clone();
+            let ai_body = body.clone();
             let orphaned = note.orphaned;
             list = list.child(
                 div()
@@ -4791,6 +5030,55 @@ impl PaperWorkspace {
                             .child(div().flex_1())
                             .child(
                                 div()
+                                    .id(ElementId::Name(format!("paper-note-ai-{id}").into()))
+                                    .h(px(17.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let mut text = ai_quote.clone();
+                                        if !ai_body.is_empty() {
+                                            text.push_str("\n\n");
+                                            text.push_str(&ai_body);
+                                        }
+                                        cx.emit(PaperEvent::AskAi {
+                                            text,
+                                            page: page + 1,
+                                            title: this.document_title.clone(),
+                                            path: this.main_tex.with_extension("pdf"),
+                                        });
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(7.5))
+                                            .text_color(rgb(theme::colors().accent))
+                                            .child("AI"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("paper-note-edit-{id}").into()))
+                                    .h(px(17.))
+                                    .w(px(17.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_note_edit(id, window, cx)
+                                    }))
+                                    .child(ui::icon("pencil", 9., theme::colors().faint)),
+                            )
+                            .child(
+                                div()
                                     .id(ElementId::Name(format!("paper-note-del-{id}").into()))
                                     .h(px(17.))
                                     .w(px(17.))
@@ -4831,7 +5119,8 @@ impl PaperWorkspace {
             .right(px(8.))
             .top(px(34.))
             .bottom(px(8.))
-            .w(px(286.))
+            .w(px(self.notes_panel_width))
+            .relative()
             .flex()
             .flex_col()
             .rounded(px(theme::RADIUS_CARD))
@@ -4839,6 +5128,40 @@ impl PaperWorkspace {
             .border_color(rgb(theme::colors().border))
             .bg(rgb(theme::colors().elevated))
             .shadow_lg()
+            .child(
+                div()
+                    .id("paper-notes-resize")
+                    .occlude()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .w(px(6.))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.notes_drag =
+                                Some((f32::from(event.position.x), this.notes_panel_width));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        let Some((start_x, start_width)) = this.notes_drag else {
+                            return;
+                        };
+                        let delta = f32::from(event.position.x) - start_x;
+                        this.notes_panel_width = (start_width - delta).clamp(220.0, 520.0);
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.notes_drag = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .w_full()
@@ -5835,9 +6158,32 @@ impl Render for PaperWorkspace {
                 let modifiers = event.keystroke.modifiers;
                 let with_command = modifiers.platform || modifiers.control;
                 match event.keystroke.key.as_str() {
+                    "b" if with_command && this.editing_block.is_some() => {
+                        this.wrap_block_selection("\\textbf{", "}", window, cx);
+                        cx.stop_propagation();
+                    }
+                    "i" if with_command && this.editing_block.is_some() => {
+                        this.wrap_block_selection("\\emph{", "}", window, cx);
+                        cx.stop_propagation();
+                    }
+                    "m" if with_command && this.editing_block.is_some() => {
+                        this.wrap_block_selection("$", "$", window, cx);
+                        cx.stop_propagation();
+                    }
+                    "backspace" if this.editing_block.is_some() => {
+                        this.merge_previous_at_start(window, cx);
+                    }
+                    "delete" if this.editing_block.is_some() => {
+                        this.merge_next_at_end(window, cx);
+                    }
+                    "enter" if this.editing_block.is_some() && !with_command => {
+                        if this.enter_after_heading(window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }
                     "enter" if with_command => {
                         if this.selection.is_some() {
-                            this.save_selection_note(false, window, cx);
+                            this.save_selection_note(modifiers.shift, window, cx);
                         } else if this.editing_block.is_some() {
                             this.commit_block_edit(window, cx);
                         } else {
@@ -5869,6 +6215,10 @@ impl Render for PaperWorkspace {
                         this.pdf_search_hits.clear();
                         cx.stop_propagation();
                         cx.notify();
+                    }
+                    "escape" if this.editing_note.is_some() => {
+                        this.cancel_note_edit(cx);
+                        cx.stop_propagation();
                     }
                     "escape" if this.selection.is_some() => {
                         this.cancel_selection(cx);
@@ -6046,6 +6396,48 @@ fn is_thumbnail_path(path: &Path) -> bool {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
             )
         })
+}
+
+/// Versioned thumbnail for a figure so replacing a same-named image reloads.
+/// PDF figures are rendered to their first page once.
+fn figure_thumbnail(tex_path: &Path, dir: &Path, image: &Path) -> Option<PathBuf> {
+    let resolved = resolve_figure_path(dir, image)?;
+    let modified = std::fs::metadata(&resolved)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in resolved.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let cache = crate::config::app_config_dir()
+        .join("paper_figures")
+        .join(format!("{hash:016x}-{modified}"));
+    if is_thumbnail_path(&resolved) {
+        std::fs::create_dir_all(&cache).ok()?;
+        let extension = resolved.extension()?.to_str()?.to_ascii_lowercase();
+        let output = cache.join(format!("figure.{extension}"));
+        if !output.is_file() {
+            std::fs::copy(&resolved, &output).ok()?;
+        }
+        return Some(output);
+    }
+    if resolved
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+    {
+        let output = cache.join("figure-page-1.png");
+        if output.is_file() {
+            return Some(output);
+        }
+        let rendered = crate::pdf::render_page_at(&resolved, 0, &cache, 2.0).ok()?;
+        return Some(rendered.png_path);
+    }
+    None
 }
 
 /// Resolve an `\includegraphics` path against the paper folder, trying the
