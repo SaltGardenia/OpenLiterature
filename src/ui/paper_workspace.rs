@@ -16,10 +16,12 @@ use std::{
 
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, Entity, EventEmitter, IntoElement,
-    MouseButton, MouseDownEvent, Pixels, Render, Stateful, Subscription, Task, Window, div, img,
-    prelude::*, px, relative, rgb, rgba,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, Stateful, Subscription, Task,
+    Window, div, img, prelude::*, px, relative, rgb, rgba,
 };
 use gpui_component::input::{Editor, EditorState, InputEvent, Position, Textarea, TextareaState};
+
+use super::text_input::TextInput;
 
 use crate::{
     i18n::tr,
@@ -42,6 +44,15 @@ pub enum PaperEvent {
         line: usize,
     },
     Error(String),
+    /// Send an annotation or selected sentence to the agent conversation.
+    AskAi {
+        text: String,
+        page: usize,
+        title: String,
+        path: PathBuf,
+    },
+    /// Switch the application language from the paper toolbar.
+    SetLanguage(crate::i18n::Lang),
 }
 
 impl EventEmitter<PaperEvent> for PaperWorkspace {}
@@ -144,6 +155,220 @@ struct PageImage {
     height: f32,
 }
 
+struct PdfThemePreset {
+    name: &'static str,
+    tint: u32,
+    alpha: u8,
+    surround: u32,
+}
+
+/// Ten light and ten dark reading themes. The tint is painted over the rendered
+/// page because GPUI images cannot be filtered directly.
+const PDF_THEMES: [PdfThemePreset; 20] = [
+    PdfThemePreset {
+        name: "跟随界面",
+        tint: 0x000000,
+        alpha: 0,
+        surround: 0,
+    },
+    PdfThemePreset {
+        name: "暖纸",
+        tint: 0xf4e8d0,
+        alpha: 30,
+        surround: 0xfaf3e4,
+    },
+    PdfThemePreset {
+        name: "象牙",
+        tint: 0xfff6e0,
+        alpha: 26,
+        surround: 0xfffaf0,
+    },
+    PdfThemePreset {
+        name: "沙色",
+        tint: 0xe8d9bd,
+        alpha: 34,
+        surround: 0xf1e6d2,
+    },
+    PdfThemePreset {
+        name: "淡灰",
+        tint: 0xe6e6e6,
+        alpha: 30,
+        surround: 0xf2f2f2,
+    },
+    PdfThemePreset {
+        name: "薄荷",
+        tint: 0xdff0e6,
+        alpha: 30,
+        surround: 0xedf7f1,
+    },
+    PdfThemePreset {
+        name: "雾蓝",
+        tint: 0xdfe8f5,
+        alpha: 30,
+        surround: 0xedf3fa,
+    },
+    PdfThemePreset {
+        name: "薰衣草",
+        tint: 0xe8e0f2,
+        alpha: 30,
+        surround: 0xf4eff9,
+    },
+    PdfThemePreset {
+        name: "玫瑰",
+        tint: 0xf5e2e2,
+        alpha: 30,
+        surround: 0xfaf0f0,
+    },
+    PdfThemePreset {
+        name: "青瓷",
+        tint: 0xd9ecec,
+        alpha: 30,
+        surround: 0xeaf5f5,
+    },
+    PdfThemePreset {
+        name: "炭黑",
+        tint: 0x101010,
+        alpha: 200,
+        surround: 0x1a1a1a,
+    },
+    PdfThemePreset {
+        name: "石墨",
+        tint: 0x1c1f24,
+        alpha: 196,
+        surround: 0x23262b,
+    },
+    PdfThemePreset {
+        name: "深蓝",
+        tint: 0x0f1b2d,
+        alpha: 196,
+        surround: 0x17243a,
+    },
+    PdfThemePreset {
+        name: "墨绿",
+        tint: 0x10201a,
+        alpha: 196,
+        surround: 0x18291f,
+    },
+    PdfThemePreset {
+        name: "酒红",
+        tint: 0x241016,
+        alpha: 196,
+        surround: 0x2c1920,
+    },
+    PdfThemePreset {
+        name: "深紫",
+        tint: 0x1c1024,
+        alpha: 196,
+        surround: 0x241830,
+    },
+    PdfThemePreset {
+        name: "棕褐",
+        tint: 0x241c14,
+        alpha: 196,
+        surround: 0x2c2419,
+    },
+    PdfThemePreset {
+        name: "午夜",
+        tint: 0x0b0b12,
+        alpha: 202,
+        surround: 0x121219,
+    },
+    PdfThemePreset {
+        name: "灰蓝",
+        tint: 0x161c22,
+        alpha: 196,
+        surround: 0x1d252c,
+    },
+    PdfThemePreset {
+        name: "墨黑",
+        tint: 0x000000,
+        alpha: 210,
+        surround: 0x0d0d0d,
+    },
+];
+
+const PDF_PAPERS: [(&str, u32); 12] = [
+    ("白", 0xffffff),
+    ("米", 0xfbf4e6),
+    ("象牙", 0xfff8ea),
+    ("浅灰", 0xf0f0f0),
+    ("薄荷", 0xeaf5ee),
+    ("雾蓝", 0xeaf1f8),
+    ("炭", 0x1b1b1b),
+    ("石墨", 0x24282d),
+    ("藏青", 0x152033),
+    ("墨绿", 0x152820),
+    ("酒红", 0x2a161c),
+    ("纯黑", 0x0a0a0a),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlineMode {
+    Wheel,
+    Timeline,
+}
+
+impl OutlineMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wheel => tr!("滚轮", "Wheel"),
+            Self::Timeline => tr!("时间线", "Timeline"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OutlineEntry {
+    level: u8,
+    title: String,
+    line: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewSizing {
+    /// Beside the editor in the split layout.
+    Side,
+    /// Alone in the PDF-only layout.
+    Full,
+    /// Sharing the PDF area with the reference pane.
+    Flex,
+}
+
+#[derive(Clone, Debug)]
+struct PageSelection {
+    page: usize,
+    start: usize,
+    end: usize,
+    text: String,
+    rects: Vec<(f32, f32, f32, f32)>,
+}
+
+/// Secondary PDF pane used as a reference while writing.
+struct ReferencePane {
+    page_index: usize,
+    page: Option<PageImage>,
+    rendering: bool,
+    zoom: f32,
+    fit_width: bool,
+    generation: u64,
+    task: Option<Task<()>>,
+}
+
+impl ReferencePane {
+    fn new(window_width: Rc<Cell<Option<f32>>>) -> Self {
+        let _ = window_width;
+        Self {
+            page_index: 0,
+            page: None,
+            rendering: false,
+            zoom: 1.0,
+            fit_width: true,
+            generation: 0,
+            task: None,
+        }
+    }
+}
+
 pub struct PaperWorkspace {
     dir: PathBuf,
     tex_path: PathBuf,
@@ -167,6 +392,42 @@ pub struct PaperWorkspace {
     page: Option<PageImage>,
     rendering: bool,
     render_generation: u64,
+    /// Bumped per compile so cached page images never mix builds.
+    pdf_version: u64,
+    reference: ReferencePane,
+    reference_width: Rc<Cell<f32>>,
+    /// Fraction of the PDF area used by the reference pane.
+    pdf_split: f32,
+    pdf_drag: Option<(f32, f32)>,
+    pdf_area_width: Rc<Cell<f32>>,
+    show_reference: bool,
+    pdf_search_open: bool,
+    pdf_search_input: Entity<TextInput>,
+    pdf_search_query: String,
+    pdf_search_hits: Vec<(usize, Vec<crate::pdf::TextWord>)>,
+    pdf_search_index: usize,
+    pdf_searching: bool,
+    pdf_search_task: Option<Task<()>>,
+    pdf_outline_open: bool,
+    pdf_outline_mode: OutlineMode,
+    outline_entries: Vec<OutlineEntry>,
+    pdf_theme: usize,
+    pdf_paper: usize,
+    pdf_appearance_open: bool,
+    page_words: Vec<crate::pdf::TextWord>,
+    selection_drag: Option<(usize, usize)>,
+    selection_box: bool,
+    box_drag: Option<(f32, f32, f32, f32)>,
+    selection: Option<PageSelection>,
+    comment_editor: Option<Entity<TextareaState>>,
+    comment_subscription: Option<Subscription>,
+    notes: Vec<papers::annotations::PaperNote>,
+    notes_panel_open: bool,
+    notes_font_scale: f32,
+    page_slider_rect: Rc<Cell<Option<(f32, f32)>>>,
+    page_slider_drag: bool,
+    history_panel_open: bool,
+    history_lines: Vec<String>,
     zoom: f32,
     /// When set, the preview keeps the page fitted to the pane width instead
     /// of using the manual zoom.
@@ -248,6 +509,8 @@ impl PaperWorkspace {
                 .language("tex")
                 .default_value(source.clone())
         });
+        let notes = papers::annotations::load(&tex_path);
+        let pdf_search_input = cx.new(|cx| TextInput::new(tr!("搜索 PDF", "Search PDF"), cx));
         let editor_subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
@@ -295,6 +558,40 @@ impl PaperWorkspace {
             page: None,
             rendering: false,
             render_generation: 0,
+            pdf_version: 0,
+            reference: ReferencePane::new(Rc::new(Cell::new(None))),
+            reference_width: Rc::new(Cell::new(0.0)),
+            pdf_split: 0.5,
+            pdf_drag: None,
+            pdf_area_width: Rc::new(Cell::new(0.0)),
+            show_reference: true,
+            pdf_search_open: false,
+            pdf_search_input,
+            pdf_search_query: String::new(),
+            pdf_search_hits: Vec::new(),
+            pdf_search_index: 0,
+            pdf_searching: false,
+            pdf_search_task: None,
+            pdf_outline_open: false,
+            pdf_outline_mode: OutlineMode::Wheel,
+            outline_entries: Vec::new(),
+            pdf_theme: 0,
+            pdf_paper: 0,
+            pdf_appearance_open: false,
+            page_words: Vec::new(),
+            selection_drag: None,
+            selection_box: false,
+            box_drag: None,
+            selection: None,
+            comment_editor: None,
+            comment_subscription: None,
+            notes,
+            notes_panel_open: false,
+            notes_font_scale: 1.0,
+            page_slider_rect: Rc::new(Cell::new(None)),
+            page_slider_drag: false,
+            history_panel_open: false,
+            history_lines: Vec::new(),
             zoom: 1.0,
             fit_width: true,
             layout: PaperLayout::Split,
@@ -328,6 +625,7 @@ impl PaperWorkspace {
             _editor_subscription: editor_subscription,
         };
         workspace.load_pdf(cx);
+        workspace.load_reference(cx);
         workspace
     }
 
@@ -399,6 +697,7 @@ impl PaperWorkspace {
                 self.page_count = count;
                 self.page_index = self.page_index.min(count - 1);
                 self.render_page(cx);
+                self.relocate_notes(cx);
             }
             _ => {
                 self.page = None;
@@ -414,23 +713,39 @@ impl PaperWorkspace {
         self.render_generation = self.render_generation.wrapping_add(1);
         let generation = self.render_generation;
         let page_index = self.page_index;
-        let cache_root = paper_preview_dir(&self.tex_path);
-        let version = format!("g{generation}");
-        let cache = cache_root.join(&version);
-        let prune_root = cache_root.clone();
-        let keep = version.clone();
+        let cache = paper_preview_dir(&self.tex_path).join(format!("v{}", self.pdf_version));
+        let theme_index = self.pdf_theme.min(PDF_THEMES.len() - 1);
+        let tint = PDF_THEMES[theme_index].tint;
         self.rendering = true;
+        self.page_words.clear();
+        self.selection = None;
+        self.selection_drag = None;
         self.render_task = Some(cx.spawn(async move |this, cx| {
             let rendered = cx
                 .background_executor()
                 .spawn(async move {
-                    pdf::render_page_at(&pdf_path, page_index, &cache, 2.2).map(|rendered| {
-                        PageImage {
-                            path: rendered.png_path,
-                            width: rendered.width as f32 / rendered.scale,
-                            height: rendered.height as f32 / rendered.scale,
-                        }
-                    })
+                    let page =
+                        pdf::render_page_at(&pdf_path, page_index, &cache, 2.2).map(|rendered| {
+                            let mut path = rendered.png_path;
+                            if theme_index >= 10 {
+                                let themed = cache.join(format!(
+                                    "page-{}-dark-t{theme_index}.png",
+                                    page_index + 1
+                                ));
+                                if let Some(generated) =
+                                    papers::pdf_theme::themed_page(&path, &themed, tint, true)
+                                {
+                                    path = generated;
+                                }
+                            }
+                            PageImage {
+                                path,
+                                width: rendered.width as f32 / rendered.scale,
+                                height: rendered.height as f32 / rendered.scale,
+                            }
+                        });
+                    let words = pdf::extract_text(&pdf_path, page_index).unwrap_or_default();
+                    (page, words)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -438,15 +753,224 @@ impl PaperWorkspace {
                     return;
                 }
                 this.rendering = false;
-                if let Ok(page) = rendered {
+                let (page, words) = rendered;
+                if let Ok(page) = page {
                     this.page = Some(page);
-                    // The preview images are versioned so recompiling the same
-                    // paper never reuses a cached path; old versions can go.
-                    prune_preview_versions(&prune_root, &keep);
+                }
+                this.page_words = words;
+                this.mark_orphans_on_page();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reference_effective_zoom(&self) -> f32 {
+        let some_page = self.reference.page.as_ref();
+        if !self.reference.fit_width {
+            return self.reference.zoom;
+        }
+        let Some(page) = some_page else {
+            return self.reference.zoom;
+        };
+        let available = self.reference_width.get() - 28.0;
+        if available > 60.0 && page.width > 1.0 {
+            (available / page.width).clamp(0.35, 3.0)
+        } else {
+            self.reference.zoom
+        }
+    }
+
+    fn load_reference(&mut self, cx: &mut Context<Self>) {
+        if self.pdf_path.is_none() || self.page_count == 0 {
+            self.reference.page = None;
+            self.reference.rendering = false;
+            return;
+        }
+        self.reference.page_index = self
+            .reference
+            .page_index
+            .min(self.page_count.saturating_sub(1));
+        self.render_reference(cx);
+    }
+
+    fn refresh_outline(&mut self) {
+        let blocks = tex::parse_blocks(&self.source);
+        self.outline_entries.clear();
+        for block in blocks {
+            if let BlockKind::Section { level, title } = &block.kind {
+                let line = self.source[..block.span.start.min(self.source.len())]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count()
+                    + 1;
+                self.outline_entries.push(OutlineEntry {
+                    level: *level,
+                    title: inline_plain(title),
+                    line,
+                });
+            }
+        }
+    }
+
+    fn jump_to_outline(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf_path.clone() else {
+            return;
+        };
+        let Some(point) =
+            papers::forward_search(&self.toolchain, &self.dir, &pdf, &self.main_tex, line, 0)
+        else {
+            self.set_status(
+                tr!("SyncTeX 未找到对应页", "SyncTeX found no page").to_string(),
+                cx,
+            );
+            return;
+        };
+        self.page_index = (point.page as usize)
+            .saturating_sub(1)
+            .min(self.page_count.saturating_sub(1));
+        self.render_page(cx);
+        cx.notify();
+    }
+
+    fn run_pdf_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.pdf_search_input.read(cx).content().trim().to_string();
+        self.pdf_search_query = query.clone();
+        self.pdf_search_hits.clear();
+        self.pdf_search_index = 0;
+        if query.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(pdf) = self.pdf_path.clone() else {
+            return;
+        };
+        let pages = self.page_count;
+        if pages == 0 {
+            return;
+        }
+        self.pdf_searching = true;
+        cx.notify();
+        self.pdf_search_task = Some(cx.spawn(async move |this, cx| {
+            let hits = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut hits = Vec::new();
+                    for page in 0..pages {
+                        if let Ok(words) = pdf::find_quote(&pdf, page, &query)
+                            && !words.is_empty()
+                        {
+                            hits.push((page, words));
+                        }
+                    }
+                    hits
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pdf_searching = false;
+                this.pdf_search_hits = hits;
+                this.pdf_search_index = 0;
+                if let Some((page, _)) = this.pdf_search_hits.first().cloned() {
+                    this.page_index = page;
+                    this.render_page(cx);
+                } else {
+                    this.set_status(tr!("没有找到匹配内容", "No matches").to_string(), cx);
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn step_pdf_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.pdf_search_hits.is_empty() {
+            self.run_pdf_search(cx);
+            return;
+        }
+        let count = self.pdf_search_hits.len();
+        self.pdf_search_index = if forward {
+            (self.pdf_search_index + 1) % count
+        } else {
+            (self.pdf_search_index + count - 1) % count
+        };
+        let page = self.pdf_search_hits[self.pdf_search_index].0;
+        if page != self.page_index {
+            self.page_index = page;
+            self.render_page(cx);
+        }
+        cx.notify();
+    }
+
+    fn render_reference(&mut self, cx: &mut Context<Self>) {
+        let Some(pdf_path) = self.pdf_path.clone() else {
+            return;
+        };
+        if self.page_count == 0 {
+            return;
+        }
+        self.reference.generation = self.reference.generation.wrapping_add(1);
+        let generation = self.reference.generation;
+        let page_index = self.reference.page_index;
+        let cache = paper_preview_dir(&self.tex_path).join(format!("v{}", self.pdf_version));
+        let theme_index = self.pdf_theme.min(PDF_THEMES.len() - 1);
+        let tint = PDF_THEMES[theme_index].tint;
+        self.reference.rendering = true;
+        self.reference.task = Some(cx.spawn(async move |this, cx| {
+            let rendered = cx
+                .background_executor()
+                .spawn(async move {
+                    pdf::render_page_at(&pdf_path, page_index, &cache, 2.2).map(|rendered| {
+                        let mut path = rendered.png_path;
+                        if theme_index >= 10 {
+                            let themed = cache
+                                .join(format!("page-{}-dark-t{theme_index}.png", page_index + 1));
+                            if let Some(generated) =
+                                papers::pdf_theme::themed_page(&path, &themed, tint, true)
+                            {
+                                path = generated;
+                            }
+                        }
+                        PageImage {
+                            path,
+                            width: rendered.width as f32 / rendered.scale,
+                            height: rendered.height as f32 / rendered.scale,
+                        }
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reference.generation != generation {
+                    return;
+                }
+                this.reference.rendering = false;
+                if let Ok(page) = rendered {
+                    this.reference.page = Some(page);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn change_reference_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.page_count == 0 {
+            return;
+        }
+        let next = (self.reference.page_index as isize + delta)
+            .clamp(0, self.page_count.saturating_sub(1) as isize) as usize;
+        if next == self.reference.page_index {
+            return;
+        }
+        self.reference.page_index = next;
+        self.render_reference(cx);
+        cx.notify();
+    }
+
+    /// Double-clicking the reference pane brings the main pane to the same page.
+    fn sync_primary_to_reference(&mut self, cx: &mut Context<Self>) {
+        if self.reference.page_index == self.page_index {
+            return;
+        }
+        self.page_index = self.reference.page_index;
+        self.render_page(cx);
+        cx.notify();
     }
 
     pub fn compile(&mut self, cx: &mut Context<Self>) {
@@ -488,8 +1012,14 @@ impl PaperWorkspace {
             if let Some(pdf) = result.pdf.clone() {
                 self.pdf_path = Some(pdf);
             }
+            self.pdf_version = self.pdf_version.wrapping_add(1);
+            let keep = format!("v{}", self.pdf_version);
+            prune_preview_versions(&paper_preview_dir(&self.tex_path), &keep);
             self.page_index = 0;
+            self.reference.page_index = 0;
+            self.reference.page = None;
             self.load_pdf(cx);
+            self.load_reference(cx);
         } else {
             self.phase = CompilePhase::Failed;
             self.show_log = true;
@@ -532,6 +1062,22 @@ impl PaperWorkspace {
     fn set_layout(&mut self, layout: PaperLayout, cx: &mut Context<Self>) {
         self.layout = layout;
         self.layout_menu_open = false;
+        cx.notify();
+    }
+
+    fn set_page_from_slider(&mut self, position_x: f32, cx: &mut Context<Self>) {
+        let Some((origin, width)) = self.page_slider_rect.get() else {
+            return;
+        };
+        if width <= 1.0 || self.page_count <= 1 {
+            return;
+        }
+        let fraction = ((position_x - origin) / width).clamp(0.0, 1.0);
+        let page = (fraction * (self.page_count - 1) as f32).round() as usize;
+        if page != self.page_index {
+            self.page_index = page;
+            self.render_page(cx);
+        }
         cx.notify();
     }
 
@@ -621,6 +1167,310 @@ impl PaperWorkspace {
     /// Double-click in the PDF → source line. The page rectangle is in window
     /// coordinates, so the click turns into PDF points by dropping the page
     /// origin and undoing the zoom.
+    fn page_point(&self, position: gpui::Point<Pixels>) -> Option<(f32, f32)> {
+        let (origin_x, origin_y, _, _) = self.page_rect.get()?;
+        let zoom = self.effective_zoom();
+        let x = (f32::from(position.x) - origin_x) / zoom;
+        let y = (f32::from(position.y) - origin_y) / zoom;
+        (x >= 0.0 && y >= 0.0).then_some((x, y))
+    }
+
+    fn start_selection(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.page_words.is_empty() {
+            return;
+        }
+        let Some((x, y)) = self.page_point(event.position) else {
+            return;
+        };
+        let Some(page) = &self.page else {
+            return;
+        };
+        let chars = papers::selection::flatten(&self.page_words);
+        let Some(index) = papers::selection::nearest(&chars, x / page.width, y / page.height)
+        else {
+            return;
+        };
+        self.selection = None;
+        self.selection_drag = Some((index, index));
+        cx.notify();
+    }
+
+    fn drag_selection(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some((x0, y0, _, _)) = self.box_drag {
+            let Some((x, y)) = self.page_point(event.position) else {
+                return;
+            };
+            let Some(page) = &self.page else {
+                return;
+            };
+            let next = (x0, y0, x / page.width, y / page.height);
+            if self.box_drag != Some(next) {
+                self.box_drag = Some(next);
+                cx.notify();
+            }
+            return;
+        }
+        let Some((start, _)) = self.selection_drag else {
+            return;
+        };
+        if self.page_words.is_empty() {
+            return;
+        }
+        let Some((x, y)) = self.page_point(event.position) else {
+            return;
+        };
+        let Some(page) = &self.page else {
+            return;
+        };
+        let chars = papers::selection::flatten(&self.page_words);
+        let Some(index) = papers::selection::nearest(&chars, x / page.width, y / page.height)
+        else {
+            return;
+        };
+        let next = (start, index);
+        if self.selection_drag != Some(next) {
+            self.selection_drag = Some(next);
+            cx.notify();
+        }
+    }
+
+    fn finish_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((x0, y0, x1, y1)) = self.box_drag.take() {
+            if self.page_words.is_empty() || (x0 - x1).abs() < 0.002 || (y0 - y1).abs() < 0.002 {
+                cx.notify();
+                return;
+            }
+            let chars = papers::selection::flatten(&self.page_words);
+            let (text, rects) = papers::selection::boxed(&chars, x0, y0, x1, y1);
+            if text.trim().is_empty() {
+                cx.notify();
+                return;
+            }
+            let state = cx.new(|cx| {
+                let mut state = TextareaState::new(window, cx);
+                state.set_value("", window, cx);
+                state
+            });
+            state.update(cx, |state, cx| state.focus(window, cx));
+            self.comment_editor = Some(state);
+            self.selection = Some(PageSelection {
+                page: self.page_index,
+                start: 0,
+                end: 0,
+                text,
+                rects,
+            });
+            cx.notify();
+            return;
+        }
+        let Some((start, end)) = self.selection_drag.take() else {
+            return;
+        };
+        if start == end || self.page_words.is_empty() {
+            cx.notify();
+            return;
+        }
+        let chars = papers::selection::flatten(&self.page_words);
+        let (text, rects) = papers::selection::range(&chars, start, end);
+        if text.trim().is_empty() {
+            cx.notify();
+            return;
+        }
+        let state = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx);
+            state.set_value("", window, cx);
+            state
+        });
+        state.update(cx, |state, cx| state.focus(window, cx));
+        self.comment_editor = Some(state);
+        self.selection = Some(PageSelection {
+            page: self.page_index,
+            start: start.min(end),
+            end: start.max(end),
+            text,
+            rects,
+        });
+        cx.notify();
+    }
+
+    fn cancel_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection = None;
+        self.selection_drag = None;
+        self.box_drag = None;
+        self.comment_editor = None;
+        self.comment_subscription = None;
+        cx.notify();
+    }
+
+    fn mark_orphans_on_page(&mut self) {
+        let text: String = self
+            .page_words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<String>()
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        for note in self
+            .notes
+            .iter_mut()
+            .filter(|note| note.page == self.page_index)
+        {
+            let needle: String = note
+                .quote
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if !needle.is_empty() {
+                note.orphaned = !text.contains(&needle);
+            }
+        }
+    }
+
+    /// Search other pages for annotations whose quote moved after a recompile.
+    fn relocate_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf_path.clone() else {
+            return;
+        };
+        if self.page_count == 0 {
+            return;
+        }
+        let notes = self.notes.clone();
+        let pages = self.page_count;
+        cx.spawn(async move |this, cx| {
+            let relocated = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut moved = Vec::new();
+                    for note in notes {
+                        if note.quote.trim().is_empty() {
+                            continue;
+                        }
+                        let found = (0..pages).find_map(|page| {
+                            if page == note.page {
+                                return None;
+                            }
+                            pdf::find_quote(&pdf, page, &note.quote)
+                                .ok()
+                                .filter(|words| !words.is_empty())
+                                .map(|words| (page, words))
+                        });
+                        if let Some((page, words)) = found {
+                            moved.push((note.id, page, words));
+                        }
+                    }
+                    moved
+                })
+                .await;
+            if relocated.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                for (id, page, words) in relocated {
+                    if let Some(note) = this.notes.iter_mut().find(|note| note.id == id) {
+                        note.page = page;
+                        note.orphaned = false;
+                        note.rects = words
+                            .iter()
+                            .map(|word| papers::annotations::NoteRect {
+                                x: word.x,
+                                y: word.y,
+                                w: word.w,
+                                h: word.h,
+                            })
+                            .collect();
+                    }
+                }
+                let _ = papers::annotations::save(&this.tex_path, &this.notes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_selection_note(&mut self, attach: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.clone() else {
+            return;
+        };
+        let note = self
+            .comment_editor
+            .as_ref()
+            .map(|editor| editor.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let source_line = self.pdf_path.as_ref().and_then(|_| {
+            let rect = selection.rects.first()?;
+            let page = self.page.as_ref()?;
+            let pdf = self.main_tex.with_extension("pdf");
+            papers::inverse_search(
+                &self.toolchain,
+                &self.dir,
+                &pdf,
+                selection.page + 1,
+                (rect.0 + rect.2 / 2.0) * page.width,
+                (rect.1 + rect.3 / 2.0) * page.height,
+            )
+            .map(|source| source.line)
+        });
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let note_entry = papers::annotations::PaperNote {
+            id: papers::annotations::next_id(&self.notes),
+            page: selection.page,
+            quote: selection.text.clone(),
+            note: note.clone(),
+            rects: selection
+                .rects
+                .iter()
+                .map(|(x, y, w, h)| papers::annotations::NoteRect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                })
+                .collect(),
+            color: theme::colors().yellow,
+            source_line,
+            created,
+            orphaned: false,
+        };
+        self.notes.push(note_entry);
+        if let Err(error) = papers::annotations::save(&self.tex_path, &self.notes) {
+            self.set_status(
+                format!(
+                    "{}: {error}",
+                    tr!("保存批注失败", "Saving annotation failed")
+                ),
+                cx,
+            );
+        } else {
+            self.set_status(tr!("批注已保存", "Annotation saved").to_string(), cx);
+        }
+        if attach {
+            let mut text = selection.text.clone();
+            if !note.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&note);
+            }
+            cx.emit(PaperEvent::AskAi {
+                text,
+                page: selection.page + 1,
+                title: self.document_title.clone(),
+                path: self.main_tex.with_extension("pdf"),
+            });
+        }
+        let _ = window;
+        self.selection = None;
+        self.selection_drag = None;
+        self.comment_editor = None;
+        self.comment_subscription = None;
+        self.notes_panel_open = true;
+        cx.notify();
+    }
+
     fn inverse_search(
         &mut self,
         event: &MouseDownEvent,
@@ -946,40 +1796,71 @@ impl PaperWorkspace {
                     .child(ui::icon("external-link", 12., theme::colors().muted)),
             );
         }
-        bar = bar.child(
-            div()
-                .id("paper-layout")
-                .h(px(24.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap_1()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .border_1()
-                .border_color(rgb(theme::colors().border))
-                .bg(rgb(if self.layout_menu_open {
-                    theme::colors().active
-                } else {
-                    theme::colors().panel
-                }))
-                .cursor_pointer()
-                .tooltip(ui::tooltip(tr!("布局选项", "Layout options")))
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.layout_menu_open = !this.layout_menu_open;
-                    this.engine_menu_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .child(ui::icon("columns", 11., theme::colors().muted))
-                .child(
-                    div()
-                        .text_size(theme::ui_text(9.5))
-                        .text_color(rgb(theme::colors().text))
-                        .child(tr!("布局", "Layout")),
-                )
-                .child(ui::icon("chevron-down", 8., theme::colors().faint)),
-        );
+        bar = bar
+            .child(
+                div()
+                    .id("paper-layout")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .bg(rgb(if self.layout_menu_open {
+                        theme::colors().active
+                    } else {
+                        theme::colors().panel
+                    }))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("布局选项", "Layout options")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.layout_menu_open = !this.layout_menu_open;
+                        this.engine_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(ui::icon("columns", 11., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("布局", "Layout")),
+                    )
+                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+            )
+            .child(
+                div()
+                    .id("paper-language-toggle")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .bg(rgb(theme::colors().panel))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!("切换中 / EN", "Toggle 中 / EN")))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = if crate::i18n::is_zh() {
+                            crate::i18n::Lang::En
+                        } else {
+                            crate::i18n::Lang::Zh
+                        };
+                        cx.emit(PaperEvent::SetLanguage(next));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child("中/EN"),
+                    ),
+            );
         bar
     }
 
@@ -996,6 +1877,7 @@ impl PaperWorkspace {
 
     fn rebuild_rich(&mut self, cx: &mut Context<Self>) {
         self.rich_blocks = tex::parse_blocks(&self.source);
+        self.refresh_outline();
         self.revision_plan = papers::revision::plan(
             &self.rich_blocks,
             &self.baseline_blocks,
@@ -1081,6 +1963,33 @@ impl PaperWorkspace {
             cx.emit(PaperEvent::Error(message));
             cx.notify();
             return;
+        }
+        let changed = self
+            .revision_plan
+            .blocks
+            .iter()
+            .filter(|entry| entry.is_some())
+            .count();
+        let added: usize = self
+            .revision_plan
+            .blocks
+            .iter()
+            .flatten()
+            .map(|entry| entry.added)
+            .sum();
+        let removed: usize = self
+            .revision_plan
+            .blocks
+            .iter()
+            .flatten()
+            .map(|entry| entry.removed)
+            .sum();
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let entry =
+            format!("## {stamp} 推送\n\n- 修订段落：{changed}\n- 字符：+{added} −{removed}\n");
+        let _ = papers::history::append(&self.dir, &entry);
+        if self.history_panel_open {
+            self.history_lines = papers::history::recent(&self.dir, 160);
         }
         self.source = merged.clone();
         self.disk_source = merged.clone();
@@ -1817,6 +2726,287 @@ impl PaperWorkspace {
                     .text_color(rgb(theme::colors().muted))
                     .child(label),
             )
+    }
+
+    fn pdf_area(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let split = self.pdf_split;
+        div()
+            .on_children_prepainted({
+                let width = self.pdf_area_width.clone();
+                move |children: Vec<Bounds<Pixels>>, _, _| {
+                    let total: f32 = children
+                        .iter()
+                        .map(|bounds| f32::from(bounds.size.width))
+                        .sum();
+                    if total > 120.0 {
+                        width.set(total);
+                    }
+                }
+            })
+            .id("paper-pdf-area")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .child(self.reference_pane(split, cx))
+            .child(self.pdf_divider(cx))
+            .child(self.preview_pane(PreviewSizing::Flex, cx))
+    }
+
+    fn pdf_divider(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("paper-pdf-divider")
+            .occlude()
+            .w(px(6.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.pdf_drag = Some((f32::from(event.position.x), this.pdf_split));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let Some((start_x, start_split)) = this.pdf_drag else {
+                    return;
+                };
+                let total = this.pdf_area_width.get();
+                if total <= 1.0 {
+                    return;
+                }
+                let delta = (f32::from(event.position.x) - start_x) / total;
+                this.pdf_split = (start_split + delta).clamp(0.18, 0.82);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pdf_drag = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(28.))
+                    .rounded_full()
+                    .bg(rgb(theme::colors().border_soft)),
+            )
+    }
+
+    fn reference_pane(&mut self, split: f32, cx: &mut Context<Self>) -> Div {
+        let page_label = if self.page_count == 0 {
+            tr!("无预览", "No preview").to_string()
+        } else {
+            format!("{} / {}", self.reference.page_index + 1, self.page_count)
+        };
+        let zoom_label = format!("{:.0}%", self.reference_effective_zoom() * 100.0);
+        let mut pane = div()
+            .w(relative(split))
+            .min_w(px(180.))
+            .flex()
+            .flex_col()
+            .h_full()
+            .border_r_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("参考", "Reference")),
+                    )
+                    .child(
+                        div()
+                            .id("paper-ref-prev")
+                            .h(px(20.))
+                            .w(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.change_reference_page(-1, cx)),
+                            )
+                            .child(ui::icon("chevron-left", 10., theme::colors().muted)),
+                    )
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .text_align(gpui::TextAlign::Center)
+                            .text_size(theme::ui_text(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().muted))
+                            .child(page_label),
+                    )
+                    .child(
+                        div()
+                            .id("paper-ref-next")
+                            .h(px(20.))
+                            .w(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.change_reference_page(1, cx)),
+                            )
+                            .child(ui::icon("chevron-right", 10., theme::colors().muted)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-ref-zoom-out")
+                            .h(px(20.))
+                            .w(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reference.fit_width = false;
+                                this.reference.zoom =
+                                    (this.reference_effective_zoom() / 1.15).clamp(0.35, 3.0);
+                                cx.notify();
+                            }))
+                            .child(ui::icon("minus", 10., theme::colors().muted)),
+                    )
+                    .child(
+                        div()
+                            .id("paper-ref-zoom-label")
+                            .h(px(20.))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reference.fit_width = false;
+                                this.reference.zoom = if this.reference_effective_zoom() > 1.1 {
+                                    1.0
+                                } else {
+                                    1.2
+                                };
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::ui_text(8.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(zoom_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("paper-ref-zoom-in")
+                            .h(px(20.))
+                            .w(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reference.fit_width = false;
+                                this.reference.zoom =
+                                    (this.reference_effective_zoom() * 1.15).clamp(0.35, 3.0);
+                                cx.notify();
+                            }))
+                            .child(ui::icon("plus", 10., theme::colors().muted)),
+                    ),
+            );
+        let mut body = div()
+            .on_children_prepainted({
+                let width = self.reference_width.clone();
+                move |children: Vec<Bounds<Pixels>>, window, cx| {
+                    if let Some(bounds) = children.first() {
+                        let measured = f32::from(bounds.size.width);
+                        if measured > 60.0 && (width.get() - measured).abs() > 0.5 {
+                            width.set(measured);
+                            cx.notify(window.current_view());
+                        }
+                    }
+                }
+            })
+            .id("paper-ref-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_scroll()
+            .bg(rgb(theme::colors().panel_alt))
+            .py(px(12.));
+        if let Some(page) = &self.reference.page {
+            let zoom = self.reference_effective_zoom();
+            let width = page.width * zoom;
+            let height = page.height * zoom;
+            let view = div()
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .rounded_sm()
+                .overflow_hidden()
+                .shadow_lg()
+                .bg(rgb(PDF_PAPERS[self.pdf_paper.min(PDF_PAPERS.len() - 1)].1))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            this.sync_primary_to_reference(cx);
+                        }
+                    }),
+                )
+                .child(img(page.path.clone()).w(px(width)).h(px(height)));
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w(px(width + 24.))
+                    .flex()
+                    .justify_center()
+                    .child(view),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(if self.reference.rendering {
+                                tr!("正在渲染页面…", "Rendering page…").to_string()
+                            } else {
+                                tr!("编译后在这里参考 PDF", "Compile to open a reference PDF")
+                                    .to_string()
+                            }),
+                    ),
+            );
+        }
+        pane = pane.child(body);
+        pane
     }
 
     fn editor_pane(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2642,7 +3832,7 @@ impl PaperWorkspace {
             .child(source.to_string())
     }
 
-    fn preview_pane(&mut self, full_width: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn preview_pane(&mut self, sizing: PreviewSizing, cx: &mut Context<Self>) -> impl IntoElement {
         let page_label = if self.page_count == 0 {
             tr!("无预览", "No preview").to_string()
         } else {
@@ -2663,12 +3853,18 @@ impl PaperWorkspace {
                 }
             })
             .id("paper-preview-pane")
-            .when(full_width, |pane| pane.w_full())
-            .when(!full_width, |pane| pane.w(relative(0.46)).min_w(px(260.)))
+            .when(sizing == PreviewSizing::Full, |pane| pane.w_full())
+            .when(sizing == PreviewSizing::Side, |pane| {
+                pane.w(relative(0.46)).min_w(px(260.))
+            })
+            .when(sizing == PreviewSizing::Flex, |pane| {
+                pane.flex_1().min_w(px(220.))
+            })
+            .relative()
             .flex()
             .flex_col()
             .h_full()
-            .when(!full_width, |pane| {
+            .when(sizing != PreviewSizing::Flex, |pane| {
                 pane.border_l_1()
                     .border_color(rgb(theme::colors().border_soft))
             })
@@ -2717,17 +3913,333 @@ impl PaperWorkspace {
                             .on_click(cx.listener(|this, _, _, cx| this.change_page(1, cx)))
                             .child(ui::icon("chevron-right", 10., theme::colors().muted)),
                     )
+                    .when(
+                        self.page_count > 1 && self.layout != PaperLayout::Split,
+                        |header| {
+                            let progress = if self.page_count > 1 {
+                                self.page_index as f32 / (self.page_count - 1) as f32
+                            } else {
+                                0.0
+                            };
+                            header.child(
+                                div()
+                                    .on_children_prepainted({
+                                        let rect = self.page_slider_rect.clone();
+                                        move |children: Vec<Bounds<Pixels>>, _, _| {
+                                            if let Some(bounds) = children.first() {
+                                                rect.set(Some((
+                                                    f32::from(bounds.origin.x),
+                                                    f32::from(bounds.size.width),
+                                                )));
+                                            }
+                                        }
+                                    })
+                                    .id("paper-page-slider")
+                                    .w(px(84.))
+                                    .h(px(16.))
+                                    .relative()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                            this.page_slider_drag = true;
+                                            this.set_page_from_slider(
+                                                f32::from(event.position.x),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        |this, event: &MouseMoveEvent, _, cx| {
+                                            if this.page_slider_drag {
+                                                this.set_page_from_slider(
+                                                    f32::from(event.position.x),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.page_slider_drag = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.))
+                                            .right(px(0.))
+                                            .top(px(6.))
+                                            .h(px(3.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::colors().border_soft)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(progress * 78.))
+                                            .top(px(3.))
+                                            .w(px(8.))
+                                            .h(px(9.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::colors().accent)),
+                                    ),
+                            )
+                        },
+                    )
                     .child(div().flex_1())
-                    .when(self.layout != PaperLayout::Pdf, |header| {
-                        header.child(
-                            div()
-                                .text_size(theme::ui_text(8.5))
-                                .text_color(rgb(theme::colors().faint))
-                                .child(tr!(
-                                    "双击 PDF 定位源码",
-                                    "Double-click the PDF to find source"
-                                )),
-                        )
+                    .when(self.pdf_search_open, |header| {
+                        let count = if self.pdf_searching {
+                            tr!("搜索中…", "Searching…").to_string()
+                        } else if self.pdf_search_hits.is_empty() {
+                            "0".to_string()
+                        } else {
+                            format!(
+                                "{}/{}",
+                                self.pdf_search_index + 1,
+                                self.pdf_search_hits.len()
+                            )
+                        };
+                        header
+                            .child(
+                                div()
+                                    .w(px(156.))
+                                    .h(px(22.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border_soft))
+                                    .bg(rgb(theme::colors().panel))
+                                    .child(self.pdf_search_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(48.))
+                                    .text_align(gpui::TextAlign::Center)
+                                    .text_size(theme::ui_text(8.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(count),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-search-prev")
+                                    .h(px(20.))
+                                    .w(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.step_pdf_search(false, cx)
+                                        }),
+                                    )
+                                    .child(ui::icon("chevron-left", 10., theme::colors().muted)),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-search-next")
+                                    .h(px(20.))
+                                    .w(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.step_pdf_search(true, cx)
+                                        }),
+                                    )
+                                    .child(ui::icon("chevron-right", 10., theme::colors().muted)),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-search-close")
+                                    .h(px(20.))
+                                    .w(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pdf_search_open = false;
+                                        this.pdf_search_query.clear();
+                                        this.pdf_search_hits.clear();
+                                        cx.notify();
+                                    }))
+                                    .child(ui::icon("x", 10., theme::colors().muted)),
+                            )
+                    })
+                    .when(true, |header| {
+                        header
+                            .when(
+                                !self.pdf_search_open && self.layout != PaperLayout::Pdf,
+                                |header| {
+                                    header.child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().faint))
+                                            .child(tr!(
+                                                "双击 PDF 定位源码",
+                                                "Double-click the PDF to find source"
+                                            )),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .id("paper-box-select")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .when(self.selection_box, |button| {
+                                        button.bg(rgb(theme::colors().selection))
+                                    })
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selection_box = !this.selection_box;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(if self.selection_box {
+                                                theme::colors().accent
+                                            } else {
+                                                theme::colors().muted
+                                            }))
+                                            .child(tr!("框选", "Box")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-history-toggle")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.history_panel_open = !this.history_panel_open;
+                                        if this.history_panel_open {
+                                            this.history_lines =
+                                                papers::history::recent(&this.dir, 160);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(tr!("历史", "History")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-notes-toggle")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.notes_panel_open = !this.notes_panel_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(if self.notes.is_empty() {
+                                                tr!("批注", "Notes").to_string()
+                                            } else {
+                                                format!(
+                                                    "{} {}",
+                                                    tr!("批注", "Notes"),
+                                                    self.notes.len()
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-appearance-toggle")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pdf_appearance_open = !this.pdf_appearance_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(tr!("阅读", "Reading")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-outline-toggle")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pdf_outline_open = !this.pdf_outline_open;
+                                        if this.pdf_outline_open {
+                                            this.refresh_outline();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(tr!("目录", "Outline")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-search-open")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pdf_search_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child(ui::icon("search", 11., theme::colors().muted)),
+                            )
                     }),
             );
 
@@ -2736,7 +4248,11 @@ impl PaperWorkspace {
             .flex_1()
             .min_h(px(0.))
             .overflow_scroll()
-            .bg(rgb(theme::colors().panel_alt))
+            .bg(if self.pdf_theme > 0 {
+                rgb(PDF_THEMES[self.pdf_theme.min(PDF_THEMES.len() - 1)].surround)
+            } else {
+                rgb(theme::colors().panel_alt)
+            })
             .py(px(16.));
         if let Some(page) = &self.page {
             let zoom = self.effective_zoom();
@@ -2753,16 +4269,150 @@ impl PaperWorkspace {
                 .rounded_sm()
                 .overflow_hidden()
                 .shadow_lg()
-                .bg(rgb(0xffffff))
+                .bg(rgb(PDF_PAPERS[self.pdf_paper.min(PDF_PAPERS.len() - 1)].1))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         if event.click_count >= 2 {
                             this.inverse_search(event, window, cx);
+                        } else {
+                            this.start_selection(event, cx);
                         }
                     }),
                 )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    this.drag_selection(event, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.finish_selection(window, cx)),
+                )
+                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    if !(event.modifiers.platform || event.modifiers.control) {
+                        return;
+                    }
+                    let delta = f32::from(event.delta.pixel_delta(px(1.)).y);
+                    if delta.abs() < 0.1 {
+                        return;
+                    }
+                    this.fit_width = false;
+                    this.zoom =
+                        (this.zoom * if delta > 0.0 { 1.08 } else { 0.92 }).clamp(0.35, 3.0);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
                 .child(img(page.path.clone()).w(px(width)).h(px(height)));
+            let theme = &PDF_THEMES[self.pdf_theme.min(PDF_THEMES.len() - 1)];
+            if theme.alpha > 0 && self.pdf_theme < 10 {
+                view = view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba((theme.tint << 8) | u32::from(theme.alpha))),
+                );
+            }
+            for (note_index, note) in self
+                .notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| note.page == self.page_index)
+            {
+                for rect in &note.rects {
+                    view = view.child(
+                        div()
+                            .absolute()
+                            .left(px(rect.x * page.width * zoom))
+                            .top(px(rect.y * page.height * zoom))
+                            .w(px(rect.w * page.width * zoom))
+                            .h(px(rect.h * page.height * zoom))
+                            .bg(rgba((theme::colors().yellow << 8) | 0x33))
+                            .border_1()
+                            .border_color(rgba((theme::colors().yellow << 8) | 0x88)),
+                    );
+                }
+                if let Some(rect) = note.rects.first() {
+                    view = view.child(
+                        div()
+                            .absolute()
+                            .left(px(rect.x * page.width * zoom - 8.))
+                            .top(px(rect.y * page.height * zoom - 8.))
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded_full()
+                            .bg(rgb(theme::colors().yellow))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(8.))
+                            .text_color(rgb(0x222222))
+                            .child((note_index + 1).to_string()),
+                    );
+                }
+            }
+            let live_selection = self
+                .selection
+                .as_ref()
+                .filter(|selection| selection.page == self.page_index);
+            let drag_rects = self
+                .selection_drag
+                .filter(|(start, end)| start != end)
+                .and_then(|(start, end)| {
+                    if self.page_words.is_empty() {
+                        return None;
+                    }
+                    let chars = papers::selection::flatten(&self.page_words);
+                    Some(papers::selection::range(&chars, start, end).1)
+                });
+            let selection_rects = live_selection
+                .map(|selection| selection.rects.as_slice())
+                .or(drag_rects.as_deref())
+                .unwrap_or(&[]);
+            for (x, y, w, h) in selection_rects {
+                view = view.child(
+                    div()
+                        .absolute()
+                        .left(px(x * page.width * zoom))
+                        .top(px(y * page.height * zoom))
+                        .w(px(w * page.width * zoom))
+                        .h(px(h * page.height * zoom))
+                        .bg(rgba((theme::colors().accent << 8) | 0x55)),
+                );
+            }
+            if let Some((x0, y0, x1, y1)) = self.box_drag {
+                let left = x0.min(x1) * page.width * zoom;
+                let top = y0.min(y1) * page.height * zoom;
+                let width = (x0 - x1).abs() * page.width * zoom;
+                let height = (y0 - y1).abs() * page.height * zoom;
+                view = view.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .h(px(height))
+                        .border_1()
+                        .border_color(rgb(theme::colors().accent))
+                        .bg(rgba((theme::colors().accent << 8) | 0x22)),
+                );
+            }
+            if !self.pdf_search_hits.is_empty()
+                && let Some((_, words)) = self
+                    .pdf_search_hits
+                    .iter()
+                    .find(|(index, _)| *index == self.page_index)
+            {
+                for word in words {
+                    view = view.child(
+                        div()
+                            .absolute()
+                            .left(px(word.x * page.width * zoom))
+                            .top(px(word.y * page.height * zoom))
+                            .w(px(word.w * page.width * zoom))
+                            .h(px(word.h * page.height * zoom))
+                            .bg(rgba((theme::colors().yellow << 8) | 0x66)),
+                    );
+                }
+            }
             if has_marker && let Some((_, marker)) = &self.sync_marker {
                 view = view.child(
                     div()
@@ -2821,10 +4471,744 @@ impl PaperWorkspace {
             );
         }
         pane = pane.child(body);
+        if self.pdf_outline_open {
+            pane = pane.relative().child(self.pdf_outline_panel(cx));
+        }
+        if self.pdf_appearance_open {
+            pane = pane.relative().child(self.pdf_appearance_panel(cx));
+        }
+        if self.selection.is_some() {
+            pane = pane.child(self.selection_popup(cx));
+        }
+        if self.notes_panel_open {
+            pane = pane.child(self.notes_panel(cx));
+        }
+        if self.history_panel_open {
+            pane = pane.child(self.history_panel(cx));
+        }
         if self.show_log {
             pane = pane.child(self.log_panel(cx));
         }
         pane
+    }
+
+    fn selection_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(selection) = &self.selection else {
+            return div();
+        };
+        let quote = selection.text.clone();
+        let page = selection.page + 1;
+        let mut card = div()
+            .absolute()
+            .left(px(16.))
+            .bottom(px(16.))
+            .w(px(360.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().elevated))
+            .shadow_lg()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                format!("第 {page} 页 · 添加批注"),
+                                format!("Page {page} · Add annotation")
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-note-cancel")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_selection(cx)))
+                            .child(ui::icon("x", 10., theme::colors().muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_h(px(64.))
+                    .overflow_hidden()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .p(px(6.))
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(13.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(quote),
+            );
+        if let Some(editor) = &self.comment_editor {
+            card = card.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .bg(rgb(theme::colors().panel))
+                    .p(px(6.))
+                    .child(
+                        Textarea::new(editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .min_h(px(64.))
+                            .text_size(theme::ui_text(9.5)),
+                    ),
+            );
+        }
+        card.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("paper-note-attach")
+                        .h(px(22.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_selection_note(true, window, cx)
+                        }))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .text_color(rgb(theme::colors().accent))
+                                .child(tr!("附加到 Agent", "Attach to Agent")),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("paper-note-save")
+                        .h(px(22.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .bg(rgb(theme::colors().accent))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_selection_note(false, window, cx)
+                        }))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .text_color(rgb(theme::colors().bg))
+                                .child(tr!("保存批注", "Save annotation")),
+                        ),
+                ),
+        )
+    }
+
+    fn remove_note(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.notes.retain(|note| note.id != id);
+        if let Err(error) = papers::annotations::save(&self.tex_path, &self.notes) {
+            self.set_status(
+                format!(
+                    "{}: {error}",
+                    tr!("保存批注失败", "Saving annotation failed")
+                ),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn history_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut lines = div().w_full().flex().flex_col().gap_1();
+        if self.history_lines.is_empty() {
+            lines = lines.child(
+                div()
+                    .p(px(10.))
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("还没有写作历史", "No writing history yet")),
+            );
+        }
+        for (index, line) in self.history_lines.iter().enumerate() {
+            let heading = line.starts_with('#');
+            lines = lines.child(
+                div()
+                    .id(ElementId::Name(format!("paper-history-{index}").into()))
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .text_size(theme::ui_text(if heading { 8.5 } else { 8. }))
+                    .line_height(theme::ui_text(12.))
+                    .text_color(rgb(if heading {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .child(line.trim_start_matches('#').trim().to_string()),
+            );
+        }
+        div()
+            .absolute()
+            .right(px(8.))
+            .top(px(34.))
+            .bottom(px(8.))
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().elevated))
+            .shadow_lg()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("写作历史", "Writing history")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-history-close")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history_panel_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 10., theme::colors().muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("paper-history-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .child(lines),
+            )
+    }
+
+    fn notes_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut list = div().w_full().flex().flex_col().gap_1();
+        if self.notes.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(10.))
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("还没有批注", "No annotations yet")),
+            );
+        }
+        for note in &self.notes {
+            let id = note.id;
+            let page = note.page;
+            let quote = note.quote.clone();
+            let body = note.note.clone();
+            let orphaned = note.orphaned;
+            list = list.child(
+                div()
+                    .id(ElementId::Name(format!("paper-note-{id}").into()))
+                    .w_full()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if page < this.page_count {
+                            this.page_index = page;
+                            this.render_page(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.))
+                                    .font_family(theme::MONO)
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(format!("第 {} 页", page + 1)),
+                            )
+                            .when(orphaned, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(theme::ui_text(8.))
+                                        .text_color(rgb(theme::colors().red))
+                                        .child(tr!("原文已移动", "Text moved")),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("paper-note-del-{id}").into()))
+                                    .h(px(17.))
+                                    .w(px(17.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.remove_note(id, cx)),
+                                    )
+                                    .child(ui::icon("trash", 9., theme::colors().faint)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(theme::ui_text(8.5 * self.notes_font_scale))
+                            .line_height(theme::ui_text(12. * self.notes_font_scale))
+                            .text_color(rgb(theme::colors().text))
+                            .child(quote),
+                    )
+                    .when(!body.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .text_size(theme::ui_text(8.5))
+                                .line_height(theme::ui_text(12.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(body),
+                        )
+                    }),
+            );
+        }
+        div()
+            .absolute()
+            .right(px(8.))
+            .top(px(34.))
+            .bottom(px(8.))
+            .w(px(286.))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().elevated))
+            .shadow_lg()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!(
+                                format!("批注 · {}", self.notes.len()),
+                                format!("Annotations · {}", self.notes.len())
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-notes-smaller")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notes_font_scale =
+                                    (this.notes_font_scale - 0.1).clamp(0.8, 1.6);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child("A-"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("paper-notes-larger")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notes_font_scale =
+                                    (this.notes_font_scale + 0.1).clamp(0.8, 1.6);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child("A+"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("paper-notes-close")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notes_panel_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 10., theme::colors().muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("paper-notes-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .child(list),
+            )
+    }
+
+    fn pdf_appearance_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut themes = div().w_full().flex().flex_wrap().gap_1();
+        for (index, preset) in PDF_THEMES.iter().enumerate() {
+            let selected = self.pdf_theme == index;
+            themes = themes.child(
+                div()
+                    .id(ElementId::Name(format!("paper-theme-{index}").into()))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border_soft
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pdf_theme = index;
+                        this.render_page(cx);
+                        this.render_reference(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .h(px(10.))
+                            .rounded_full()
+                            .bg(rgb(if index == 0 {
+                                theme::colors().panel
+                            } else if index > 9 {
+                                preset.tint
+                            } else {
+                                preset.surround
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(preset.name),
+                    ),
+            );
+        }
+        let mut papers = div().w_full().flex().flex_wrap().gap_1();
+        for (index, (name, color)) in PDF_PAPERS.iter().enumerate() {
+            let selected = self.pdf_paper == index;
+            papers = papers.child(
+                div()
+                    .id(ElementId::Name(format!("paper-bg-{index}").into()))
+                    .w(px(26.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().border_soft
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pdf_paper = index;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded_full()
+                            .bg(rgb(*color))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border_soft)),
+                    )
+                    .tooltip(ui::tooltip(*name)),
+            );
+        }
+        div()
+            .absolute()
+            .right(px(8.))
+            .top(px(34.))
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().elevated))
+            .shadow_lg()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("PDF 阅读主题", "PDF reading theme")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-appearance-close")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pdf_appearance_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 10., theme::colors().muted)),
+                    ),
+            )
+            .child(themes)
+            .child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!("纸张背景", "Paper background")),
+            )
+            .child(papers)
+    }
+
+    fn pdf_outline_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mode = self.pdf_outline_mode;
+        let mut entries = div().w_full().flex().flex_col();
+        if self.outline_entries.is_empty() {
+            entries = entries.child(
+                div()
+                    .p(px(10.))
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(tr!("文档里还没有章节", "No sections yet")),
+            );
+        }
+        for entry in &self.outline_entries {
+            let line = entry.line;
+            let indent = f32::from(entry.level.saturating_sub(1)) * 10.0;
+            let mut row = div()
+                .id(ElementId::Name(format!("paper-outline-{line}").into()))
+                .w_full()
+                .h(px(22.))
+                .pl(px(8. + indent))
+                .pr(px(8.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to_outline(line, cx)));
+            if mode == OutlineMode::Timeline {
+                row = row.child(
+                    div().w(px(8.)).flex().justify_center().child(
+                        div()
+                            .w(px(5.))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(rgb(theme::colors().accent)),
+                    ),
+                );
+            }
+            entries = entries.child(
+                row.child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_size(theme::ui_text(8.5))
+                        .text_color(rgb(if entry.level <= 1 {
+                            theme::colors().text_strong
+                        } else {
+                            theme::colors().muted
+                        }))
+                        .child(entry.title.clone()),
+                ),
+            );
+        }
+        div()
+            .absolute()
+            .left(px(8.))
+            .top(px(34.))
+            .w(px(230.))
+            .max_h(relative(0.72))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().elevated))
+            .shadow_lg()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("目录", "Outline")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-outline-mode")
+                            .h(px(19.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pdf_outline_mode = match this.pdf_outline_mode {
+                                    OutlineMode::Wheel => OutlineMode::Timeline,
+                                    OutlineMode::Timeline => OutlineMode::Wheel,
+                                };
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(mode.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("paper-outline-close")
+                            .h(px(19.))
+                            .w(px(19.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pdf_outline_open = false;
+                                cx.notify();
+                            }))
+                            .child(ui::icon("x", 10., theme::colors().muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("paper-outline-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .py(px(4.))
+                    .child(entries),
+            )
     }
 
     /// Small toast at the page's bottom-right corner, independent of which
@@ -3418,9 +5802,15 @@ impl Render for PaperWorkspace {
         let body = match self.layout {
             PaperLayout::Split => body
                 .child(self.editor_pane(cx))
-                .child(self.preview_pane(false, cx)),
+                .child(self.preview_pane(PreviewSizing::Side, cx)),
             PaperLayout::Editor => body.child(self.editor_pane(cx)),
-            PaperLayout::Pdf => body.child(self.preview_pane(true, cx)),
+            PaperLayout::Pdf => {
+                if self.show_reference {
+                    body.child(self.pdf_area(cx))
+                } else {
+                    body.child(self.preview_pane(PreviewSizing::Full, cx))
+                }
+            }
         };
         let mut page = div()
             .on_children_prepainted({
@@ -3446,7 +5836,9 @@ impl Render for PaperWorkspace {
                 let with_command = modifiers.platform || modifiers.control;
                 match event.keystroke.key.as_str() {
                     "enter" if with_command => {
-                        if this.editing_block.is_some() {
+                        if this.selection.is_some() {
+                            this.save_selection_note(false, window, cx);
+                        } else if this.editing_block.is_some() {
                             this.commit_block_edit(window, cx);
                         } else {
                             this.compile(cx);
@@ -3459,6 +5851,27 @@ impl Render for PaperWorkspace {
                         } else {
                             this.save(cx);
                         }
+                        cx.stop_propagation();
+                    }
+                    "f" if with_command => {
+                        this.pdf_search_open = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" if this.pdf_search_open => {
+                        let forward = !modifiers.shift;
+                        this.step_pdf_search(forward, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" if this.pdf_search_open => {
+                        this.pdf_search_open = false;
+                        this.pdf_search_query.clear();
+                        this.pdf_search_hits.clear();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "escape" if this.selection.is_some() => {
+                        this.cancel_selection(cx);
                         cx.stop_propagation();
                     }
                     "escape" if this.editing_block.is_some() => {

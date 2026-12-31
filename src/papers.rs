@@ -15,9 +15,13 @@ use std::time::Instant;
 
 use crate::i18n::tr;
 
+pub mod annotations;
+pub mod history;
 pub mod math;
 pub mod merge;
+pub mod pdf_theme;
 pub mod revision;
+pub mod selection;
 pub mod tex;
 pub mod tidy;
 
@@ -525,27 +529,59 @@ pub fn compile(
         .unwrap_or_else(|| "main".to_string());
     let pdf = dir.join(format!("{stem}.pdf"));
 
-    let command = compile_command(engine, toolchain, &file_name);
-    let output = match command {
-        Ok(mut command) => {
-            command.current_dir(dir);
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            command.output()
-        }
+    let run = || -> std::io::Result<std::process::Output> {
+        let mut command = compile_command(engine, toolchain, &file_name)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        command.current_dir(dir);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.output()
+    };
+    let output = match run() {
+        Ok(output) => output,
         Err(error) => {
             return CompileResult {
                 success: false,
-                log: format!("{}\n", error),
+                log: format!("{error}\n"),
                 pdf: None,
                 elapsed_ms: started.elapsed().as_millis(),
             };
         }
     };
+    let aux = dir.join(format!("{stem}.aux"));
+    let first_log = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    let retry = !output.status.success()
+        && aux.is_file()
+        && (first_log.contains(".aux")
+            || first_log.contains("Emergency stop")
+            || first_log.contains("corrupt"));
+    let (output, retried) = if retry {
+        let _ = fs::remove_file(&aux);
+        match run() {
+            Ok(output) => (output, true),
+            Err(error) => {
+                return CompileResult {
+                    success: false,
+                    log: format!("{error}\n"),
+                    pdf: None,
+                    elapsed_ms: started.elapsed().as_millis(),
+                };
+            }
+        }
+    } else {
+        (output, false)
+    };
     let elapsed_ms = started.elapsed().as_millis();
-    match output {
+    match Ok::<_, std::io::Error>(output) {
         Ok(output) => {
             let mut log = String::new();
             log.push_str(&format!("$ {}\n", engine.label()));
+            if retried {
+                log.push_str(tr!(
+                    "（辅助文件损坏，已重建并重试）\n",
+                    "(auxiliary files rebuilt, retried)\n"
+                ));
+            }
             log.push_str(&String::from_utf8_lossy(&output.stdout));
             let stderr = String::from_utf8_lossy(&output.stderr);
             if !stderr.trim().is_empty() {

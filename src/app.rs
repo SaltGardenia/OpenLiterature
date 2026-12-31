@@ -2179,6 +2179,7 @@ struct OpenLiterature {
     /// Inverse-search hit in another file of a paper project. The render pass
     /// opens (or focuses) that file's tab and moves the caret.
     pending_paper_open: Option<(PathBuf, usize)>,
+    pending_paper_language: Option<i18n::Lang>,
     /// Last tab drawn by the render pass. Re-entering a reading tab refreshes
     /// its Markdown pane from disk.
     rendered_active_tab: Option<u64>,
@@ -3013,6 +3014,7 @@ impl OpenLiterature {
             pending_graph_note: None,
             pending_reading_mode: None,
             pending_paper_open: None,
+            pending_paper_language: None,
             rendered_active_tab: Some(1),
             columns: load_columns(),
             table_scroll: ScrollHandle::new(),
@@ -5622,6 +5624,22 @@ impl OpenLiterature {
                         cx.notify();
                     }
                     PaperEvent::Error(error) => this.set_status(error.clone(), cx),
+                    PaperEvent::SetLanguage(language) => {
+                        this.pending_paper_language = Some(*language);
+                        cx.notify();
+                    }
+                    PaperEvent::AskAi {
+                        text,
+                        page,
+                        title,
+                        path,
+                    } => this.ask_ai_about_pdf_selection(
+                        text.clone(),
+                        *page,
+                        title.clone(),
+                        path.clone(),
+                        cx,
+                    ),
                     PaperEvent::OpenSource { path, line } => {
                         this.pending_paper_open = Some((path.clone(), *line));
                         cx.notify();
@@ -11542,6 +11560,9 @@ impl OpenLiterature {
 
 impl Render for OpenLiterature {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(language) = self.pending_paper_language.take() {
+            self.set_language(language, window, cx);
+        }
         if self.pending_open_settings {
             self.pending_open_settings = false;
             self.open_settings(window, cx);
