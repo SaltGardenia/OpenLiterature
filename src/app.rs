@@ -3439,6 +3439,16 @@ impl OpenLiterature {
             let id = tab.id;
             self.activate_tab(id);
         } else {
+            // The Agent opens in its own workspace pane on the right instead of
+            // taking a tab in the pane the user is currently working in.
+            let target = if self.pane(self.active_pane).is_some() {
+                self.active_pane
+            } else {
+                Self::first_leaf(&self.pane_root)
+            };
+            if self.pane(target).is_none() {
+                return;
+            }
             let id = self.next_tab_id;
             self.next_tab_id += 1;
             self.tabs.push(Tab {
@@ -3446,7 +3456,7 @@ impl OpenLiterature {
                 kind: PageKind::Agent,
                 content: None,
             });
-            self.activate_tab(id);
+            self.split_pane_with(target, SplitAxis::Horizontal, false, Some(id), cx);
         }
         self.search_menu_open = false;
         cx.notify();
