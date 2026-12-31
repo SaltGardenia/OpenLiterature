@@ -971,7 +971,12 @@ impl AutomationPage {
                 theme::colors().text
             }))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(active, |element| {
+                element.hover(|style| style.bg(rgb(theme::colors().selection)))
+            })
+            .when(!active, |element| {
+                element.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .on_click(cx.listener(on_click))
             .child(label.into())
             .into_any_element()

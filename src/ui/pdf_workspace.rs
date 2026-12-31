@@ -1496,7 +1496,7 @@ impl PdfWorkspace {
                         .border_1()
                         .border_color(rgba((theme::colors().accent << 8) | 0x45))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(rgba((theme::colors().accent << 8) | 0x28)))
+                        .hover(|style| style.opacity(0.85))
                         .tooltip(ui::tooltip(tr!(
                             "左侧 PDF、右侧 Markdown 并排阅读",
                             "Read the PDF and Markdown side by side"
@@ -2237,8 +2237,11 @@ impl PdfWorkspace {
                     .bg(rgba((theme::colors().accent << 8) | 0x22))
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
+                    .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
             })
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(!selected, |button| {
+                button.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .tooltip(ui::tooltip(Self::annotation_kind_label(kind)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selection_annotation_mode = kind;
@@ -2746,8 +2749,11 @@ impl PdfWorkspace {
                                 .bg(rgba((theme::colors().accent << 8) | 0x22))
                                 .border_1()
                                 .border_color(rgb(theme::colors().accent))
+                                .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
                         })
-                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .when(!selected, |button| {
+                            button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                        })
                         .tooltip(ui::tooltip(Self::annotation_kind_label(annotation_kind)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_annotation_kind(id, annotation_kind, cx);

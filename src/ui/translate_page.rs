@@ -726,7 +726,7 @@ impl TranslatePage {
                             theme::colors().border_soft
                         }))
                         .cursor_pointer()
-                        .hover(|style| style.border_color(rgb(theme::colors().accent)))
+                        .hover(|style| style.border_color(rgb(theme::colors().muted)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_agent(provider_id.clone(), model_id.clone(), cx);
                         }))
@@ -784,7 +784,7 @@ impl TranslatePage {
                 theme::colors().border_soft
             }))
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::colors().accent)))
+            .hover(|style| style.border_color(rgb(theme::colors().muted)))
             .on_click(cx.listener(|this, _, _, cx| this.choose_google(cx)))
             .child(ui::icon(
                 "globe",
@@ -896,7 +896,12 @@ impl TranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_target(code, cx)))
                     .child(
                         div()
@@ -957,7 +962,12 @@ impl TranslatePage {
                     theme::colors().border_soft
                 }))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .when(active, |element| {
+                    element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                })
+                .when(!active, |element| {
+                    element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(action, cx)))
                 .when(active, |style| {
                     style.child(ui::icon("check", 9., theme::colors().accent))

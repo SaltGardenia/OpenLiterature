@@ -1353,7 +1353,12 @@ impl CitationGraphPage {
                         theme::colors().border
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
                     .child(
                         div()
@@ -2090,7 +2095,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_layout(layout, cx)))
                     .child(
                         div()
@@ -2124,7 +2134,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_color_mode(mode, cx)))
                     .child(
                         div()
@@ -2485,7 +2500,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.tab != tab {
                             this.tab = tab;
@@ -2664,7 +2684,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(selected, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!selected, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.select(id.clone(), cx);
                         if event.click_count() == 2 {
@@ -2774,7 +2799,12 @@ impl CitationGraphPage {
                         theme::colors().panel
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(self.in_library_only, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!self.in_library_only, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.in_library_only = !this.in_library_only;
                         cx.notify();

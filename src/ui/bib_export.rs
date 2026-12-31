@@ -613,7 +613,12 @@ impl BibExportPage {
                         theme::colors().border
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_scope(target.clone(), cx);
                     }))
@@ -826,7 +831,12 @@ impl BibExportPage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_formula(formula, cx)))
                     .child(
                         div()
@@ -907,7 +917,12 @@ impl BibExportPage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(action, cx)))
                     .child(
                         div()
@@ -1080,7 +1095,12 @@ impl BibExportPage {
                                 theme::colors().border_soft
                             }))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .when(self.config.auto_update, |element| {
+                                element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                            })
+                            .when(!self.config.auto_update, |element| {
+                                element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_update(cx)))
                             .child(
                                 div()
