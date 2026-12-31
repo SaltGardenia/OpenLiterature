@@ -279,6 +279,13 @@ impl GraphView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            let cleared = self.pan_drag.take().is_some() | self.drag.take().is_some();
+            if cleared {
+                cx.notify();
+            }
+            return;
+        }
         if let Some((start, pan_start)) = self.pan_drag {
             if !event.dragging() {
                 return;
@@ -598,7 +605,7 @@ impl Render for GraphView {
                             .bg(rgb(dot_color))
                             .border_2()
                             .border_color(rgb(theme::colors().bg))
-                            .hover(|style| style.border_color(rgb(theme::colors().accent))),
+                            .hover(|style| style.border_color(rgb(theme::colors().muted))),
                     )
                     .child(
                         div()
@@ -654,6 +661,11 @@ impl Render for GraphView {
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 this.on_scroll(event, cx);
+            }))
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _, cx| {
+                let factor = (1.0 + event.delta).clamp(0.8, 1.25);
+                this.set_zoom((this.zoom * factor).clamp(0.45, 2.6), cx);
+                cx.stop_propagation();
             }))
             .child(
                 canvas(
@@ -852,9 +864,13 @@ impl Render for GraphView {
                             .rounded_sm()
                             .cursor_pointer()
                             .when(self.settings_open, |button| {
-                                button.bg(rgb(theme::colors().active))
+                                button
+                                    .bg(rgb(theme::colors().selection))
+                                    .hover(|style| style.bg(rgb(theme::colors().selection)))
                             })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .when(!self.settings_open, |button| {
+                                button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                            })
                             .tooltip(tooltip(tr!("外观与力度", "Appearance & forces")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_open = !this.settings_open;

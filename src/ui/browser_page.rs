@@ -32,6 +32,12 @@ pub enum BrowserEvent {
         title: String,
         anchor: Point<Pixels>,
     },
+    /// The user pressed the import button on an Overleaf project page.
+    OverleafImport {
+        project_id: String,
+        project_url: String,
+        title: String,
+    },
 }
 
 impl EventEmitter<BrowserEvent> for BrowserPage {}
@@ -58,7 +64,13 @@ impl BrowserPage {
             .filter(|url| is_web_url(url))
             .map(ToOwned::to_owned);
         let page_url = initial.as_deref().unwrap_or("about:blank");
-        let created = WebPage::new(window, cx, page_url, None, crate::net::web_proxy());
+        let created = WebPage::new(
+            window,
+            cx,
+            page_url,
+            Some(ui::overleaf_page::SCRIPT),
+            crate::net::web_proxy(),
+        );
         let error = created.as_ref().err().map(|error| error.to_string());
         let page = created.ok();
         let input = cx.new(|cx| {
@@ -105,6 +117,17 @@ impl BrowserPage {
                                 cx.open_url(&url);
                             }
                         }
+                        PageMessage::OverleafImport {
+                            project_id,
+                            project_url,
+                            title,
+                        } => {
+                            cx.emit(BrowserEvent::OverleafImport {
+                                project_id,
+                                project_url,
+                                title,
+                            });
+                        }
                         PageMessage::Import { .. } | PageMessage::AgentResult { .. } => {}
                     });
                 }
@@ -115,7 +138,7 @@ impl BrowserPage {
             .as_deref()
             .map(host_title)
             .unwrap_or_else(|| tr!("新标签页", "New tab").to_string());
-        Self {
+        let browser = Self {
             page,
             url_input: input,
             current_url: initial.unwrap_or_default(),
@@ -123,7 +146,30 @@ impl BrowserPage {
             error,
             visible: true,
             bookmarks,
+        };
+        browser
+    }
+
+    /// Reports the native import outcome back to the injected Overleaf button.
+    pub fn set_overleaf_import_result(&mut self, ok: bool, message: &str, cx: &mut Context<Self>) {
+        if let Some(page) = &self.page {
+            page.evaluate_script(&ui::web_page::overleaf_result_script(ok, message));
         }
+        cx.notify();
+    }
+
+    /// Whether this tab is currently showing an Overleaf page. Used to reuse
+    /// the existing tab when the user opens Overleaf from the menu.
+    pub fn is_overleaf_page(&self) -> bool {
+        url::Url::parse(&self.current_url)
+            .ok()
+            .and_then(|url| {
+                url.host_str().map(|host| {
+                    let host = host.to_ascii_lowercase();
+                    host == "overleaf.com" || host.ends_with(".overleaf.com")
+                })
+            })
+            .unwrap_or(false)
     }
 
     pub fn display_title(&self) -> String {

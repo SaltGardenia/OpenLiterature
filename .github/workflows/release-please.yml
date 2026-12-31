@@ -3,6 +3,13 @@ name: release-please
 # dev 是集成分支：功能 PR 合入 dev，release-please 在 dev 上累计一个版本 PR（draft），
 # 你手动合并它才产生 tag 与 GitHub Release。
 #
+# Release 也是 draft（release-please-config.json 的 "draft": true）：版本提交合并后
+# 先建 draft Release，四平台构建全部成功、资产与校验和上传完毕，publish-release
+# 才把 draft 转正。构建失败时不会出现「0 资产的正式 Release 被标成 Latest」。
+# GitHub 对 draft 不建 tag ref，而 release-please 又要靠 tag 识别上一个 release，
+# 所以同时开 force-tag-creation：tag 在 release 创建时就建好，发布只切换 draft
+# 状态。构建与站点部署因此仍按 tag 检出。
+#
 # target-branch 必须是 dev：release-please 把版本 PR 的 base 直接写死成它运行的那条
 # 分支（release-please 源码 manifest.ts 里 baseBranchName = this.targetBranch），
 # 所以版本 PR 的 base 是 dev，而不是 main。dev -> main 的落地由 promote.yml 负责。
@@ -159,12 +166,13 @@ jobs:
         id: release
         uses: googleapis/release-please-action@v5
         with:
-          # 用 GITHUB_TOKEN 创建的 PR 不会触发其他 workflow（GitHub 的递归保护），
-          # 所以版本 PR 上跑不了 CI。配一个 PAT 或 GitHub App token 作为
-          # RELEASE_PLEASE_TOKEN 可绕开；不配也能跑，只是版本 PR 没有状态检查。
-          #
-          # 若 main 配置了 required status checks，则必须配这个 token：
-          # 否则 promote.yml 开的 PR 永远等不到检查，auto-merge 会一直挂着。
+          # 用 GITHUB_TOKEN 创建的 PR，作者是 github-actions[bot]，GitHub 会把它的
+          # pull_request 运行停在 action_required 等人工批准（pr-labels 已用
+          # paths-ignore 在事件层过滤版本 PR，所以它的 run 不会产生；代码测试
+          # 由本地 scripts/test.sh 承担，Actions 不再跑）。
+          # 配 PAT 或 GitHub App token 作为 RELEASE_PLEASE_TOKEN 的理由在 promote：
+          # main 若配置 required status checks，GITHUB_TOKEN 创建的 PR 不会再触发
+          # 其他 workflow，promote.yml 的 auto-merge 会一直等不到检查。
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           target-branch: dev
           config-file: release-please-config.json
@@ -211,6 +219,8 @@ jobs:
       - name: Check out release tag
         uses: actions/checkout@v7
         with:
+          # force-tag-creation 让 tag 在 draft Release 创建时就生成，构建阶段
+          # 可以按 tag 检出；发布只是把 draft 转正。
           ref: ${{ needs.release-please.outputs.tag_name }}
 
       - name: Install Rust
@@ -290,6 +300,18 @@ jobs:
             dist/*.exe dist/*.dmg dist/*.deb dist/*.tar.gz dist/SHA256SUMS \
             --clobber --repo "${{ github.repository }}"
 
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          # 到这里四平台构建与资产上传都成功了，才把 draft 转正并创建 tag。
+          # 任何前置步骤失败都只留下 draft，不会污染 Latest 与更新检查。
+          test -s dist/SHA256SUMS
+          test "$(grep -c . dist/SHA256SUMS)" -ge 4
+          gh release edit "$TAG_NAME" --draft=false --repo "${{ github.repository }}"
+
   deploy-site:
     needs: [release-please]
     if: needs.release-please.outputs.release_created == 'true'
@@ -305,6 +327,7 @@ jobs:
       - name: Check out release tag
         uses: actions/checkout@v7
         with:
+          # 同 build-release：force-tag-creation 已建好 tag，按 tag 检出。
           ref: ${{ needs.release-please.outputs.tag_name }}
 
       - name: Set up Node

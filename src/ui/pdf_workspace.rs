@@ -1496,7 +1496,7 @@ impl PdfWorkspace {
                         .border_1()
                         .border_color(rgba((theme::colors().accent << 8) | 0x45))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(rgba((theme::colors().accent << 8) | 0x28)))
+                        .hover(|style| style.opacity(0.85))
                         .tooltip(ui::tooltip(tr!(
                             "左侧 PDF、右侧 Markdown 并排阅读",
                             "Read the PDF and Markdown side by side"
@@ -1996,6 +1996,11 @@ impl PdfWorkspace {
                 this.enqueue_scroll_window(cx);
                 cx.notify();
             }))
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _, cx| {
+                let factor = (1.0 + event.delta).clamp(0.8, 1.25);
+                this.set_zoom(this.zoom * factor, cx);
+                cx.stop_propagation();
+            }))
             .bg(rgb(theme::colors().panel_alt))
             .py(px(20.));
         if self.mode == ReadMode::Page {
@@ -2232,8 +2237,11 @@ impl PdfWorkspace {
                     .bg(rgba((theme::colors().accent << 8) | 0x22))
                     .border_1()
                     .border_color(rgb(theme::colors().accent))
+                    .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
             })
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(!selected, |button| {
+                button.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .tooltip(ui::tooltip(Self::annotation_kind_label(kind)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selection_annotation_mode = kind;
@@ -2741,8 +2749,11 @@ impl PdfWorkspace {
                                 .bg(rgba((theme::colors().accent << 8) | 0x22))
                                 .border_1()
                                 .border_color(rgb(theme::colors().accent))
+                                .hover(|style| style.bg(rgba((theme::colors().accent << 8) | 0x22)))
                         })
-                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .when(!selected, |button| {
+                            button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                        })
                         .tooltip(ui::tooltip(Self::annotation_kind_label(annotation_kind)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_annotation_kind(id, annotation_kind, cx);

@@ -566,6 +566,52 @@ pub fn find_quote(pdf_path: &Path, page_index: usize, quote: &str) -> Result<Vec
         .collect())
 }
 
+/// All occurrences of a quote on one page, each as the words it covers.
+pub fn find_quotes(pdf_path: &Path, page_index: usize, quote: &str) -> Result<Vec<Vec<TextWord>>> {
+    let words = extract_text(pdf_path, page_index)?;
+    let needle: String = quote
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut haystack = String::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(words.len());
+    for word in &words {
+        let normalized: String = word
+            .text
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let start = haystack.len();
+        haystack.push_str(&normalized);
+        spans.push((start, haystack.len()));
+    }
+    let mut results = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(&needle) {
+        let position = from + offset;
+        let end = position + needle.len();
+        results.push(
+            words
+                .iter()
+                .cloned()
+                .zip(spans.iter())
+                .filter(|(_, (start, stop))| *stop > position && *start < end)
+                .map(|(word, _)| word)
+                .collect(),
+        );
+        from = end.max(position + 1);
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    Ok(results)
+}
+
 /// Bounding box (normalized) that covers a set of words on one page.
 pub fn words_bounds(words: &[TextWord]) -> Option<(f32, f32, f32, f32)> {
     let first = words.first()?;

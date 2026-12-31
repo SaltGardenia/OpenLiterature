@@ -49,6 +49,16 @@ pub enum PageMessage {
     OpenExternal {
         url: String,
     },
+    /// A project page injected by the Overleaf adapter. Only the identity is
+    /// sent; the native import task uses Overleaf's Git integration.
+    OverleafImport {
+        #[serde(rename = "projectId")]
+        project_id: String,
+        #[serde(rename = "projectUrl")]
+        project_url: String,
+        #[serde(default)]
+        title: String,
+    },
     /// Current document URL reported by the navigation bridge.
     Location {
         url: String,
@@ -156,6 +166,12 @@ pub fn import_result_script(id: &str, ok: bool, message: &str) -> String {
     let id = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string());
     let message = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
     format!("window.__openlitImportResult && window.__openlitImportResult({id}, {ok}, {message});")
+}
+
+/// JavaScript that settles the Overleaf page button after a native import.
+pub fn overleaf_result_script(ok: bool, message: &str) -> String {
+    let message = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
+    format!("window.__openlitOverleafResult && window.__openlitOverleafResult({ok}, {message});")
 }
 
 pub use platform::SUPPORTED;
@@ -818,6 +834,20 @@ mod tests {
                 abstract_note: String::new(),
                 code_url: String::new(),
                 project_url: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_overleaf_import_messages() {
+        assert_eq!(
+            PageMessage::parse(
+                r#"{"type":"overleafImport","projectId":"abc123","projectUrl":"https://cn.overleaf.com/project/abc123","title":"Shared Paper"}"#
+            ),
+            Some(PageMessage::OverleafImport {
+                project_id: "abc123".to_string(),
+                project_url: "https://cn.overleaf.com/project/abc123".to_string(),
+                title: "Shared Paper".to_string(),
             })
         );
     }

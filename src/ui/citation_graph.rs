@@ -1353,7 +1353,12 @@ impl CitationGraphPage {
                         theme::colors().border
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
                     .child(
                         div()
@@ -1393,7 +1398,7 @@ impl CitationGraphPage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(360.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -1548,6 +1553,12 @@ impl CitationGraphPage {
                         .gap_2()
                         .child(
                             div()
+                                .flex()
+                                .flex_col()
+                                .flex_basis(px(200.))
+                                .flex_grow(1.)
+                                .flex_shrink(1.)
+                                .min_w(px(0.))
                                 .text_size(theme::ui_text(9.5))
                                 .text_color(rgb(theme::colors().muted))
                                 .child(message),
@@ -1954,7 +1965,7 @@ impl CitationGraphPage {
 
         self.card()
             .flex_1()
-            .min_w(px(520.))
+            .min_w(px(0.))
             .child(
                 self.card_title(
                     "network",
@@ -2084,7 +2095,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_layout(layout, cx)))
                     .child(
                         div()
@@ -2118,7 +2134,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_color_mode(mode, cx)))
                     .child(
                         div()
@@ -2479,7 +2500,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.tab != tab {
                             this.tab = tab;
@@ -2658,7 +2684,12 @@ impl CitationGraphPage {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(selected, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!selected, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.select(id.clone(), cx);
                         if event.click_count() == 2 {
@@ -2768,7 +2799,12 @@ impl CitationGraphPage {
                         theme::colors().panel
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(self.in_library_only, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!self.in_library_only, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.in_library_only = !this.in_library_only;
                         cx.notify();
@@ -2894,6 +2930,7 @@ impl CitationGraphPage {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
                     .gap_1()
                     .child(
                         div()

@@ -12,6 +12,8 @@ pub mod library_stats;
 pub mod note_workspace;
 pub mod office_page;
 pub mod online_import;
+pub mod overleaf_page;
+pub mod paper_workspace;
 pub mod papers_with_code;
 pub mod pdf_workspace;
 pub mod reading_workspace;

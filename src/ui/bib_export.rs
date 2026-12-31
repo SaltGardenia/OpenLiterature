@@ -6,8 +6,8 @@
 //! an export target can be regenerated whenever the library changes.
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, EventEmitter, Render, TextAlign, Window, div,
-    prelude::*, px, rgb, rgba,
+    AnyElement, ClipboardItem, Context, Div, EventEmitter, Render, StatefulInteractiveElement,
+    TextAlign, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::{
@@ -518,6 +518,7 @@ impl BibExportPage {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
                     .gap_1()
                     .child(
                         div()
@@ -612,7 +613,12 @@ impl BibExportPage {
                         theme::colors().border
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_scope(target.clone(), cx);
                     }))
@@ -656,7 +662,7 @@ impl BibExportPage {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w(px(360.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(theme::ui_text(9.))
@@ -825,7 +831,12 @@ impl BibExportPage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_formula(formula, cx)))
                     .child(
                         div()
@@ -906,7 +917,12 @@ impl BibExportPage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(action, cx)))
                     .child(
                         div()
@@ -955,7 +971,7 @@ impl BibExportPage {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(280.))
+                                    .min_w(px(0.))
                                     .h(px(28.))
                                     .px(px(8.))
                                     .flex()
@@ -1079,7 +1095,12 @@ impl BibExportPage {
                                 theme::colors().border_soft
                             }))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .when(self.config.auto_update, |element| {
+                                element.hover(|style| style.bg(rgb(theme::colors().selection)))
+                            })
+                            .when(!self.config.auto_update, |element| {
+                                element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_update(cx)))
                             .child(
                                 div()
@@ -1343,13 +1364,27 @@ impl BibExportPage {
                         )
                     }),
             )
-            .child(header)
             .child(
                 div()
-                    .id("bib-rows-scroll")
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .child(list),
+                    .id("bib-table-scroll")
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(600.))
+                            .flex()
+                            .flex_col()
+                            .child(header)
+                            .child(
+                                div()
+                                    .id("bib-rows-scroll")
+                                    .max_h(px(320.))
+                                    .overflow_y_scroll()
+                                    .child(list),
+                            ),
+                    ),
             )
     }
 

@@ -250,6 +250,31 @@ impl Default for FullTranslateConfig {
     }
 }
 
+/// One local paper folder connected to an Overleaf project through Overleaf's
+/// Git integration. The token is deliberately absent; it lives in the
+/// machine-local secret store.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverleafBinding {
+    pub project_id: String,
+    pub project_url: String,
+    pub git_url: String,
+    /// Branch used by the Overleaf Git bridge, normally `main` or `master`.
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<u64>,
+}
+
+/// Workspace-relative Overleaf bindings, keyed by the folder path below
+/// `papers/`. Keeping this in the workspace config makes the association
+/// portable while credentials stay local.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverleafConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, OverleafBinding>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -263,6 +288,7 @@ pub struct Config {
     pub overview_columns: Vec<ColumnPref>,
     pub agent: crate::agent::config::AgentConfig,
     pub sync: SyncConfig,
+    pub overleaf: OverleafConfig,
     pub ui: UiConfig,
     /// Workspace-relative path of the Markdown template copied verbatim into
     /// the note of every newly created item. Empty keeps the built-in
@@ -927,6 +953,14 @@ pub fn save_ui(ui: &UiConfig) -> Result<()> {
 /// workspace-scoped choices that must not depend on the currently active root.
 pub fn load_workspace(root: &Path) -> Config {
     load_from(&workspace_config_path(root))
+}
+
+/// Persist the Overleaf project bindings without touching unrelated settings.
+pub fn save_overleaf(root: &Path, overleaf: &OverleafConfig) -> Result<()> {
+    let path = workspace_config_path(root);
+    let mut config = load_from(&path);
+    config.overleaf = overleaf.clone();
+    write_json_atomic(&path, &config)
 }
 
 /// Remember which template new items copy into their notes. `None` clears the
