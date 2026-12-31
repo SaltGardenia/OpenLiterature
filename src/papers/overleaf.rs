@@ -17,6 +17,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
+use std::fmt;
 use url::Url;
 
 use crate::config::OverleafBinding;
@@ -39,6 +40,26 @@ pub struct ProjectCheckout {
     pub main_tex: Option<PathBuf>,
     pub branch: String,
 }
+
+/// A sync or bind operation stopped because overwriting either side would
+/// lose someone's work. The UI shows these as a blocking conflict alert.
+#[derive(Clone, Debug)]
+pub struct SyncConflict {
+    pub message: String,
+    pub files: Vec<String>,
+}
+
+impl fmt::Display for SyncConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.message)?;
+        if !self.files.is_empty() {
+            write!(formatter, "（{}）", self.files.join("、"))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SyncConflict {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -483,39 +504,59 @@ pub fn bind_folder(
         (|| -> Result<ProjectCheckout> {
             init_repo(&repo, folder, link, &branch, token)?;
             write_excludes(&repo, folder)?;
-            let committed = commit_local(&repo, folder, token)?;
+            commit_local(&repo, folder, token)?;
             if remote_branch.is_some() {
                 fetch_branch(&repo, folder, token, &branch)?;
                 if !head_exists(&repo, folder, token)? {
+                    // Nothing tracked locally: the remote snapshot is the
+                    // initial content. Untracked build output is left alone.
                     repo_git(
                         &repo,
                         folder,
                         token,
                         &["checkout", "-B", &branch, &format!("origin/{branch}")],
                     )?;
-                } else if committed {
-                    let output = repo_git(
+                } else if is_ancestor(&repo, folder, token, &format!("origin/{branch}"), "HEAD")? {
+                    // Local already contains the remote tip; pushing adds the
+                    // local commits without rewriting anyone else's work.
+                } else if is_ancestor(&repo, folder, token, "HEAD", &format!("origin/{branch}"))? {
+                    repo_git_ok(
                         &repo,
                         folder,
                         token,
-                        &[
-                            "-c",
-                            "user.name=OpenLiterature",
-                            "-c",
-                            "user.email=openliterature@localhost",
-                            "-c",
-                            "commit.gpgsign=false",
-                            "merge",
-                            "--allow-unrelated-histories",
-                            "-X",
-                            "theirs",
-                            "--no-edit",
-                            &format!("origin/{branch}"),
-                        ],
+                        &["merge", "--ff-only", &format!("origin/{branch}")],
                     )?;
-                    if !output.status.success() {
-                        let _ = repo_git(&repo, folder, token, &["merge", "--abort"]);
-                        return Err(friendly_git_error(output));
+                } else {
+                    // Unrelated or diverged histories. Never merge with a
+                    // conflict strategy: identical snapshots can safely adopt
+                    // the remote history, anything else stops before touching
+                    // either side.
+                    let diff = repo_git(
+                        &repo,
+                        folder,
+                        token,
+                        &["diff", "--name-status", "HEAD", &format!("origin/{branch}")],
+                    )?;
+                    if !diff.status.success() {
+                        return Err(friendly_git_error(diff));
+                    }
+                    let differences = diff_paths(&diff.stdout);
+                    if differences.is_empty() {
+                        repo_git_ok(
+                            &repo,
+                            folder,
+                            token,
+                            &["reset", "--soft", &format!("origin/{branch}")],
+                        )?;
+                    } else {
+                        return Err(anyhow!(SyncConflict {
+                            message: tr!(
+                                "本地论文文件夹与 Overleaf 项目内容不一致，已停止绑定；没有上传或覆盖任何文件。请先手动对齐两边内容，或从 Overleaf 导入到新的论文文件夹。",
+                                "The local paper folder and the Overleaf project differ, so binding stopped without uploading or overwriting anything. Reconcile the two copies first, or import the project into a new folder."
+                            )
+                            .to_string(),
+                            files: differences,
+                        }));
                     }
                 }
             }
@@ -529,10 +570,10 @@ pub fn bind_folder(
             })
         })()
     };
-    if outcome.is_err() && folder_is_empty(folder) {
-        // A failed clone leaves no local work to preserve. For a non-empty
-        // folder keep the metadata even on failure so the next bind attempt
-        // can retry without losing the local Git history.
+    if outcome.is_err() {
+        // Binding never owns the local files. Drop the metadata created by the
+        // failed attempt so a retry starts from a clean comparison; the paper
+        // folder itself is left exactly as it was.
         let _ = fs::remove_dir_all(&repo);
     }
     outcome
@@ -635,10 +676,14 @@ pub fn sync_project(
                     pulled = true;
                 } else {
                     let _ = repo_git(&repo, folder, token, &["rebase", "--abort"]);
-                    bail!(
-                        "本地与 Overleaf 都有修改，冲突文件：{}。请先在论文中合并这些文件再同步。",
-                        unresolved.join("、")
-                    );
+                    return Err(anyhow!(SyncConflict {
+                        message: tr!(
+                            "本地与 Overleaf 都有修改，同步已停止，双方内容都没有被覆盖。请先在论文中解决下列文件的冲突，再重新同步。",
+                            "Both the local folder and Overleaf changed. Sync stopped without overwriting either side. Resolve the conflicts in these files, then sync again."
+                        )
+                        .to_string(),
+                        files: unresolved,
+                    }));
                 }
             }
         }
@@ -940,13 +985,41 @@ fn fetch_branch(repo: &Path, folder: &Path, token: &str, branch: &str) -> Result
 }
 
 fn push(repo: &Path, folder: &Path, token: &str, branch: &str) -> Result<()> {
-    repo_git_ok(
+    let output = repo_git(
         repo,
         folder,
         token,
         &["push", "-u", "origin", &format!("HEAD:refs/heads/{branch}")],
     )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("non-fast-forward")
+            || stderr.contains("fetch first")
+            || stderr.contains("rejected")
+        {
+            return Err(anyhow!(SyncConflict {
+                message: tr!(
+                    "Overleaf 上已经有了其他人的新修改，上传已停止，远端没有被覆盖。请重新同步，先把远端修改合并到本地。",
+                    "Someone else pushed new changes to Overleaf, so the upload stopped without overwriting the remote. Sync again to merge those changes first."
+                )
+                .to_string(),
+                files: Vec::new(),
+            }));
+        }
+        return Err(friendly_git_error(output));
+    }
     Ok(())
+}
+
+/// Paths reported by `git diff --name-status`, keeping renames readable.
+fn diff_paths(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let path = line.split('\t').next_back()?.trim();
+            (!path.is_empty()).then(|| path.to_string())
+        })
+        .collect()
 }
 
 fn is_ancestor(
@@ -1254,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn binds_existing_folder_and_pulls_remote_changes() {
+    fn binds_an_identical_folder_and_pulls_remote_changes() {
         if !git_available() {
             return;
         }
@@ -1263,13 +1336,17 @@ mod tests {
         let repos = sandbox.path().join("repos");
         let papers = sandbox.path().join("papers");
         let folder = papers.join("Mine");
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("notes.txt"), "local notes").unwrap();
+        fs::create_dir_all(&papers).unwrap();
+        git_in(
+            sandbox.path(),
+            &["clone", remote.to_str().unwrap(), folder.to_str().unwrap()],
+        );
+        fs::remove_dir_all(folder.join(".git")).unwrap();
         let link = link_for(&remote);
         let checkout = bind_folder(&repos, &papers, &folder, &link, "test-token").unwrap();
         assert_eq!(checkout.branch, "main");
         assert!(folder.join("main.tex").is_file());
-        assert!(folder.join("notes.txt").is_file());
+        assert!(!folder.join(".git").exists());
 
         // Change the remote in a second clone, then sync it into the bound
         // folder.
@@ -1307,10 +1384,46 @@ mod tests {
             fs::read_to_string(folder.join("from-overleaf.txt")).unwrap(),
             "remote"
         );
-        assert_eq!(
-            fs::read_to_string(folder.join("notes.txt")).unwrap(),
-            "local notes"
+    }
+
+    #[test]
+    fn binding_stops_when_local_and_remote_content_differ() {
+        if !git_available() {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let remote = bare_remote_with_paper(sandbox.path());
+        let repos = sandbox.path().join("repos");
+        let papers = sandbox.path().join("papers");
+        let folder = papers.join("Mine");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.tex"), "local source\n").unwrap();
+        fs::write(folder.join("notes.txt"), "local notes\n").unwrap();
+        let link = link_for(&remote);
+        let error = bind_folder(&repos, &papers, &folder, &link, "test-token").unwrap_err();
+        let conflict = error
+            .downcast_ref::<SyncConflict>()
+            .expect("binding a different local tree must report a conflict");
+        assert!(
+            conflict.files.iter().any(|file| file.contains("main.tex")),
+            "conflict must list main.tex: {:?}",
+            conflict.files
         );
+        assert!(!folder.join(".git").exists());
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "local source\n"
+        );
+        assert!(folder.join("notes.txt").is_file());
+
+        let verify = sandbox.path().join("verify");
+        git_in(
+            sandbox.path(),
+            &["clone", remote.to_str().unwrap(), verify.to_str().unwrap()],
+        );
+        let remote_text = fs::read_to_string(verify.join("main.tex")).unwrap();
+        assert!(remote_text.contains("Shared Paper"));
+        assert!(!verify.join("notes.txt").exists());
     }
 
     #[test]
@@ -1404,10 +1517,77 @@ mod tests {
             branch: checkout.branch.clone(),
             last_sync: None,
         };
-        assert!(sync_project(&repos, &checkout.folder, &binding, "test-token").is_err());
+        let error = sync_project(&repos, &checkout.folder, &binding, "test-token").unwrap_err();
+        let conflict = error
+            .downcast_ref::<SyncConflict>()
+            .expect("a real conflict must be reported as SyncConflict");
+        assert!(
+            conflict.files.iter().any(|file| file.contains("main.tex")),
+            "conflict must list main.tex: {:?}",
+            conflict.files
+        );
         assert_eq!(
             fs::read_to_string(checkout.folder.join("main.tex")).unwrap(),
             "local one\ntwo\nthree\n"
+        );
+        let verify = sandbox.path().join("verify-conflict");
+        git_in(
+            sandbox.path(),
+            &["clone", remote.to_str().unwrap(), verify.to_str().unwrap()],
+        );
+        assert_eq!(
+            fs::read_to_string(verify.join("main.tex")).unwrap(),
+            "remote one\ntwo\nthree\n"
+        );
+    }
+    #[test]
+    fn push_stops_when_remote_advanced_after_fetch() {
+        if !git_available() {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let remote = bare_remote_with_paper(sandbox.path());
+        let repos = sandbox.path().join("repos");
+        let papers = sandbox.path().join("papers");
+        fs::create_dir_all(&papers).unwrap();
+        let link = link_for(&remote);
+        let checkout = import_project(&repos, &papers, &link, "test-token").unwrap();
+
+        let other = sandbox.path().join("other");
+        git_in(
+            sandbox.path(),
+            &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        fs::write(other.join("main.tex"), "remote new\n").unwrap();
+        git_in(&other, &["add", "-A"]);
+        git_in(
+            &other,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "remote race",
+            ],
+        );
+        git_in(&other, &["push", "origin", "HEAD:refs/heads/main"]);
+
+        let repo = repo_dir(&repos, &link.git_url);
+        let error = push(&repo, &checkout.folder, "test-token", &checkout.branch).unwrap_err();
+        assert!(
+            error.downcast_ref::<SyncConflict>().is_some(),
+            "a rejected push must be a conflict, got {error:#}"
+        );
+        let verify = sandbox.path().join("verify-race");
+        git_in(
+            sandbox.path(),
+            &["clone", remote.to_str().unwrap(), verify.to_str().unwrap()],
+        );
+        assert_eq!(
+            fs::read_to_string(verify.join("main.tex")).unwrap(),
+            "remote new\n"
         );
     }
 }
