@@ -999,6 +999,16 @@ mod tests {
                 theme.id
             );
             assert!(
+                contrast_ratio(palette.elevated, palette.hover) >= 1.10,
+                "{} hover is too close to elevated",
+                theme.id
+            );
+            assert!(
+                contrast_ratio(palette.elevated, palette.active) >= 1.10,
+                "{} active is too close to elevated",
+                theme.id
+            );
+            assert!(
                 contrast_ratio(palette.selection, palette.selection_hover) >= 1.10,
                 "{} selected hover is too close to selection",
                 theme.id
