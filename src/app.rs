@@ -28,11 +28,9 @@ use gpui_platform::application;
 const AUTHOR_PREVIEW_LIMIT: usize = 6;
 
 // Layered shell geometry: the workspace and Agent cards float above the
-// window backdrop, inset from the edges and separated from each other.
-const SHELL_CARD_GAP: f32 = 12.;
-const SHELL_CARD_TOP: f32 = 10.;
-const SHELL_CARD_SIDE: f32 = 12.;
-const SHELL_CARD_BOTTOM: f32 = 12.;
+// window backdrop. One gap drives every seam in the shell, so the titlebar,
+// sidebar, workspace and split panes all sit on the same spacing rhythm.
+const SHELL_GAP: f32 = 8.;
 const SHELL_CARD_RADIUS: f32 = theme::RADIUS_CARD;
 
 /// Synthetic item id for a PDF opened from outside the library. It never
@@ -11676,6 +11674,9 @@ impl Render for OpenLiterature {
             .flex_row()
             .flex_1()
             .min_h(px(0.))
+            // The same inset separates the titlebar from both columns, so the
+            // sidebar and the workspace cards start on one horizontal line.
+            .pt(px(SHELL_GAP))
             .overflow_hidden();
         if self.show_sidebar {
             body = body.child(self.render_sidebar(cx));
@@ -11689,11 +11690,10 @@ impl Render for OpenLiterature {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .gap(px(SHELL_CARD_GAP))
-            .pt(px(SHELL_CARD_TOP))
-            .pr(px(SHELL_CARD_SIDE))
-            .pb(px(SHELL_CARD_BOTTOM))
-            .pl(px(SHELL_CARD_SIDE));
+            .gap(px(SHELL_GAP))
+            .pr(px(SHELL_GAP))
+            .pb(px(SHELL_GAP))
+            .pl(px(SHELL_GAP));
         // Every pane floats on the backdrop as its own rounded card, so the
         // stage only arranges them; the cards themselves carry the shell look.
         stage = stage.child(self.render_workspace(window, cx));
@@ -13775,7 +13775,7 @@ impl OpenLiterature {
             );
         // Centre the grab zone on the floating card's edge inside the shell
         // gap between the sidebar and the work area.
-        handle = handle.left(px(self.sidebar_width + SHELL_CARD_SIDE - 4.));
+        handle = handle.left(px(self.sidebar_width + SHELL_GAP - 4.));
         handle.into_any_element()
     }
 
@@ -16317,11 +16317,11 @@ impl OpenLiterature {
             // The gap between the floating pane cards doubles as the resize
             // handle, matching the shell's card spacing.
             SplitAxis::Horizontal => divider
-                .w(px(SHELL_CARD_GAP))
+                .w(px(SHELL_GAP))
                 .h_full()
                 .cursor(gpui::CursorStyle::ResizeLeftRight),
             SplitAxis::Vertical => divider
-                .h(px(SHELL_CARD_GAP))
+                .h(px(SHELL_GAP))
                 .w_full()
                 .cursor(gpui::CursorStyle::ResizeUpDown),
         };
