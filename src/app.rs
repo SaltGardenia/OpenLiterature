@@ -12012,6 +12012,7 @@ impl OpenLiterature {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(self.sidebar_toggle_button(cx))
+            .child(self.render_top_bar_sync_trash(cx))
             .child(
                 div()
                     .id("titlebar-drag")
@@ -13819,14 +13820,6 @@ impl OpenLiterature {
                 false,
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
-            ))
-            .child(self.icon_button_with_tooltip(
-                "sidebar-sync",
-                "refresh",
-                tr!("手动同步书库", "Sync library now"),
-                self.sync_busy,
-                cx,
-                |this, _, _, cx| this.start_sync(true, cx),
             ));
         header = header.child(actions);
 
@@ -13869,77 +13862,6 @@ impl OpenLiterature {
             ),
         );
 
-        let trash_active = self.active_tab.is_some_and(|id| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .is_some_and(|tab| tab.kind == PageKind::Trash)
-        });
-        let trash_count = self.trash_entries.len();
-        let mut trash_button = div()
-            .id("sidebar-trash")
-            .h(px(32.))
-            .mx(px(6.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded(px(5.))
-            .cursor_pointer()
-            .tooltip(ui::tooltip(tr!(
-                "回收站 · 删除内容保留 7 天",
-                "Trash · deleted content is kept for 7 days"
-            )))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
-            .on_click(cx.listener(|this, _, _, cx| this.open_trash_tab(cx)))
-            .child(ui::icon(
-                "trash",
-                13.,
-                if trash_active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().muted
-                },
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(theme::ui_text(10.5))
-                    .text_color(rgb(if trash_active {
-                        theme::colors().accent
-                    } else {
-                        theme::colors().text
-                    }))
-                    .child(tr!("回收站", "Trash")),
-            )
-            .when(trash_count > 0, |element| {
-                element.child(
-                    div()
-                        .h(px(17.))
-                        .min_w(px(17.))
-                        .px(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(rgb(theme::colors().panel_alt))
-                        .text_size(theme::ui_text(8.5))
-                        .font_family(theme::MONO)
-                        .text_color(rgb(theme::colors().muted))
-                        .child(trash_count.to_string()),
-                )
-            });
-        if trash_active {
-            trash_button = trash_button.bg(rgb(theme::colors().selection));
-        }
-        let footer = div()
-            .flex_shrink_0()
-            .pt(px(6.))
-            .pb(px(6.))
-            .border_t_1()
-            .border_color(rgb(theme::colors().border_soft))
-            .child(trash_button);
-
         div()
             .w(px(self.sidebar_width))
             .h_full()
@@ -13949,7 +13871,119 @@ impl OpenLiterature {
             .child(scope)
             .child(header)
             .child(tree)
-            .child(footer)
+    }
+
+    /// One sync button for all workspace content plus the Trash entry. Both
+    /// sit in the titlebar immediately right of the sidebar toggle.
+    fn render_top_bar_sync_trash(&self, cx: &mut Context<Self>) -> Div {
+        let trash_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| tab.kind == PageKind::Trash)
+        });
+        let trash_count = self.trash_entries.len();
+        let trash_tooltip = if trash_count > 0 {
+            tr!(
+                format!("回收站 · {trash_count} 项 · 保留 7 天"),
+                format!("Trash · {trash_count} items · kept for 7 days")
+            )
+            .to_string()
+        } else {
+            tr!(
+                "回收站 · 删除内容保留 7 天",
+                "Trash · deleted content is kept for 7 days"
+            )
+            .to_string()
+        };
+        let mut trash = div()
+            .id("titlebar-trash")
+            .h(px(24.))
+            .w(px(24.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::RADIUS_CHIP))
+            .cursor_pointer()
+            .relative()
+            .tooltip(ui::tooltip(trash_tooltip))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.open_trash_tab(cx)))
+            .child(ui::icon(
+                "trash",
+                12.,
+                if trash_active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().muted
+                },
+            ));
+        if trash_count > 0 {
+            trash = trash.child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .h(px(11.))
+                    .min_w(px(11.))
+                    .px(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(theme::colors().accent))
+                    .text_size(px(7.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().bg))
+                    .child(trash_count.to_string()),
+            );
+        }
+        if trash_active {
+            trash = trash.bg(rgb(theme::colors().selection));
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(4.))
+            .child(
+                div()
+                    .id("titlebar-sync-all")
+                    .h(px(24.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tr!(
+                        "同步全部内容：文献、论文与配置",
+                        "Sync everything: library, papers and config"
+                    )))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(self.sync_busy, |button| {
+                        button.bg(rgb(theme::colors().active))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.start_sync(true, cx)))
+                    .child(ui::icon(
+                        "refresh",
+                        12.,
+                        if self.sync_busy {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("同步", "Sync")),
+                    ),
+            )
+            .child(trash)
     }
 
     /// The 文献 / 论文 switch at the very top of the sidebar. It sits above
@@ -14072,17 +14106,6 @@ impl OpenLiterature {
                 false,
                 cx,
                 |this, _, _, cx| this.create_paper_folder(cx),
-            ))
-            .child(self.icon_button_with_tooltip(
-                "papers-refresh",
-                "refresh",
-                tr!("刷新论文目录", "Refresh papers"),
-                false,
-                cx,
-                |this, _, _, cx| {
-                    this.papers_dirty = true;
-                    cx.notify();
-                },
             ))
             .child(self.icon_button_with_tooltip(
                 "papers-reveal",
