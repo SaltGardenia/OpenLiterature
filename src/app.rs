@@ -1732,11 +1732,30 @@ struct PaperRename {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverleafMode {
+    Import,
+    Bind,
+}
+
+struct OverleafDialog {
+    mode: OverleafMode,
+    /// Folder being connected when `mode` is `Bind`.
+    target: Option<PathBuf>,
+    project_input: Entity<TextInput>,
+    token_input: Entity<TextInput>,
+    busy: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaperAction {
     Open,
     NewPaper,
     NewFolder,
     NewTex,
+    BindOverleaf,
+    SyncOverleaf,
+    UnbindOverleaf,
     Rename,
     Delete,
     Reveal,
@@ -2118,6 +2137,10 @@ struct OpenLiterature {
     paper_new_error: Option<String>,
     paper_rename: Option<PaperRename>,
     paper_menu: Option<PaperMenu>,
+    overleaf: config::OverleafConfig,
+    overleaf_dialog: Option<OverleafDialog>,
+    overleaf_syncing: Option<PathBuf>,
+    overleaf_generation: u64,
     new_item_open: bool,
     new_item_input: Entity<TextInput>,
     new_item_error: Option<String>,
@@ -2180,6 +2203,9 @@ struct OpenLiterature {
     /// Inverse-search hit in another file of a paper project. The render pass
     /// opens (or focuses) that file's tab and moves the caret.
     pending_paper_open: Option<(PathBuf, usize)>,
+    /// Paper folder whose tab should reload from disk after an Overleaf sync.
+    /// The async sync task has no window, so the render pass performs reload.
+    pending_paper_reload: Option<PathBuf>,
     pending_paper_language: Option<i18n::Lang>,
     /// Last tab drawn by the render pass. Re-entering a reading tab refreshes
     /// its Markdown pane from disk.
@@ -2510,6 +2536,7 @@ impl OpenLiterature {
         let ui = initial_config.ui.clone();
         let shortcuts = initial_config.shortcuts.clone();
         let sync_config = initial_config.sync.clone();
+        let overleaf = initial_config.overleaf.clone();
         let network = net::load();
         update::remove_legacy_installed_notice();
         theme::apply_ui_config(&ui);
@@ -2961,6 +2988,10 @@ impl OpenLiterature {
             paper_new_error: None,
             paper_rename: None,
             paper_menu: None,
+            overleaf,
+            overleaf_dialog: None,
+            overleaf_syncing: None,
+            overleaf_generation: 0,
             new_item_open: false,
             new_item_input,
             new_item_error: None,
@@ -3015,6 +3046,7 @@ impl OpenLiterature {
             pending_graph_note: None,
             pending_reading_mode: None,
             pending_paper_open: None,
+            pending_paper_reload: None,
             pending_paper_language: None,
             rendered_active_tab: Some(1),
             columns: load_columns(),
@@ -11088,6 +11120,10 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        if self.overleaf_dialog.is_some() {
+            self.close_overleaf_dialog(window, cx);
+            return;
+        }
         if self.paper_new_open {
             self.close_new_paper(window, cx);
             return;
@@ -11612,6 +11648,24 @@ impl Render for OpenLiterature {
         if let Some(item_id) = self.pending_reading_mode.take() {
             self.open_reading_mode(item_id, window, cx);
         }
+        if let Some(folder) = self.pending_paper_reload.take() {
+            let entities: Vec<_> = self
+                .tabs
+                .iter()
+                .filter(|tab| {
+                    matches!(&tab.kind, PageKind::Paper { path, .. } if path.starts_with(&folder))
+                })
+                .filter_map(|tab| match &tab.content {
+                    Some(TabContent::Paper { entity, .. }) => Some(entity.clone()),
+                    _ => None,
+                })
+                .collect();
+            for entity in entities {
+                entity.update(cx, |workspace, cx| {
+                    workspace.reload_from_disk(window, cx);
+                });
+            }
+        }
         if let Some((path, line)) = self.pending_paper_open.take() {
             self.open_paper_tab(path, window, cx);
             let entity = self.active_tab.and_then(|id| {
@@ -11814,6 +11868,9 @@ impl Render for OpenLiterature {
         }
         if self.paper_new_open {
             root = root.child(self.render_new_paper_dialog(cx));
+        }
+        if self.overleaf_dialog.is_some() {
+            root = root.child(self.render_overleaf_overlay(cx));
         }
         if self.get_translation_menu.is_some() {
             root = root.child(self.render_get_translation_menu(window, cx));
@@ -14124,6 +14181,14 @@ impl OpenLiterature {
             );
         let mut actions = div().flex().items_center().gap_1();
         actions = actions
+            .child(self.icon_button_with_tooltip(
+                "papers-overleaf-import",
+                "cloud-download",
+                tr!("从 Overleaf 导入", "Import from Overleaf"),
+                false,
+                cx,
+                |this, _, window, cx| this.open_overleaf_import(window, cx),
+            ))
             .child(
                 self.icon_button("papers-new", "plus", false, cx, |this, _, window, cx| {
                     this.start_new_paper(window, cx)
@@ -14183,6 +14248,10 @@ impl OpenLiterature {
     fn attach_papers_root(&mut self) {
         self.papers_root = papers::papers_root(&self.library_root);
         let _ = papers::ensure_root(&self.papers_root);
+        self.overleaf = config::load_workspace(&self.library_root).overleaf;
+        self.overleaf_dialog = None;
+        self.overleaf_syncing = None;
+        self.overleaf_generation = self.overleaf_generation.wrapping_add(1);
         self.expanded_paper_dirs.clear();
         self.paper_selected_dir = self.papers_root.clone();
         self.papers_rows.clear();
@@ -14224,23 +14293,62 @@ impl OpenLiterature {
             )
             .child(
                 div()
-                    .id("papers-empty-new")
-                    .h(px(26.))
-                    .px(px(10.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_1()
-                    .rounded(px(theme::RADIUS_CHIP))
-                    .bg(rgb(theme::colors().accent))
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.9))
-                    .on_click(cx.listener(|this, _, window, cx| this.start_new_paper(window, cx)))
-                    .child(ui::icon("plus", 10., 0xffffff))
+                    .justify_center()
+                    .gap_2()
                     .child(
                         div()
-                            .text_size(theme::ui_text(9.5))
-                            .text_color(rgb(0xffffff))
-                            .child(tr!("新建论文", "New paper")),
+                            .id("papers-empty-new")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .bg(rgb(theme::colors().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start_new_paper(window, cx)),
+                            )
+                            .child(ui::icon("plus", 10., 0xffffff))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.5))
+                                    .text_color(rgb(0xffffff))
+                                    .child(tr!("新建论文", "New paper")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("papers-empty-overleaf")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .border_1()
+                            .border_color(rgb(theme::colors().border))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_overleaf_import(window, cx)
+                            }))
+                            .child(ui::icon(
+                                "cloud-download",
+                                10.,
+                                theme::colors().accent,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.5))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(tr!("从 Overleaf 导入", "Import from Overleaf")),
+                            ),
                     ),
             )
     }
@@ -14264,6 +14372,12 @@ impl OpenLiterature {
         }
         let is_dir = row.is_dir;
         let expanded = is_dir && self.expanded_paper_dirs.contains(&row.path);
+        let overleaf_bound = is_dir && self.overleaf_binding(&row.path).is_some();
+        let overleaf_syncing = is_dir
+            && self
+                .overleaf_syncing
+                .as_deref()
+                .is_some_and(|syncing| syncing == row.path.as_path());
         let is_tex = row
             .path
             .extension()
@@ -14352,9 +14466,11 @@ impl OpenLiterature {
             ))
             .child(
                 div()
-                    .max_w(px(
-                        (self.sidebar_width - 57. - row.depth as f32 * 12.).max(60.)
-                    ))
+                    .max_w(px((self.sidebar_width
+                        - 57.
+                        - if overleaf_bound { 14. } else { 0. }
+                        - row.depth as f32 * 12.)
+                        .max(60.)))
                     .truncate()
                     .text_size(theme::ui_text(11.))
                     .text_color(rgb(if active {
@@ -14364,6 +14480,32 @@ impl OpenLiterature {
                     }))
                     .child(row.name.clone()),
             );
+        if overleaf_bound {
+            let sync_path = row.path.clone();
+            row_element = row_element.child(div().flex_1()).child(
+                div()
+                    .id(ElementId::Name(
+                        format!("paper-overleaf-sync-{}", row.path.display()).into(),
+                    ))
+                    .size(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().active)))
+                    .tooltip(ui::tooltip(tr!("同步 Overleaf", "Sync Overleaf")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.start_overleaf_sync(sync_path.clone(), cx);
+                    }))
+                    .child(ui::icon(
+                        if overleaf_syncing { "refresh" } else { "cloud" },
+                        10.,
+                        theme::colors().accent,
+                    )),
+            );
+        }
         row_element.into_any_element()
     }
 
@@ -14624,6 +14766,7 @@ impl OpenLiterature {
                     }
                 }
                 self.papers_dirty = true;
+                self.remap_overleaf_bindings(&old_path, &target);
                 self.set_status(
                     tr!(
                         format!("已重命名为「{name}」"),
@@ -14674,14 +14817,840 @@ impl OpenLiterature {
             PaperAction::NewTex => {
                 self.create_paper_tex_file(dir, window, cx);
             }
+            PaperAction::BindOverleaf => {
+                self.open_overleaf_bind(path, window, cx);
+            }
+            PaperAction::SyncOverleaf => {
+                self.start_overleaf_sync(path, cx);
+            }
+            PaperAction::UnbindOverleaf => {
+                if self.overleaf_syncing.is_some() {
+                    self.set_status(
+                        tr!(
+                            "Overleaf 同步进行中，请结束后再解除绑定。",
+                            "Wait for the Overleaf sync to finish before unbinding."
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                self.remove_overleaf_bindings(&path);
+                self.set_status(
+                    tr!(
+                        "已解除 Overleaf 绑定，论文文件未改动。",
+                        "Unbound from Overleaf; paper files are unchanged."
+                    ),
+                    cx,
+                );
+            }
             PaperAction::Rename => self.start_paper_rename(path, cx),
             PaperAction::Delete => self.delete_paper_path(path, cx),
             PaperAction::Reveal => cx.open_with_system(&path),
         }
     }
 
-    /// Deleting from the papers tree moves the folder into `papers/.trash` so
-    /// a mistaken delete stays recoverable without touching the library trash.
+    // ---- Overleaf ---------------------------------------------------------
+
+    fn overleaf_binding(&self, folder: &Path) -> Option<&config::OverleafBinding> {
+        let key = papers::overleaf::binding_key(&self.papers_root, folder)?;
+        self.overleaf.bindings.get(&key)
+    }
+
+    fn open_overleaf_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_menu = None;
+        self.open_overleaf_dialog(OverleafMode::Import, None, window, cx);
+    }
+
+    fn open_overleaf_bind(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_menu = None;
+        self.open_overleaf_dialog(OverleafMode::Bind, Some(folder), window, cx);
+    }
+
+    fn open_overleaf_dialog(
+        &mut self,
+        mode: OverleafMode,
+        target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_input = cx.new(|cx| TextInput::new("https://www.overleaf.com/project/…", cx));
+        let prefill = target
+            .as_ref()
+            .and_then(|folder| self.overleaf_binding(folder))
+            .map(|binding| binding.project_url.clone())
+            .unwrap_or_default();
+        let project_input = if prefill.is_empty() {
+            project_input
+        } else {
+            cx.new(|cx| TextInput::with_content("https://www.overleaf.com/project/…", prefill, cx))
+        };
+        let token_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                tr!(
+                    "Overleaf Git 访问令牌（只存本机）",
+                    "Overleaf Git token (local only)"
+                ),
+                cx,
+            );
+            input.set_masked(true, cx);
+            input
+        });
+        let focus = project_input.read(cx).focus_handle(cx);
+        self.overleaf_generation = self.overleaf_generation.wrapping_add(1);
+        self.overleaf_dialog = Some(OverleafDialog {
+            mode,
+            target,
+            project_input,
+            token_input,
+            busy: false,
+            error: None,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_overleaf_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .overleaf_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy)
+        {
+            return;
+        }
+        self.overleaf_dialog = None;
+        self.overleaf_generation = self.overleaf_generation.wrapping_add(1);
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn fail_overleaf_dialog(&mut self, message: String, cx: &mut Context<Self>) {
+        let message = if message.chars().count() > 1400 {
+            let mut shortened: String = message.chars().take(1400).collect();
+            shortened.push('…');
+            shortened
+        } else {
+            message
+        };
+        if let Some(dialog) = &mut self.overleaf_dialog {
+            dialog.busy = false;
+            dialog.error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn confirm_overleaf_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.overleaf_dialog else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let mode = dialog.mode;
+        let target = dialog.target.clone();
+        let raw = dialog.project_input.read(cx).content().trim().to_string();
+        let typed_token = dialog.token_input.read(cx).content().trim().to_string();
+        let link = match papers::overleaf::parse_project_link(&raw) {
+            Ok(link) => link,
+            Err(error) => {
+                self.fail_overleaf_dialog(format!("{error:#}"), cx);
+                return;
+            }
+        };
+        let identity = papers::overleaf::token_identity(&link.host);
+        let token = if typed_token.is_empty() {
+            config::sync_secret(&identity)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            typed_token
+        };
+        if token.trim().is_empty() {
+            self.fail_overleaf_dialog(
+                tr!(
+                    "请输入 Overleaf Git 访问令牌，可在 Overleaf 账户设置的 Git integration 中生成。",
+                    "Enter an Overleaf Git token from Account Settings → Git integration."
+                )
+                .to_string(),
+                cx,
+            );
+            return;
+        }
+        if let Err(error) = config::save_sync_secret(&identity, &token) {
+            self.fail_overleaf_dialog(
+                tr!(
+                    format!("无法保存访问令牌：{error:#}"),
+                    format!("Could not save the token: {error:#}")
+                ),
+                cx,
+            );
+            return;
+        }
+
+        if mode == OverleafMode::Import
+            && self
+                .overleaf
+                .bindings
+                .values()
+                .any(|binding| binding.git_url == link.git_url)
+        {
+            self.fail_overleaf_dialog(
+                tr!(
+                    "该 Overleaf 项目已经绑定到论文库中的文件夹，请直接同步或重新绑定。",
+                    "This Overleaf project is already bound to a folder in the library. Sync or reconnect it instead."
+                )
+                .to_string(),
+                cx,
+            );
+            return;
+        }
+
+        if mode == OverleafMode::Bind {
+            let Some(folder) = &target else {
+                self.fail_overleaf_dialog(
+                    tr!("没有指定要绑定的论文文件夹。", "No paper folder selected.").to_string(),
+                    cx,
+                );
+                return;
+            };
+            if self
+                .overleaf_binding(folder)
+                .is_some_and(|binding| binding.git_url != link.git_url)
+            {
+                self.fail_overleaf_dialog(
+                    tr!(
+                        "该文件夹已经绑定到另一个 Overleaf 项目。",
+                        "This folder is already bound to another Overleaf project."
+                    )
+                    .to_string(),
+                    cx,
+                );
+                return;
+            }
+            let target_key = papers::overleaf::binding_key(&self.papers_root, folder);
+            if self.overleaf.bindings.iter().any(|(key, binding)| {
+                binding.git_url == link.git_url && Some(key.as_str()) != target_key.as_deref()
+            }) {
+                self.fail_overleaf_dialog(
+                    tr!(
+                        "该 Overleaf 项目已经绑定到另一个论文文件夹。",
+                        "This Overleaf project is already bound to another paper folder."
+                    )
+                    .to_string(),
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let papers_root = self.papers_root.clone();
+        let repos_root = config::app_config_dir().join("overleaf_repos");
+        let link_for_task = link.clone();
+        let token_for_task = token.clone();
+        self.overleaf_generation = self.overleaf_generation.wrapping_add(1);
+        let generation = self.overleaf_generation;
+        if let Some(dialog) = &mut self.overleaf_dialog {
+            dialog.busy = true;
+            dialog.error = None;
+        }
+        self.set_status(tr!("正在连接 Overleaf…", "Connecting to Overleaf…"), cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match mode {
+                        OverleafMode::Import => papers::overleaf::import_project(
+                            &repos_root,
+                            &papers_root,
+                            &link_for_task,
+                            &token_for_task,
+                        ),
+                        OverleafMode::Bind => {
+                            let folder = target.as_deref().unwrap_or(&papers_root);
+                            papers::overleaf::bind_folder(
+                                &repos_root,
+                                &papers_root,
+                                folder,
+                                &link_for_task,
+                                &token_for_task,
+                            )
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.overleaf_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(checkout) => {
+                        let Some(key) =
+                            papers::overleaf::binding_key(&this.papers_root, &checkout.folder)
+                        else {
+                            this.fail_overleaf_dialog(
+                                tr!(
+                                    "无法保存 Overleaf 绑定。",
+                                    "Could not save the Overleaf binding."
+                                )
+                                .to_string(),
+                                cx,
+                            );
+                            return;
+                        };
+                        this.overleaf.bindings.insert(
+                            key,
+                            config::OverleafBinding {
+                                project_id: link.project_id.clone(),
+                                project_url: link.project_url.clone(),
+                                git_url: link.git_url.clone(),
+                                branch: checkout.branch.clone(),
+                                last_sync: Some(unix_now()),
+                            },
+                        );
+                        if let Err(error) =
+                            config::save_overleaf(&this.library_root, &this.overleaf)
+                        {
+                            this.notice = Some(data::Notice::new(
+                                tr!("Overleaf 绑定记录未保存", "Overleaf binding was not saved"),
+                                format!("{error:#}"),
+                            ));
+                        }
+                        this.overleaf_dialog = None;
+                        this.overleaf_generation = this.overleaf_generation.wrapping_add(1);
+                        this.sidebar_scope = SidebarScope::Papers;
+                        if let Some(parent) = checkout.folder.parent() {
+                            this.expanded_paper_dirs.insert(parent.to_path_buf());
+                        }
+                        this.expanded_paper_dirs.insert(checkout.folder.clone());
+                        this.paper_selected_dir = checkout.folder.clone();
+                        this.papers_dirty = true;
+                        this.pending_paper_reload = Some(checkout.folder.clone());
+                        if let Some(tex) = checkout.main_tex {
+                            this.pending_paper_open = Some((tex, 1));
+                        }
+                        let name = checkout
+                            .folder
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| link.project_id.clone());
+                        this.set_status(
+                            if mode == OverleafMode::Import {
+                                tr!(
+                                    format!("已从 Overleaf 导入「{name}」"),
+                                    format!("Imported “{name}” from Overleaf")
+                                )
+                            } else {
+                                tr!(
+                                    format!("已将「{name}」绑定到 Overleaf"),
+                                    format!("Bound “{name}” to Overleaf")
+                                )
+                            },
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.fail_overleaf_dialog(format!("{error:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_overleaf_sync(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.overleaf_syncing.is_some() {
+            self.set_status(
+                tr!(
+                    "已有 Overleaf 同步正在进行。",
+                    "Another Overleaf sync is already running."
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(binding) = self.overleaf_binding(&folder).cloned() else {
+            self.set_status(
+                tr!(
+                    "该论文文件夹尚未绑定 Overleaf。",
+                    "This paper folder is not bound to Overleaf."
+                ),
+                cx,
+            );
+            return;
+        };
+        let identity = papers::overleaf::token_identity_for_git_url(&binding.git_url);
+        let token = config::sync_secret(&identity)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if token.trim().is_empty() {
+            self.set_status(
+                tr!(
+                    "没有找到 Overleaf 访问令牌，请右键论文文件夹重新绑定。",
+                    "No Overleaf token found. Rebind the paper folder from its context menu."
+                ),
+                cx,
+            );
+            return;
+        }
+
+        // Flush open editors first so the Git commit includes what the user
+        // sees rather than an older autosave.
+        let workspaces: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(&tab.kind, PageKind::Paper { path, .. } if path.starts_with(&folder))
+            })
+            .filter_map(|tab| match &tab.content {
+                Some(TabContent::Paper { entity, .. }) => Some(entity.clone()),
+                _ => None,
+            })
+            .collect();
+        for workspace in workspaces {
+            let error = workspace.update(cx, |workspace, cx| {
+                workspace.save(cx);
+                workspace.save_error().map(str::to_string)
+            });
+            if let Some(error) = error {
+                self.set_status(
+                    format!(
+                        "{}：{error}",
+                        tr!(
+                            "请先在论文页处理保存冲突再同步 Overleaf",
+                            "Resolve the paper save conflict before syncing Overleaf"
+                        )
+                    ),
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let repos_root = config::app_config_dir().join("overleaf_repos");
+        let syncing = folder.clone();
+        self.overleaf_syncing = Some(folder.clone());
+        self.set_status(tr!("正在与 Overleaf 同步…", "Syncing with Overleaf…"), cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    papers::overleaf::sync_project(&repos_root, &syncing, &binding, &token)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.overleaf_syncing.as_deref() != Some(folder.as_path()) {
+                    return;
+                }
+                this.overleaf_syncing = None;
+                match result {
+                    Ok(report) => {
+                        if let Some(key) = papers::overleaf::binding_key(&this.papers_root, &folder)
+                            && let Some(binding) = this.overleaf.bindings.get_mut(&key)
+                        {
+                            binding.last_sync = Some(unix_now());
+                            if let Err(error) =
+                                config::save_overleaf(&this.library_root, &this.overleaf)
+                            {
+                                this.notice = Some(data::Notice::new(
+                                    tr!(
+                                        "Overleaf 绑定记录未保存",
+                                        "Overleaf binding was not saved"
+                                    ),
+                                    format!("{error:#}"),
+                                ));
+                            }
+                        }
+                        this.papers_dirty = true;
+                        if report.pulled {
+                            this.pending_paper_reload = Some(folder.clone());
+                        }
+                        this.set_status(
+                            format!(
+                                "{}：{}",
+                                tr!("Overleaf 同步完成", "Overleaf sync finished"),
+                                report.message()
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.set_status(
+                            format!(
+                                "{}：{error:#}",
+                                tr!("Overleaf 同步失败", "Overleaf sync failed")
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remap_overleaf_bindings(&mut self, old_path: &Path, new_path: &Path) {
+        let Some(old_key) = papers::overleaf::binding_key(&self.papers_root, old_path) else {
+            return;
+        };
+        let Some(new_key) = papers::overleaf::binding_key(&self.papers_root, new_path) else {
+            return;
+        };
+        let prefix = format!("{old_key}/");
+        let mut changed = false;
+        let bindings = std::mem::take(&mut self.overleaf.bindings);
+        let repos_root = config::app_config_dir().join("overleaf_repos");
+        for (key, binding) in bindings {
+            let next = if key == old_key {
+                new_key.clone()
+            } else if let Some(rest) = key.strip_prefix(&prefix) {
+                format!("{new_key}/{rest}")
+            } else {
+                key.clone()
+            };
+            changed |= next != key;
+            if next != key {
+                let folder = self.papers_root.join(Path::new(&next));
+                if let Err(error) =
+                    papers::overleaf::update_worktree(&repos_root, &binding.git_url, &folder)
+                {
+                    eprintln!("could not update Overleaf worktree after rename: {error:#}");
+                }
+            }
+            self.overleaf.bindings.insert(next, binding);
+        }
+        if changed && let Err(error) = config::save_overleaf(&self.library_root, &self.overleaf) {
+            eprintln!("could not save Overleaf bindings after rename: {error:#}");
+        }
+    }
+
+    fn remove_overleaf_bindings(&mut self, removed: &Path) {
+        let Some(key) = papers::overleaf::binding_key(&self.papers_root, removed) else {
+            return;
+        };
+        let prefix = format!("{key}/");
+        let mut removed_bindings = Vec::new();
+        let bindings = std::mem::take(&mut self.overleaf.bindings);
+        for (binding_key, binding) in bindings {
+            if binding_key == key || binding_key.starts_with(&prefix) {
+                removed_bindings.push(binding);
+            } else {
+                self.overleaf.bindings.insert(binding_key, binding);
+            }
+        }
+        if removed_bindings.is_empty() {
+            return;
+        }
+        if let Err(error) = config::save_overleaf(&self.library_root, &self.overleaf) {
+            eprintln!("could not save Overleaf bindings after delete: {error:#}");
+        }
+        let repos_root = config::app_config_dir().join("overleaf_repos");
+        for binding in removed_bindings {
+            if let Err(error) = papers::overleaf::remove_repo(&repos_root, &binding.git_url) {
+                eprintln!("could not remove Overleaf cache after delete: {error:#}");
+            }
+        }
+    }
+
+    fn render_overleaf_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = &self.overleaf_dialog else {
+            return div().into_any_element();
+        };
+        let busy = dialog.busy;
+        let mode = dialog.mode;
+        let can_submit = !busy && !dialog.project_input.read(cx).content().trim().is_empty();
+        let title = match mode {
+            OverleafMode::Import => tr!("从 Overleaf 导入", "Import from Overleaf"),
+            OverleafMode::Bind => tr!("绑定 Overleaf", "Bind to Overleaf"),
+        };
+        let description = match mode {
+            OverleafMode::Import => tr!(
+                "粘贴 Overleaf 项目链接或 Git 地址，项目会克隆到论文库。需要使用 Overleaf 账户设置中生成的 Git 访问令牌。",
+                "Paste an Overleaf project or Git URL. The project is cloned into the papers library using the Git token from your Overleaf account settings."
+            ),
+            OverleafMode::Bind => tr!(
+                "把本地论文文件夹连接到 Overleaf 项目。本地已有文件时会合并两边内容；冲突文件采用 Overleaf 版本，原始内容保留在本机 Git 历史中。",
+                "Connect this local paper folder to an Overleaf project. Existing files are merged; conflicting files take the Overleaf version and the originals stay in the local Git history."
+            ),
+        };
+        let target_label = dialog.target.as_ref().and_then(|target| {
+            target
+                .strip_prefix(&self.papers_root)
+                .ok()
+                .map(|path| format!("papers/{}/", path.display()))
+        });
+        let error = dialog.error.clone();
+        let field = |input: Entity<TextInput>, focused: bool| {
+            div()
+                .h(px(38.))
+                .flex()
+                .items_center()
+                .px(px(10.))
+                .rounded(px(6.))
+                .bg(rgb(theme::colors().bg))
+                .border_1()
+                .border_color(rgb(if focused {
+                    theme::colors().accent
+                } else {
+                    theme::colors().border
+                }))
+                .child(input)
+        };
+        let mut panel = div()
+            .id("overleaf-dialog-panel")
+            .occlude()
+            .mt(px(96.))
+            .w(px(600.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(if error.is_some() {
+                theme::colors().red
+            } else {
+                theme::colors().border
+            }))
+            .rounded(px(theme::RADIUS_POPUP))
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("cloud", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(title),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(description),
+                    )
+                    .when_some(target_label, |body, label| {
+                        body.child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .font_family(theme::MONO)
+                                .text_color(rgb(theme::colors().faint))
+                                .child(label),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.5))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!("项目链接", "Project link")),
+                            )
+                            .child(field(
+                                dialog.project_input.clone(),
+                                false,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(9.5))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(tr!("Git 访问令牌", "Git access token")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("overleaf-token-settings")
+                                            .cursor_pointer()
+                                            .text_size(theme::ui_text(9.))
+                                            .text_color(rgb(theme::colors().accent))
+                                            .hover(|style| style.opacity(0.8))
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.open_url("https://www.overleaf.com/user/settings");
+                                            }))
+                                            .child(tr!("获取令牌", "Get a token")),
+                                    ),
+                            )
+                            .child(field(dialog.token_input.clone(), false)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!(
+                                "Overleaf 云端的 Git 集成是付费功能；令牌只保存在本机 agent_secrets.json，不会写入书库。",
+                                "Overleaf Cloud's Git integration is a paid feature. The token stays in the local agent_secrets.json, never in the library."
+                            )),
+                    )
+                    .when_some(error, |body, error| {
+                        body.child(
+                            div()
+                                .text_size(theme::ui_text(9.5))
+                                .line_height(theme::ui_text(15.))
+                                .text_color(rgb(theme::colors().red))
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(busy, |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(theme::ui_text(9.5))
+                                        .text_color(rgb(theme::colors().muted))
+                                        .child(tr!(
+                                            "正在连接 Overleaf…",
+                                            "Connecting to Overleaf…"
+                                        )),
+                                )
+                            })
+                            .when(!busy, |row| row.child(div().flex_1()))
+                            .child(
+                                div()
+                                    .id("overleaf-dialog-cancel")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overleaf_dialog(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(10.5))
+                                            .text_color(rgb(if busy {
+                                                theme::colors().faint
+                                            } else {
+                                                theme::colors().text
+                                            }))
+                                            .child(tr!("取消", "Cancel")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("overleaf-dialog-submit")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if can_submit {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().panel_alt
+                                    }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_overleaf_dialog(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(10.5))
+                                            .text_color(rgb(if can_submit {
+                                                0xffffff
+                                            } else {
+                                                theme::colors().faint
+                                            }))
+                                            .child(match mode {
+                                                OverleafMode::Import => {
+                                                    tr!("导入", "Import")
+                                                }
+                                                OverleafMode::Bind => tr!("绑定", "Bind"),
+                                            }),
+                                    ),
+                            ),
+                    ),
+            );
+        panel.into_any_element()
+    }
+
+    fn render_overleaf_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let Some(dialog) = &self.overleaf_dialog else {
+            return div();
+        };
+        let busy = dialog.busy;
+        let panel = self.render_overleaf_dialog(cx);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.confirm_overleaf_dialog(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        if !busy {
+                            this.close_overleaf_dialog(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("overleaf-dialog-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_overleaf_dialog(window, cx);
+                    })),
+            )
+            .child(panel)
+    }
+
     fn delete_paper_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let trash = self.papers_root.join(".trash");
         if let Err(error) = fs::create_dir_all(&trash) {
@@ -14715,6 +15684,7 @@ impl OpenLiterature {
                 }
                 self.expanded_paper_dirs.remove(&path);
                 self.papers_dirty = true;
+                self.remove_overleaf_bindings(&path);
                 self.set_status(tr!("已移入 papers/.trash", "Moved to papers/.trash"), cx);
             }
             Err(error) => self.set_status(
@@ -14754,6 +15724,33 @@ impl OpenLiterature {
                 tr!("新建 .tex 文件", "New .tex file"),
                 false,
             ));
+            if self.overleaf_binding(&menu.path).is_some() {
+                entries.push((
+                    PaperAction::SyncOverleaf,
+                    "refresh",
+                    tr!("与 Overleaf 同步", "Sync with Overleaf"),
+                    false,
+                ));
+                entries.push((
+                    PaperAction::BindOverleaf,
+                    "cloud",
+                    tr!("重新绑定 Overleaf…", "Reconnect Overleaf…"),
+                    false,
+                ));
+                entries.push((
+                    PaperAction::UnbindOverleaf,
+                    "unlock",
+                    tr!("解除 Overleaf 绑定", "Unbind Overleaf"),
+                    true,
+                ));
+            } else if papers::overleaf::contains_tex(&menu.path) {
+                entries.push((
+                    PaperAction::BindOverleaf,
+                    "cloud",
+                    tr!("绑定 Overleaf…", "Bind to Overleaf…"),
+                    false,
+                ));
+            }
         }
         entries.push((
             PaperAction::Rename,
@@ -15629,6 +16626,7 @@ impl OpenLiterature {
             || self.bookmark_popup.is_some()
             || self.shortcut_recording.is_some()
             || self.panel_resize.is_some()
+            || self.overleaf_dialog.is_some()
             || self.search_menu_open
     }
 

@@ -19,6 +19,7 @@ pub mod annotations;
 pub mod history;
 pub mod math;
 pub mod merge;
+pub mod overleaf;
 pub mod pdf_theme;
 pub mod revision;
 pub mod selection;
