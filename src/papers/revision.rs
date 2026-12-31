@@ -5,7 +5,7 @@
 //! number of characters added and removed, and formatting-only edits are
 //! flagged separately.
 
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, DiffOp, TextDiff};
 
 use super::tex::{BlockKind, TexBlock};
 
@@ -286,6 +286,80 @@ pub fn plan(
     result
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeHunk {
+    /// Line range replaced in the baseline.
+    pub old_start: usize,
+    pub old_end: usize,
+    /// Line range replaced in the current text.
+    pub new_start: usize,
+    pub new_end: usize,
+    pub before: String,
+    pub after: String,
+}
+
+fn lines(text: &str) -> Vec<String> {
+    text.split_inclusive('\n').map(str::to_string).collect()
+}
+
+/// Line-level changed hunks between the baseline and the current block.
+pub fn hunks(baseline: &str, current: &str) -> Vec<ChangeHunk> {
+    let before = lines(baseline);
+    let after = lines(current);
+    let after_refs: Vec<&str> = after.iter().map(String::as_str).collect();
+    let before_refs: Vec<&str> = before.iter().map(String::as_str).collect();
+    let diff = TextDiff::from_slices(&after_refs, &before_refs);
+    let mut hunks = Vec::new();
+    for operation in diff.ops() {
+        let (new_range, old_range) = match operation {
+            DiffOp::Equal { .. } => continue,
+            DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            } => (*new_index..*new_index, *old_index..old_index + old_len),
+            DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+                ..
+            } => (*new_index..new_index + new_len, *old_index..*old_index),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => (
+                *new_index..new_index + new_len,
+                *old_index..old_index + old_len,
+            ),
+        };
+        hunks.push(ChangeHunk {
+            old_start: old_range.start,
+            old_end: old_range.end,
+            new_start: new_range.start,
+            new_end: new_range.end,
+            before: before[old_range].concat(),
+            after: after[new_range].concat(),
+        });
+    }
+    hunks
+}
+
+/// Revert one hunk while keeping the other edits intact.
+pub fn revert_hunk(current: &str, baseline: &str, hunk: &ChangeHunk) -> String {
+    let mut current_lines = lines(current);
+    let baseline_lines = lines(baseline);
+    if hunk.new_start > current_lines.len() || hunk.new_end > current_lines.len() {
+        return current.to_string();
+    }
+    current_lines.splice(
+        hunk.new_start..hunk.new_end,
+        baseline_lines[hunk.old_start..hunk.old_end].iter().cloned(),
+    );
+    current_lines.concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +414,18 @@ mod tests {
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].removed, 0);
         assert!(changed[0].added > 0);
+    }
+
+    #[test]
+    fn hunks_can_be_reverted_one_at_a_time() {
+        let baseline = "alpha\nbeta\ngamma\n";
+        let current = "ALPHA\nbeta\nGAMMA\n";
+        let hunks = hunks(baseline, current);
+        assert_eq!(hunks.len(), 2);
+        let first = revert_hunk(current, baseline, &hunks[0]);
+        assert_eq!(first, "alpha\nbeta\nGAMMA\n");
+        let second = revert_hunk(&first, baseline, &hunks[1]);
+        assert_eq!(second, baseline);
     }
 
     #[test]

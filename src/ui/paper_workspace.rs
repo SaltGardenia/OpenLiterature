@@ -2541,11 +2541,17 @@ impl PaperWorkspace {
                 } else if revision.removed == 0 && revision.added > 0 {
                     format!("{} +{}", number.unwrap_or_default(), revision.added)
                 } else {
+                    let merged = self
+                        .revision_plan
+                        .deleted
+                        .iter()
+                        .any(|(before, _)| *before == index);
                     format!(
-                        "{} −{} +{}",
+                        "{} −{} +{}{}",
                         number.unwrap_or_default(),
                         revision.removed,
-                        revision.added
+                        revision.added,
+                        if merged { " ¶" } else { "" }
                     )
                 }
             }
@@ -2645,6 +2651,59 @@ impl PaperWorkspace {
                             ),
                     ),
             )
+            .child({
+                let baseline = self.baseline_text(revision);
+                let current = self
+                    .rich_blocks
+                    .get(index)
+                    .map(|block| block.source(&self.source).to_string())
+                    .unwrap_or_default();
+                let hunks = papers::revision::hunks(&baseline, &current);
+                let mut list = div().w_full().flex().flex_col().gap_1();
+                for (hunk_index, hunk) in hunks.iter().take(8).enumerate() {
+                    let before: String = hunk.before.chars().take(60).collect();
+                    let after: String = hunk.after.chars().take(60).collect();
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::ui_text(8.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(format!("−{}  +{}", before.trim(), after.trim())),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("paper-revert-hunk-{index}-{hunk_index}").into(),
+                                    ))
+                                    .h(px(18.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.revert_revision_hunk(index, hunk_index, window, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.))
+                                            .text_color(rgb(theme::colors().red))
+                                            .child(tr!("还原", "Revert")),
+                                    ),
+                            ),
+                    );
+                }
+                list
+            })
             .child(
                 div()
                     .id(ElementId::Name(
@@ -2727,6 +2786,29 @@ impl PaperWorkspace {
                     .text_color(rgb(theme::colors().faint))
                     .child(self.baseline_text(revision)),
             )
+    }
+
+    fn revert_revision_hunk(
+        &mut self,
+        index: usize,
+        hunk_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block) = self.rich_blocks.get(index).cloned() else {
+            return;
+        };
+        let Some(revision) = self.revision_plan.blocks.get(index).and_then(Clone::clone) else {
+            return;
+        };
+        let baseline = self.baseline_text(&revision);
+        let current = block.source(&self.source).to_string();
+        let hunks = papers::revision::hunks(&baseline, &current);
+        let Some(hunk) = hunks.get(hunk_index) else {
+            return;
+        };
+        let reverted = papers::revision::revert_hunk(&current, &baseline, hunk);
+        self.replace_source_range(block.span.start, block.span.end, &reverted, window, cx);
     }
 
     fn revert_block(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3932,7 +4014,7 @@ impl PaperWorkspace {
             .gap_2()
             .pb(px(14.));
         for image in images {
-            let path = figure_thumbnail(&self.tex_path, &self.dir, image)
+            let path = figure_thumbnail(&self.dir, image)
                 .or_else(|| resolve_figure_path(&self.dir, image));
             match path {
                 Some(path) if is_thumbnail_path(&path) => {
@@ -6548,7 +6630,7 @@ fn is_thumbnail_path(path: &Path) -> bool {
 
 /// Versioned thumbnail for a figure so replacing a same-named image reloads.
 /// PDF figures are rendered to their first page once.
-fn figure_thumbnail(tex_path: &Path, dir: &Path, image: &Path) -> Option<PathBuf> {
+fn figure_thumbnail(dir: &Path, image: &Path) -> Option<PathBuf> {
     let resolved = resolve_figure_path(dir, image)?;
     let modified = std::fs::metadata(&resolved)
         .ok()
