@@ -2049,8 +2049,11 @@ struct OpenLiterature {
     search_input: Entity<TextInput>,
     palette_input: Entity<TextInput>,
     palette: Option<Palette>,
-    scroll_handle: UniformListScrollHandle,
-    detail_scroll: ScrollHandle,
+    /// Scroll state for each open Library tab. Keeping this per tab means
+    /// split panes scroll independently instead of fighting over one offset.
+    overview_list_scrolls: HashMap<u64, UniformListScrollHandle>,
+    overview_table_scrolls: HashMap<u64, ScrollHandle>,
+    item_detail_scrolls: HashMap<u64, ScrollHandle>,
     focus_handle: gpui::FocusHandle,
     startup: StartupOptions,
     status_message: Option<String>,
@@ -2211,7 +2214,6 @@ struct OpenLiterature {
     /// its Markdown pane from disk.
     rendered_active_tab: Option<u64>,
     columns: Vec<ColumnState>,
-    table_scroll: ScrollHandle,
     column_resize: Option<ColumnResize>,
     columns_menu: Option<gpui::Point<Pixels>>,
     tag_menu: Option<gpui::Point<Pixels>>,
@@ -2919,8 +2921,9 @@ impl OpenLiterature {
             search_input,
             palette_input,
             palette: None,
-            scroll_handle: UniformListScrollHandle::new(),
-            detail_scroll: ScrollHandle::new(),
+            overview_list_scrolls: HashMap::new(),
+            overview_table_scrolls: HashMap::new(),
+            item_detail_scrolls: HashMap::new(),
             focus_handle: cx.focus_handle(),
             startup,
             status_message: None,
@@ -3050,7 +3053,6 @@ impl OpenLiterature {
             pending_paper_language: None,
             rendered_active_tab: Some(1),
             columns: load_columns(),
-            table_scroll: ScrollHandle::new(),
             column_resize: None,
             columns_menu: None,
             tag_menu: None,
@@ -3548,6 +3550,7 @@ impl OpenLiterature {
     fn ensure_library_tab(&mut self, cx: &mut Context<Self>) -> u64 {
         if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == PageKind::Library) {
             let id = tab.id;
+            self.overview_list_scrolls.entry(id).or_default();
             self.activate_tab(id);
             cx.notify();
             return id;
@@ -3559,6 +3562,7 @@ impl OpenLiterature {
             kind: PageKind::Library,
             content: None,
         });
+        self.overview_list_scrolls.entry(id).or_default();
         self.activate_tab(id);
         cx.notify();
         id
@@ -5493,6 +5497,9 @@ impl OpenLiterature {
             return;
         }
         let tab = self.tabs.remove(index);
+        self.overview_list_scrolls.remove(&id);
+        self.overview_table_scrolls.remove(&id);
+        self.item_detail_scrolls.remove(&id);
         if matches!(
             &tab.content,
             Some(TabContent::Pdf { .. }) | Some(TabContent::Reading { .. })
@@ -7224,7 +7231,9 @@ impl OpenLiterature {
                 .map(|index| self.library.items[*index].id);
         }
         if !self.filtered.is_empty() {
-            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            for handle in self.overview_list_scrolls.values() {
+                handle.scroll_to_item(0, ScrollStrategy::Top);
+            }
         }
         cx.notify();
     }
@@ -7251,8 +7260,9 @@ impl OpenLiterature {
         let last = self.filtered.len() - 1;
         let next = (current as i32 + delta).clamp(0, last as i32) as usize;
         self.selected = Some(self.library.items[self.filtered[next]].id);
-        self.scroll_handle
-            .scroll_to_item(next, ScrollStrategy::Nearest);
+        for handle in self.overview_list_scrolls.values() {
+            handle.scroll_to_item(next, ScrollStrategy::Nearest);
+        }
         self.reset_detail_scroll();
         cx.notify();
     }
@@ -7264,15 +7274,18 @@ impl OpenLiterature {
             .iter()
             .position(|index| self.library.items[*index].id == item_id)
         {
-            self.scroll_handle
-                .scroll_to_item(position, ScrollStrategy::Nearest);
+            for handle in self.overview_list_scrolls.values() {
+                handle.scroll_to_item(position, ScrollStrategy::Nearest);
+            }
         }
         self.reset_detail_scroll();
         cx.notify();
     }
 
     fn reset_detail_scroll(&self) {
-        self.detail_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        for handle in self.item_detail_scrolls.values() {
+            handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10843,8 +10856,9 @@ impl OpenLiterature {
             .iter()
             .position(|index| self.library.items[*index].id == item_id)
         {
-            self.scroll_handle
-                .scroll_to_item(position, ScrollStrategy::Center);
+            for handle in self.overview_list_scrolls.values() {
+                handle.scroll_to_item(position, ScrollStrategy::Center);
+            }
         }
         self.reset_detail_scroll();
         self.ensure_library_tab(cx);
@@ -16917,9 +16931,9 @@ impl OpenLiterature {
             Some((PageKind::Start, _, _, _, _)) => {
                 self.render_start_page(window, cx).into_any_element()
             }
-            Some((PageKind::Library, _, _, _, _)) => {
-                self.render_library_page(window, cx).into_any_element()
-            }
+            Some((PageKind::Library, _, _, _, _)) => self
+                .render_library_page(active_id.unwrap_or_default(), window, cx)
+                .into_any_element(),
             Some((PageKind::Graph, _, _, Some(graph), _)) => div()
                 .flex()
                 .flex_col()
@@ -17119,7 +17133,7 @@ impl OpenLiterature {
                 self.render_online_sources_page(cx).into_any_element()
             }
             Some((PageKind::Item(item_id), _, _, _, _)) => self
-                .render_item_page(item_id, window, cx)
+                .render_item_page(active_id.unwrap_or_default(), item_id, window, cx)
                 .into_any_element(),
             Some((PageKind::Note { .. }, Some(note), _, _, _)) => div()
                 .flex()
@@ -17855,17 +17869,27 @@ impl OpenLiterature {
             .into_any_element()
     }
 
-    fn render_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_library_page(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.))
             .h_full()
-            .child(self.render_library_results(window, cx))
+            .child(self.render_library_results(tab_id, window, cx))
     }
 
-    fn render_library_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_library_results(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let title = tr!("总览", "Overview").to_string();
         let shown = self.filtered.len();
         let total = self.library.stats.items;
@@ -18064,16 +18088,23 @@ impl OpenLiterature {
             .map(|column| column.width)
             .sum::<f32>()
             .max(480.0);
+        let table_scroll = self
+            .overview_table_scrolls
+            .entry(tab_id)
+            .or_default()
+            .clone();
 
         results = results.child(
             div()
-                .id("overview-table-scroll")
+                .id(ElementId::Name(
+                    format!("overview-table-scroll-{tab_id}").into(),
+                ))
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_scroll()
-                .track_scroll(&self.table_scroll)
+                .track_scroll(&table_scroll)
                 .child(
                     div()
                         .w(px(total_width))
@@ -18086,7 +18117,7 @@ impl OpenLiterature {
                                 .relative()
                                 .flex_1()
                                 .min_h(px(0.))
-                                .child(self.render_list(visible_columns, window, cx));
+                                .child(self.render_list(tab_id, visible_columns, window, cx));
                             if self.filtered.is_empty() {
                                 area = area.child(self.render_empty_state(cx));
                             }
@@ -19939,14 +19970,20 @@ impl OpenLiterature {
 
     fn render_list(
         &mut self,
+        tab_id: u64,
         columns: Vec<ColumnState>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let count = self.filtered.len();
+        let list_scroll = self
+            .overview_list_scrolls
+            .entry(tab_id)
+            .or_default()
+            .clone();
         div().absolute().top_0().left_0().size_full().child(
             uniform_list(
-                "library-items",
+                ElementId::Name(format!("library-items-{tab_id}").into()),
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
@@ -20099,7 +20136,7 @@ impl OpenLiterature {
                 }),
             )
             .size_full()
-            .track_scroll(&self.scroll_handle),
+            .track_scroll(&list_scroll),
         )
     }
 
@@ -20648,6 +20685,7 @@ impl OpenLiterature {
 
     fn render_item_page(
         &mut self,
+        tab_id: u64,
         item_id: i64,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -20687,13 +20725,14 @@ impl OpenLiterature {
             .unwrap_or_else(|| item.folder.join("notes.md"));
         let files = scan_item_files(&item.folder);
         let reading_pdf = item_pdf_path(&item);
+        let detail_scroll = self.item_detail_scrolls.entry(tab_id).or_default().clone();
 
         let mut page = div()
-            .id("item-page-scroll")
+            .id(ElementId::Name(format!("item-page-scroll-{tab_id}").into()))
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .track_scroll(&self.detail_scroll)
+            .track_scroll(&detail_scroll)
             .p(px(26.));
         let inner = div().w_full().max_w(px(900.)).flex().flex_col().gap_3();
 
