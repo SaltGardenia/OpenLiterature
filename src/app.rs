@@ -6696,6 +6696,28 @@ impl OpenLiterature {
         }
     }
 
+    /// The titlebar sync button opens the sync settings page until a backend
+    /// and its credential are configured, then performs a manual sync.
+    fn request_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sync_is_configured() {
+            self.settings_section = SettingsSection::Sync;
+            self.open_settings(window, cx);
+            return;
+        }
+        self.start_sync(true, cx);
+    }
+
+    fn sync_is_configured(&self) -> bool {
+        if crate::sync::validate_sync_config(&self.sync_config).is_err() {
+            return false;
+        }
+        let identity = crate::sync::secret_identity(&self.sync_config);
+        matches!(
+            config::sync_secret(&identity),
+            Ok(Some(secret)) if !secret.trim().is_empty()
+        )
+    }
+
     fn start_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.sync_busy {
             if manual {
@@ -13966,7 +13988,7 @@ impl OpenLiterature {
                     .when(self.sync_busy, |button| {
                         button.bg(rgb(theme::colors().active))
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.start_sync(true, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.request_sync(window, cx)))
                     .child(ui::icon(
                         "refresh",
                         12.,
