@@ -6320,6 +6320,10 @@ impl Render for PaperWorkspace {
                     "delete" if this.editing_block.is_some() => {
                         this.merge_next_at_end(window, cx);
                     }
+                    "enter" if this.selection.is_some() && !with_command && !modifiers.shift => {
+                        this.save_selection_note(false, window, cx);
+                        cx.stop_propagation();
+                    }
                     "enter" if this.editing_block.is_some() && !with_command => {
                         if this.enter_after_heading(window, cx) {
                             cx.stop_propagation();
