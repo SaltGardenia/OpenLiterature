@@ -7,10 +7,11 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -20,6 +21,7 @@ use gpui::{
     Window, div, img, prelude::*, px, relative, rgb, rgba,
 };
 use gpui_component::input::{Editor, EditorState, InputEvent, Position, Textarea, TextareaState};
+use regex::Regex;
 
 use super::text_input::TextInput;
 
@@ -51,8 +53,6 @@ pub enum PaperEvent {
         title: String,
         path: PathBuf,
     },
-    /// Switch the application language from the paper toolbar.
-    SetLanguage(crate::i18n::Lang),
 }
 
 impl EventEmitter<PaperEvent> for PaperWorkspace {}
@@ -125,6 +125,127 @@ impl RevisionView {
         }
     }
 }
+
+/// A one-click LaTeX insert offered by the editor toolbar, mirroring the
+/// Overleaf toolbar: prose formatting, math, links, labels, citations,
+/// figures and tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatexInsert {
+    Bold,
+    Italic,
+    Math,
+    Link,
+    Comment,
+    Label,
+    Citation,
+    Figure,
+    Table,
+}
+
+impl LatexInsert {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bold => tr!("加粗", "Bold"),
+            Self::Italic => tr!("斜体", "Italic"),
+            Self::Math => tr!("行内公式", "Inline math"),
+            Self::Link => tr!("超链接", "Hyperlink"),
+            Self::Comment => tr!("注释", "Comment"),
+            Self::Label => tr!("标签", "Label"),
+            Self::Citation => tr!("引用", "Citation"),
+            Self::Figure => tr!("图片", "Figure"),
+            Self::Table => tr!("表格", "Table"),
+        }
+    }
+
+    /// Build the LaTeX template with the caret marker at the place where the
+    /// author should continue typing. A selection is wrapped for emphasis and
+    /// math, used as link text or as the citation key, and otherwise replaced.
+    fn template(self, selected: &str) -> String {
+        match self {
+            Self::Bold => format!("\\textbf{{{selected}{SNIPPET_CARET}}}"),
+            Self::Italic => format!("\\textit{{{selected}{SNIPPET_CARET}}}"),
+            Self::Math => format!("${selected}{SNIPPET_CARET}$"),
+            Self::Link if selected.is_empty() => format!("\\href{{{SNIPPET_CARET}}}{{}}"),
+            Self::Link => format!("\\href{{{SNIPPET_CARET}}}{{{selected}}}"),
+            Self::Comment if selected.is_empty() => format!("% {SNIPPET_CARET}"),
+            Self::Comment => {
+                let mut template = String::new();
+                for (index, line) in selected.split('\n').enumerate() {
+                    if index > 0 {
+                        template.push('\n');
+                    }
+                    template.push_str("% ");
+                    template.push_str(line);
+                }
+                template.push('\n');
+                template.push(SNIPPET_CARET);
+                template
+            }
+            Self::Label => format!("\\label{{{SNIPPET_CARET}}}"),
+            Self::Citation if selected.is_empty() => format!("\\cite{{{SNIPPET_CARET}}}"),
+            Self::Citation => format!("\\cite{{{selected}}}{SNIPPET_CARET}"),
+            Self::Figure => format!(
+                "\\begin{{figure}}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{{{SNIPPET_CARET}}}\n  \\caption{{}}\n  \\label{{fig:}}\n\\end{{figure}}"
+            ),
+            Self::Table => format!(
+                "\\begin{{table}}[htbp]\n  \\centering\n  \\caption{{}}\n  \\label{{tab:}}\n  \\begin{{tabular}}{{lcr}}\n    \\hline\n    Header 1 & Header 2 & Header 3 \\\\\n    \\hline\n    {SNIPPET_CARET} &  &  \\\\\n    \\hline\n  \\end{{tabular}}\n\\end{{table}}"
+            ),
+        }
+    }
+}
+
+/// Where the insert toolbar writes: the full source editor or the inline
+/// editor of the rich-view block that is currently open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatexInsertTarget {
+    Source,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InsertMenuKind {
+    Symbols,
+    Citations,
+}
+
+/// Matches the toolbar's symbol palette. The glyph is shown in the menu and
+/// the command is inserted into inline math.
+const LATEX_SYMBOLS: &[(&str, &str)] = &[
+    ("α", "\\alpha"),
+    ("β", "\\beta"),
+    ("γ", "\\gamma"),
+    ("δ", "\\delta"),
+    ("ε", "\\epsilon"),
+    ("θ", "\\theta"),
+    ("λ", "\\lambda"),
+    ("μ", "\\mu"),
+    ("π", "\\pi"),
+    ("σ", "\\sigma"),
+    ("φ", "\\phi"),
+    ("ω", "\\omega"),
+    ("∑", "\\sum"),
+    ("∏", "\\prod"),
+    ("∫", "\\int"),
+    ("∂", "\\partial"),
+    ("∇", "\\nabla"),
+    ("∞", "\\infty"),
+    ("≤", "\\leq"),
+    ("≥", "\\geq"),
+    ("≠", "\\neq"),
+    ("≈", "\\approx"),
+    ("×", "\\times"),
+    ("±", "\\pm"),
+    ("→", "\\rightarrow"),
+    ("←", "\\leftarrow"),
+    ("⇒", "\\Rightarrow"),
+    ("∈", "\\in"),
+    ("⊂", "\\subset"),
+    ("∀", "\\forall"),
+];
+
+/// Private-use marker that survives text transformations and is removed only
+/// when the snippet is written into the editor. It never appears in a document.
+const SNIPPET_CARET: char = '\u{e000}';
 
 fn circled(number: usize) -> String {
     const DIGITS: [&str; 20] = [
@@ -499,6 +620,13 @@ pub struct PaperWorkspace {
     /// its button while still being painted by the page root.
     page_origin: Rc<Cell<Option<(f32, f32)>>>,
     engine_anchor: Rc<Cell<Option<(f32, f32, f32)>>>,
+    /// Open insert-toolbar dropdown, plus the target it was opened for and the
+    /// window-space rectangles of the two menu buttons.
+    insert_menu: Option<InsertMenuKind>,
+    insert_target: LatexInsertTarget,
+    symbol_anchor: Rc<Cell<Option<(f32, f32, f32)>>>,
+    citation_anchor: Rc<Cell<Option<(f32, f32, f32)>>>,
+    citation_keys: Vec<String>,
     /// Measured preview body width, so fit-to-width can track resizes.
     preview_width: Rc<Cell<f32>>,
     /// Window-space rectangle of the rendered page, captured during prepaint
@@ -659,6 +787,11 @@ impl PaperWorkspace {
             engine_menu_open: false,
             page_origin: Rc::new(Cell::new(None)),
             engine_anchor: Rc::new(Cell::new(None)),
+            insert_menu: None,
+            insert_target: LatexInsertTarget::Source,
+            symbol_anchor: Rc::new(Cell::new(None)),
+            citation_anchor: Rc::new(Cell::new(None)),
+            citation_keys: Vec::new(),
             preview_width: Rc::new(Cell::new(0.0)),
             page_rect: Rc::new(Cell::new(None)),
             sync_marker: None,
@@ -1756,6 +1889,7 @@ impl PaperWorkspace {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.engine_menu_open = !this.engine_menu_open;
                                 this.layout_menu_open = false;
+                                this.insert_menu = None;
                                 cx.stop_propagation();
                                 cx.notify();
                             }))
@@ -1921,71 +2055,41 @@ impl PaperWorkspace {
                     .child(ui::icon("external-link", 12., theme::colors().muted)),
             );
         }
-        bar = bar
-            .child(
-                div()
-                    .id("paper-layout")
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .bg(rgb(if self.layout_menu_open {
-                        theme::colors().active
-                    } else {
-                        theme::colors().panel
-                    }))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("布局选项", "Layout options")))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.layout_menu_open = !this.layout_menu_open;
-                        this.engine_menu_open = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .child(ui::icon("columns", 11., theme::colors().muted))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(9.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child(tr!("布局", "Layout")),
-                    )
-                    .child(ui::icon("chevron-down", 8., theme::colors().faint)),
-            )
-            .child(
-                div()
-                    .id("paper-language-toggle")
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border))
-                    .bg(rgb(theme::colors().panel))
-                    .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("切换中 / EN", "Toggle 中 / EN")))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = if crate::i18n::is_zh() {
-                            crate::i18n::Lang::En
-                        } else {
-                            crate::i18n::Lang::Zh
-                        };
-                        cx.emit(PaperEvent::SetLanguage(next));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(9.5))
-                            .text_color(rgb(theme::colors().text))
-                            .child("中/EN"),
-                    ),
-            );
+        bar = bar.child(
+            div()
+                .id("paper-layout")
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .bg(rgb(if self.layout_menu_open {
+                    theme::colors().active
+                } else {
+                    theme::colors().panel
+                }))
+                .cursor_pointer()
+                .tooltip(ui::tooltip(tr!("布局选项", "Layout options")))
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.layout_menu_open = !this.layout_menu_open;
+                    this.engine_menu_open = false;
+                    this.insert_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(ui::icon("columns", 11., theme::colors().muted))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(9.5))
+                        .text_color(rgb(theme::colors().text))
+                        .child(tr!("布局", "Layout")),
+                )
+                .child(ui::icon("chevron-down", 8., theme::colors().faint)),
+        );
         bar
     }
 
@@ -1994,6 +2098,7 @@ impl PaperWorkspace {
             return;
         }
         self.view_mode = mode;
+        self.insert_menu = None;
         if mode == PaperViewMode::Rich {
             self.rebuild_rich(cx);
         }
@@ -2327,6 +2432,7 @@ impl PaperWorkspace {
         self.editing_block = None;
         self.block_editor = None;
         self.block_editor_subscription = None;
+        self.insert_menu = None;
         cx.notify();
     }
 
@@ -2480,6 +2586,101 @@ impl PaperWorkspace {
             let text = format!("{prefix}{selected}{suffix}");
             editor.replace(text, window, cx);
         });
+        cx.notify();
+    }
+
+    fn latex_target_selection(&self, target: LatexInsertTarget, cx: &gpui::App) -> String {
+        match target {
+            LatexInsertTarget::Source => self.editor.read(cx).selected_value().to_string(),
+            LatexInsertTarget::Block => self
+                .block_editor
+                .as_ref()
+                .map(|editor| editor.read(cx).selected_value().to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn insert_latex(
+        &mut self,
+        target: LatexInsertTarget,
+        insert: LatexInsert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.latex_target_selection(target, cx);
+        let template = insert.template(&selected);
+        self.write_latex_template(target, template, window, cx);
+    }
+
+    fn insert_latex_symbol(
+        &mut self,
+        target: LatexInsertTarget,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A symbol button is useful even outside math mode, so wrap the
+        // command in inline math and leave the caret inside it.
+        let template = format!("${command}{SNIPPET_CARET}$");
+        self.write_latex_template(target, template, window, cx);
+    }
+
+    fn insert_latex_citation(
+        &mut self,
+        target: LatexInsertTarget,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let template = format!("\\cite{{{key}}}{SNIPPET_CARET}");
+        self.write_latex_template(target, template, window, cx);
+    }
+
+    fn write_latex_template(
+        &mut self,
+        target: LatexInsertTarget,
+        template: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_menu = None;
+        match target {
+            LatexInsertTarget::Source => {
+                let editor = self.editor.clone();
+                editor.update(cx, |editor, cx| {
+                    write_editor_snippet(editor, &template, window, cx);
+                });
+            }
+            LatexInsertTarget::Block => {
+                let Some(editor) = self.block_editor.clone() else {
+                    cx.notify();
+                    return;
+                };
+                editor.update(cx, |editor, cx| {
+                    write_textarea_snippet(editor, &template, window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_insert_menu(
+        &mut self,
+        kind: InsertMenuKind,
+        target: LatexInsertTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.insert_menu == Some(kind) {
+            self.insert_menu = None;
+        } else {
+            if kind == InsertMenuKind::Citations {
+                self.citation_keys = collect_citation_keys(&self.dir, &self.source);
+            }
+            self.insert_menu = Some(kind);
+            self.insert_target = target;
+        }
+        self.engine_menu_open = false;
+        self.layout_menu_open = false;
         cx.notify();
     }
 
@@ -2919,6 +3120,208 @@ impl PaperWorkspace {
             )
     }
 
+    /// The Overleaf-style insert row that sits directly above a LaTeX editing
+    /// surface. Each button writes at the caret; formatting buttons wrap the
+    /// selection instead of replacing it.
+    fn latex_insert_bar(&self, target: LatexInsertTarget, cx: &mut Context<Self>) -> Div {
+        let text = theme::colors().text;
+        let mut bar = div()
+            .h(px(30.))
+            .flex_shrink_0()
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .border_b_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .bg(rgb(theme::colors().panel));
+
+        let mut bold_font = theme::sans_font();
+        bold_font.weight = theme::semibold();
+        let mut italic_font = theme::sans_font();
+        italic_font.style = gpui::FontStyle::Italic;
+        italic_font.weight = theme::medium();
+
+        bar = bar
+            .child(
+                self.latex_insert_button(
+                    "bold",
+                    target,
+                    LatexInsert::Bold,
+                    tr!("加粗 (⌘/Ctrl+B)", "Bold (⌘/Ctrl+B)").to_string(),
+                    div()
+                        .font(bold_font)
+                        .text_size(theme::ui_text(13.))
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child("B")
+                        .into_any_element(),
+                    cx,
+                ),
+            )
+            .child(
+                self.latex_insert_button(
+                    "italic",
+                    target,
+                    LatexInsert::Italic,
+                    tr!("斜体 (⌘/Ctrl+I)", "Italic (⌘/Ctrl+I)").to_string(),
+                    div()
+                        .font(italic_font)
+                        .text_size(theme::ui_text(13.))
+                        .text_color(rgb(theme::colors().text_strong))
+                        .child("I")
+                        .into_any_element(),
+                    cx,
+                ),
+            )
+            .child(latex_toolbar_separator())
+            .child(
+                self.latex_insert_button(
+                    "math",
+                    target,
+                    LatexInsert::Math,
+                    tr!("行内公式 (⌘/Ctrl+M)", "Inline math (⌘/Ctrl+M)").to_string(),
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(theme::ui_text(13.5))
+                        .text_color(rgb(text))
+                        .child("∑")
+                        .into_any_element(),
+                    cx,
+                ),
+            )
+            .child(
+                self.latex_menu_button(
+                    "symbols",
+                    target,
+                    InsertMenuKind::Symbols,
+                    self.symbol_anchor.clone(),
+                    tr!("插入数学符号", "Insert math symbol").to_string(),
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(theme::ui_text(14.))
+                        .text_color(rgb(text))
+                        .child("Ω")
+                        .into_any_element(),
+                    cx,
+                ),
+            )
+            .child(latex_toolbar_separator())
+            .child(self.latex_insert_button(
+                "link",
+                target,
+                LatexInsert::Link,
+                LatexInsert::Link.label().to_string(),
+                ui::icon("link", 14., text).into_any_element(),
+                cx,
+            ))
+            .child(self.latex_insert_button(
+                "comment",
+                target,
+                LatexInsert::Comment,
+                LatexInsert::Comment.label().to_string(),
+                ui::icon("message-plus", 14., text).into_any_element(),
+                cx,
+            ))
+            .child(self.latex_insert_button(
+                "label",
+                target,
+                LatexInsert::Label,
+                LatexInsert::Label.label().to_string(),
+                ui::icon("tag", 14., text).into_any_element(),
+                cx,
+            ))
+            .child(latex_toolbar_separator())
+            .child(self.latex_menu_button(
+                "citation",
+                target,
+                InsertMenuKind::Citations,
+                self.citation_anchor.clone(),
+                tr!("插入引用", "Insert citation").to_string(),
+                ui::icon("book-open", 14., text).into_any_element(),
+                cx,
+            ))
+            .child(self.latex_insert_button(
+                "figure",
+                target,
+                LatexInsert::Figure,
+                LatexInsert::Figure.label().to_string(),
+                ui::icon("image-plus", 14., text).into_any_element(),
+                cx,
+            ))
+            .child(self.latex_insert_button(
+                "table",
+                target,
+                LatexInsert::Table,
+                LatexInsert::Table.label().to_string(),
+                ui::icon("table", 14., text).into_any_element(),
+                cx,
+            ));
+        bar
+    }
+
+    fn latex_insert_button(
+        &self,
+        id: &str,
+        target: LatexInsertTarget,
+        insert: LatexInsert,
+        tooltip: String,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(ElementId::Name(format!("paper-latex-{id}").into()))
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tooltip))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.insert_latex(target, insert, window, cx);
+            }))
+            .child(content)
+    }
+
+    fn latex_menu_button(
+        &self,
+        id: &str,
+        target: LatexInsertTarget,
+        kind: InsertMenuKind,
+        anchor: Rc<Cell<Option<(f32, f32, f32)>>>,
+        tooltip: String,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .on_children_prepainted(move |children: Vec<Bounds<Pixels>>, _, _| {
+                if let Some(bounds) = children.first() {
+                    anchor.set(Some((
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width),
+                    )));
+                }
+            })
+            .child(
+                div()
+                    .id(ElementId::Name(format!("paper-latex-{id}").into()))
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(tooltip))
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_insert_menu(kind, target, cx);
+                    }))
+                    .child(content),
+            )
+    }
+
     fn block_editor_card(&self, index: usize, block: &TexBlock, cx: &mut Context<Self>) -> Div {
         let label = match &block.kind {
             BlockKind::Section { .. } => tr!("编辑标题", "Edit heading"),
@@ -2986,6 +3389,7 @@ impl PaperWorkspace {
                 .child(div().flex_1())
                 .child(actions),
         );
+        card = card.child(self.latex_insert_bar(LatexInsertTarget::Block, cx));
         if let Some(editor) = &self.block_editor {
             card = card.child(
                 div()
@@ -3571,12 +3975,15 @@ impl PaperWorkspace {
                 .min_h(px(0.))
                 .mx(px(10.))
                 .mb(px(10.))
+                .flex()
+                .flex_col()
                 .rounded(px(theme::RADIUS_CONTROL))
                 .border_1()
                 .border_color(rgb(theme::colors().border_soft))
                 .bg(rgb(theme::colors().panel))
                 .overflow_hidden()
-                .child(editor)
+                .child(self.latex_insert_bar(LatexInsertTarget::Source, cx))
+                .child(div().flex_1().min_h(px(0.)).child(editor))
                 .into_any_element(),
             PaperViewMode::Rich => self.rich_body(cx).into_any_element(),
         };
@@ -5964,6 +6371,7 @@ impl PaperWorkspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.engine_menu_open = false;
                         this.layout_menu_open = false;
+                        this.insert_menu = None;
                         cx.stop_propagation();
                         cx.notify();
                     })),
@@ -6115,6 +6523,153 @@ impl PaperWorkspace {
                         item.child(ui::icon("check", 11., theme::colors().accent))
                     }),
             );
+        }
+        self.menu_overlay(panel, cx)
+    }
+
+    fn insert_menu_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let Some(kind) = self.insert_menu else {
+            return div();
+        };
+        let anchor = match kind {
+            InsertMenuKind::Symbols => self.symbol_anchor.get(),
+            InsertMenuKind::Citations => self.citation_anchor.get(),
+        };
+        let (left, top) = match (anchor, self.page_origin.get()) {
+            (Some((ax, ay, _)), Some((ox, oy))) => (ax - ox, ay - oy + 28.),
+            _ => (10., f32::from(theme::TAB_BAR_H) + 40.),
+        };
+        let width = match kind {
+            InsertMenuKind::Symbols => 204.,
+            InsertMenuKind::Citations => 262.,
+        };
+        let id = match kind {
+            InsertMenuKind::Symbols => "paper-symbol-menu",
+            InsertMenuKind::Citations => "paper-citation-menu",
+        };
+        let target = self.insert_target;
+        let mut panel = self
+            .menu_shell(id)
+            .left(px(left.max(8.)))
+            .top(px(top))
+            .w(px(width));
+
+        match kind {
+            InsertMenuKind::Symbols => {
+                panel = panel.child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .pb(px(5.))
+                        .child(ui::section_label(&tr!("数学符号", "SYMBOLS"))),
+                );
+                let mut grid = div().px(px(6.)).pb(px(6.)).flex().flex_wrap().gap(px(2.));
+                for (glyph, command) in LATEX_SYMBOLS {
+                    let command = *command;
+                    grid = grid.child(
+                        div()
+                            .id(ElementId::Name(format!("paper-symbol-{command}").into()))
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(format!("${command}$")))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_latex_symbol(target, command, window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(14.))
+                                    .text_color(rgb(theme::colors().text))
+                                    .child(*glyph),
+                            ),
+                    );
+                }
+                panel = panel.child(grid);
+            }
+            InsertMenuKind::Citations => {
+                panel = panel.child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .pb(px(5.))
+                        .child(ui::section_label(&tr!("引用文献", "CITATIONS"))),
+                );
+                if self.citation_keys.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .id("paper-citation-empty")
+                            .h(px(34.))
+                            .mx(px(4.))
+                            .mb(px(4.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_latex_citation(target, "", window, cx)
+                            }))
+                            .child(ui::icon("book-open", 12., theme::colors().muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(theme::ui_text(9.5))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!(
+                                        "没有找到引用键，插入 \\cite{}",
+                                        "No citation keys found — insert \\cite{}"
+                                    )),
+                            ),
+                    );
+                } else {
+                    let mut list = div()
+                        .id("paper-citation-list")
+                        .max_h(px(270.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .pb(px(4.));
+                    for (index, key) in self.citation_keys.iter().enumerate() {
+                        let key_value = key.clone();
+                        list = list.child(
+                            div()
+                                .id(ElementId::Name(format!("paper-citation-{index}").into()))
+                                .h(px(27.))
+                                .mx(px(4.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .rounded(px(theme::RADIUS_CONTROL))
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip(format!("\\cite{{{key}}}")))
+                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.insert_latex_citation(target, &key_value, window, cx)
+                                }))
+                                .child(ui::icon("book-open", 12., theme::colors().muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .font_family(theme::MONO)
+                                        .text_size(theme::ui_text(9.5))
+                                        .text_color(rgb(theme::colors().text))
+                                        .child(key.clone()),
+                                ),
+                        );
+                    }
+                    panel = panel.child(list);
+                }
+            }
         }
         self.menu_overlay(panel, cx)
     }
@@ -6555,6 +7110,11 @@ impl Render for PaperWorkspace {
                         this.cancel_block_edit(cx);
                         cx.stop_propagation();
                     }
+                    "escape" if this.insert_menu.is_some() => {
+                        this.insert_menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                     "escape" if this.engine_menu_open || this.layout_menu_open => {
                         this.engine_menu_open = false;
                         this.layout_menu_open = false;
@@ -6575,11 +7135,166 @@ impl Render for PaperWorkspace {
         if self.layout_menu_open {
             page = page.child(self.layout_menu_overlay(cx));
         }
+        if self.insert_menu.is_some() {
+            page = page.child(self.insert_menu_overlay(cx));
+        }
         if self.merge_session.is_some() {
             page = page.child(self.merge_overlay(cx));
         }
         page
     }
+}
+
+fn latex_toolbar_separator() -> Div {
+    div()
+        .w(px(1.))
+        .h(px(14.))
+        .mx(px(4.))
+        .bg(rgb(theme::colors().border_soft))
+}
+
+fn write_editor_snippet(
+    editor: &mut EditorState,
+    template: &str,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    let (text, caret) = prepare_snippet(&editor.value(), editor.selected_range().start, template);
+    let length = text.len();
+    editor.replace(text, window, cx);
+    let start = editor.cursor().saturating_sub(length);
+    let caret = start + caret;
+    editor.set_selected_range(caret..caret, cx);
+    editor.focus(window, cx);
+}
+
+fn write_textarea_snippet(
+    editor: &mut TextareaState,
+    template: &str,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let (text, caret) = prepare_snippet(&editor.value(), editor.selected_range().start, template);
+    let length = text.len();
+    editor.replace(text, window, cx);
+    let start = editor.cursor().saturating_sub(length);
+    let caret = start + caret;
+    editor.set_selected_range(caret..caret, cx);
+    editor.focus(window, cx);
+}
+
+/// Indent every continuation line like the line the snippet is inserted into,
+/// then resolve the caret marker. The marker travels with the text, so adding
+/// indentation before it cannot leave the caret at the wrong byte.
+fn prepare_snippet(text: &str, selection_start: usize, template: &str) -> (String, usize) {
+    let indent = line_indent_at(text, selection_start);
+    let snippet = indent_snippet(template, &indent);
+    let caret = snippet.find(SNIPPET_CARET).unwrap_or(snippet.len());
+    (snippet.replace(SNIPPET_CARET, ""), caret)
+}
+
+fn line_indent_at(text: &str, offset: usize) -> String {
+    let offset = clamp_boundary(text, offset);
+    let line_start = text[..offset]
+        .rfind('\n')
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    let line_end = text[offset..]
+        .find('\n')
+        .map(|position| offset + position)
+        .unwrap_or(text.len());
+    text[line_start..line_end]
+        .chars()
+        .take_while(|character| matches!(character, ' ' | '\t'))
+        .collect()
+}
+
+fn indent_snippet(template: &str, indent: &str) -> String {
+    if indent.is_empty() {
+        return template.to_string();
+    }
+    let mut output = String::with_capacity(template.len() + indent.len() * 4);
+    for (index, line) in template.split('\n').enumerate() {
+        if index > 0 {
+            output.push('\n');
+            if line.is_empty() {
+                continue;
+            }
+            output.push_str(indent);
+        }
+        output.push_str(line);
+    }
+    output
+}
+
+fn collect_citation_keys(dir: &Path, source: &str) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    keys.extend(extract_bibitem_keys(source));
+
+    let mut pending = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((folder, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth >= 2 {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if name.starts_with('.') || matches!(name, "target" | "build" | "node_modules") {
+                    continue;
+                }
+                pending.push((path, depth + 1));
+            } else if path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("bib"))
+                && entry
+                    .metadata()
+                    .map(|metadata| metadata.len() <= 2 * 1024 * 1024)
+                    .unwrap_or(false)
+                && let Ok(text) = fs::read_to_string(&path)
+            {
+                keys.extend(extract_bib_keys(&text));
+            }
+        }
+    }
+    keys.into_iter().take(200).collect()
+}
+
+fn extract_bib_keys(text: &str) -> Vec<String> {
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)@\s*([A-Za-z]+)\s*[\{\(]\s*([^,\s\}]+)").expect("valid BibTeX entry")
+    });
+    ENTRY
+        .captures_iter(text)
+        .filter_map(|captures| {
+            let kind = captures.get(1)?.as_str().to_ascii_lowercase();
+            if matches!(kind.as_str(), "comment" | "string" | "preamble") {
+                return None;
+            }
+            let key = captures.get(2)?.as_str().trim();
+            (!key.is_empty()).then(|| key.to_string())
+        })
+        .collect()
+}
+
+fn extract_bibitem_keys(text: &str) -> Vec<String> {
+    static BIBITEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}").expect("valid bibitem pattern")
+    });
+    BIBITEM
+        .captures_iter(text)
+        .filter_map(|captures| {
+            let key = captures.get(1)?.as_str().trim();
+            (!key.is_empty()).then(|| key.to_string())
+        })
+        .collect()
 }
 
 fn clamp_boundary(text: &str, mut index: usize) -> usize {
@@ -6810,6 +7525,109 @@ fn prune_preview_versions(root: &Path, keep: &str) {
     for entry in entries.flatten() {
         if entry.file_name().to_string_lossy() != keep {
             let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod latex_insert_tests {
+    use super::*;
+
+    #[test]
+    fn templates_keep_the_selection_and_place_the_caret() {
+        let bold = LatexInsert::Bold.template("word");
+        assert_eq!(bold, format!("\\textbf{{word{SNIPPET_CARET}}}"));
+        let math = LatexInsert::Math.template("x");
+        assert_eq!(math, format!("$x{SNIPPET_CARET}$"));
+        let link = LatexInsert::Link.template("text");
+        assert_eq!(link, format!("\\href{{{SNIPPET_CARET}}}{{text}}"));
+        let cite = LatexInsert::Citation.template("lee2024");
+        assert_eq!(cite, format!("\\cite{{lee2024}}{SNIPPET_CARET}"));
+        let comment = LatexInsert::Comment.template("a\nb");
+        assert_eq!(comment, format!("% a\n% b\n{SNIPPET_CARET}"));
+    }
+
+    #[test]
+    fn block_templates_are_complete_latex() {
+        let figure = LatexInsert::Figure.template("");
+        assert!(figure.contains("\\begin{figure}"));
+        assert!(figure.contains("\\includegraphics[width=0.8\\linewidth]{"));
+        assert!(figure.contains("\\end{figure}"));
+        let table = LatexInsert::Table.template("");
+        assert!(table.contains("\\begin{tabular}{lcr}"));
+        assert!(table.contains("Header 1 & Header 2 & Header 3 \\\\"));
+        assert!(table.contains("\\end{table}"));
+        for template in [figure, table] {
+            assert!(template.starts_with("\\begin{"));
+            assert!(!template.starts_with(' '));
+        }
+    }
+
+    #[test]
+    fn snippets_indent_continuation_lines_and_drop_the_marker() {
+        let template = "a\nb\n\nc";
+        let (text, caret) = prepare_snippet("  x", 3, &format!("{template}{SNIPPET_CARET}"));
+        assert_eq!(text, "a\n  b\n\n  c");
+        assert_eq!(caret, "a\n  b\n\n  c".len());
+
+        let (text, caret) = prepare_snippet("x", 1, &format!("\\cite{{{SNIPPET_CARET}}}"));
+        assert_eq!(text, "\\cite{}");
+        assert_eq!(caret, "\\cite{".len());
+        assert!(!text.contains(SNIPPET_CARET));
+    }
+
+    #[test]
+    fn indentation_follows_the_line_the_caret_is_on() {
+        // The whole line's leading indent counts, wherever the caret sits on it.
+        assert_eq!(line_indent_at("  a\n    b", 8), "    ");
+        assert_eq!(line_indent_at("  a\n    b", 7), "    ");
+        assert_eq!(line_indent_at("\tfoo", 2), "\t");
+        assert_eq!(line_indent_at("abc", 1), "");
+        // A caret past a non-space character keeps the line's leading indent.
+        assert_eq!(line_indent_at("    return x", 11), "    ");
+    }
+
+    #[test]
+    fn citation_keys_come_from_bib_files_and_bibitems() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("refs.bib"),
+            "@article{lee2024,\n  title = {Dense}}\n@Comment{ignored}\n@string{x = \"y\"}\n@book{doe99, title={T}}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(
+            dir.path().join("sub").join("more.bib"),
+            "@inproceedings{smith25, title={S}}",
+        )
+        .unwrap();
+        fs::write(dir.path().join("notes.txt"), "@article{notabib, title={N}}").unwrap();
+
+        let source = "\\bibitem{hand} Hand.\n\\bibitem[opt]{hand2} Hand 2.\n";
+        let keys = collect_citation_keys(dir.path(), source);
+        assert_eq!(keys, vec!["doe99", "hand", "hand2", "lee2024", "smith25"]);
+    }
+
+    #[test]
+    fn bib_extraction_skips_non_entries_and_braces() {
+        assert_eq!(
+            extract_bib_keys("@misc{a-key_1, x={1}}\n@preamble{\"x\"}\n@comment{no}\n"),
+            vec!["a-key_1"]
+        );
+        assert!(extract_bib_keys("plain text with {braces}").is_empty());
+        assert_eq!(
+            extract_bibitem_keys("\\bibitem{} empty\n\\bibitem{ok}"),
+            vec!["ok"]
+        );
+    }
+
+    #[test]
+    fn symbol_palette_commands_are_valid_math() {
+        assert!(LATEX_SYMBOLS.len() >= 24);
+        for (glyph, command) in LATEX_SYMBOLS {
+            assert!(!glyph.is_empty());
+            assert!(command.starts_with('\\'), "{command}");
+            assert!(!command.contains('{'));
         }
     }
 }
