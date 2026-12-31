@@ -1996,6 +1996,11 @@ impl PdfWorkspace {
                 this.enqueue_scroll_window(cx);
                 cx.notify();
             }))
+            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _, cx| {
+                let factor = (1.0 + event.delta).clamp(0.8, 1.25);
+                this.set_zoom(this.zoom * factor, cx);
+                cx.stop_propagation();
+            }))
             .bg(rgb(theme::colors().panel_alt))
             .py(px(20.));
         if self.mode == ReadMode::Page {

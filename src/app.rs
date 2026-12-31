@@ -72,7 +72,7 @@ use crate::{
         trash,
     },
     i18n::{self, item_type_label, tr},
-    net, online_sources, pdf, pdf_full_translate, pdf_translate, theme,
+    net, online_sources, papers, pdf, pdf_full_translate, pdf_translate, theme,
     ui::{
         self,
         agent_config_page::AgentConfigPage,
@@ -86,6 +86,7 @@ use crate::{
         library_stats::{LibraryStatsEvent, LibraryStatsPage},
         note_workspace::{NoteEvent, NoteWorkspace},
         office_page::OfficePage,
+        paper_workspace::{PaperEvent, PaperWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
         text_input::TextInput,
@@ -686,6 +687,12 @@ enum PageKind {
     },
     Image(PathBuf),
     Office(PathBuf),
+    /// A LaTeX paper from the `papers/` folder, opened in the paper workspace
+    /// with the source editor and PDF preview.
+    Paper {
+        path: PathBuf,
+        title: String,
+    },
 }
 
 /// An embedded website shown in a workspace tab.
@@ -1522,6 +1529,10 @@ enum TabContent {
     Office {
         entity: Entity<OfficePage>,
     },
+    Paper {
+        entity: Entity<PaperWorkspace>,
+        _subscription: gpui::Subscription,
+    },
 }
 
 struct Tab {
@@ -1697,6 +1708,37 @@ struct TreeMenu {
     is_dir: bool,
     item_id: Option<i64>,
     item_key: Option<String>,
+}
+
+/// Which tree the sidebar shows. Papers live in their own folder, so the
+/// sidebar switches between the literature library and that folder instead of
+/// mixing two different file models in one tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarScope {
+    Literature,
+    Papers,
+}
+
+struct PaperMenu {
+    position: gpui::Point<gpui::Pixels>,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+struct PaperRename {
+    path: PathBuf,
+    input: Entity<TextInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaperAction {
+    Open,
+    NewPaper,
+    NewFolder,
+    NewTex,
+    Rename,
+    Delete,
+    Reveal,
 }
 
 struct TabMenu {
@@ -2061,6 +2103,20 @@ struct OpenLiterature {
     tree_rows: Vec<TreeRow>,
     tree_dirty: bool,
     tree_scroll: UniformListScrollHandle,
+    /// Sidebar scope and the papers tree state. Papers are plain files under
+    /// `papers/`, not library entries, so they get their own row cache.
+    sidebar_scope: SidebarScope,
+    papers_root: PathBuf,
+    papers_rows: Vec<papers::PaperRow>,
+    papers_dirty: bool,
+    expanded_paper_dirs: HashSet<PathBuf>,
+    paper_selected_dir: PathBuf,
+    paper_new_open: bool,
+    paper_new_input: Entity<TextInput>,
+    paper_new_parent: PathBuf,
+    paper_new_error: Option<String>,
+    paper_rename: Option<PaperRename>,
+    paper_menu: Option<PaperMenu>,
     new_item_open: bool,
     new_item_input: Entity<TextInput>,
     new_item_error: Option<String>,
@@ -2120,6 +2176,10 @@ struct OpenLiterature {
     /// Item whose split reading page a PDF or note toolbar asked to open. The
     /// event handler has no window, so the render pass opens the page.
     pending_reading_mode: Option<i64>,
+    /// Inverse-search hit in another file of a paper project. The render pass
+    /// opens (or focuses) that file's tab and moves the caret.
+    pending_paper_open: Option<(PathBuf, usize)>,
+    pending_paper_language: Option<i18n::Lang>,
     /// Last tab drawn by the render pass. Re-entering a reading tab refreshes
     /// its Markdown pane from disk.
     rendered_active_tab: Option<u64>,
@@ -2492,6 +2552,11 @@ impl OpenLiterature {
             TextInput::with_content(tr!("arXiv ID、DOI 或链接", "arXiv ID, DOI or URL"), "", cx)
         });
         let new_item_input = cx.new(|cx| TextInput::new(tr!("条目标题", "Entry title"), cx));
+        let papers_root = papers::papers_root(&library_root);
+        if !onboarding {
+            let _ = papers::ensure_root(&papers_root);
+        }
+        let paper_new_input = cx.new(|cx| TextInput::new(tr!("论文名称", "Paper name"), cx));
         let settings_path_input = cx.new(|cx| {
             TextInput::with_content(
                 tr!("书库文件夹路径", "Library folder path"),
@@ -2883,6 +2948,18 @@ impl OpenLiterature {
             tree_rows: Vec::new(),
             tree_dirty: true,
             tree_scroll: UniformListScrollHandle::new(),
+            sidebar_scope: SidebarScope::Literature,
+            papers_root: papers_root.clone(),
+            papers_rows: Vec::new(),
+            papers_dirty: true,
+            expanded_paper_dirs: HashSet::new(),
+            paper_selected_dir: papers_root,
+            paper_new_open: false,
+            paper_new_input,
+            paper_new_parent: PathBuf::new(),
+            paper_new_error: None,
+            paper_rename: None,
+            paper_menu: None,
             new_item_open: false,
             new_item_input,
             new_item_error: None,
@@ -2936,6 +3013,8 @@ impl OpenLiterature {
             default_template,
             pending_graph_note: None,
             pending_reading_mode: None,
+            pending_paper_open: None,
+            pending_paper_language: None,
             rendered_active_tab: Some(1),
             columns: load_columns(),
             table_scroll: ScrollHandle::new(),
@@ -3314,6 +3393,10 @@ impl OpenLiterature {
             },
             TabContent::Office { entity } => TabContent::Office {
                 entity: entity.clone(),
+            },
+            TabContent::Paper { entity, .. } => TabContent::Paper {
+                entity: entity.clone(),
+                _subscription: cx.observe(entity, |_, _, _| {}),
             },
         })
     }
@@ -5393,6 +5476,9 @@ impl OpenLiterature {
             Some(TabContent::Note { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
+            Some(TabContent::Paper { entity, .. }) => {
+                entity.update(cx, |workspace, cx| workspace.save(cx));
+            }
             Some(TabContent::Reading { entity, .. }) => {
                 let note = entity.read(cx).note().clone();
                 note.update(cx, |note, cx| note.save(cx));
@@ -5484,6 +5570,99 @@ impl OpenLiterature {
             }
             self.close_tab_inner(id, cx);
         }
+    }
+
+    /// Switch the sidebar to the papers tree and reveal the file's folder.
+    fn reveal_paper_in_sidebar(&mut self, tex_path: &Path) {
+        self.sidebar_scope = SidebarScope::Papers;
+        let _ = papers::ensure_root(&self.papers_root);
+        let Some(parent) = tex_path.parent() else {
+            return;
+        };
+        self.paper_selected_dir = parent.to_path_buf();
+        let mut ancestor = parent.to_path_buf();
+        while ancestor.starts_with(&self.papers_root) && ancestor != self.papers_root {
+            self.expanded_paper_dirs.insert(ancestor.clone());
+            let Some(next) = ancestor.parent().map(Path::to_path_buf) else {
+                break;
+            };
+            ancestor = next;
+        }
+        self.papers_dirty = true;
+    }
+
+    /// Open a `.tex` file from the papers folder in its workspace tab.
+    fn open_paper_tab(&mut self, tex_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_paper_in_sidebar(&tex_path);
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, PageKind::Paper { path, .. } if path == &tex_path))
+        {
+            let id = tab.id;
+            self.activate_tab(id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let workspace = cx.new(|cx| PaperWorkspace::new(tex_path.clone(), window, cx));
+        let title = workspace.read(cx).title().to_string();
+        let subscription = {
+            let tex_path = tex_path.clone();
+            cx.subscribe(
+                &workspace,
+                move |this, _workspace, event: &PaperEvent, cx| match event {
+                    PaperEvent::Title(title) => {
+                        if let Some(tab) = this.tabs.iter_mut().find(|tab| {
+                            matches!(&tab.kind, PageKind::Paper { path, .. } if path == &tex_path)
+                        }) {
+                            tab.kind = PageKind::Paper {
+                                path: tex_path.clone(),
+                                title: title.clone(),
+                            };
+                        }
+                        cx.notify();
+                    }
+                    PaperEvent::Error(error) => this.set_status(error.clone(), cx),
+                    PaperEvent::SetLanguage(language) => {
+                        this.pending_paper_language = Some(*language);
+                        cx.notify();
+                    }
+                    PaperEvent::AskAi {
+                        text,
+                        page,
+                        title,
+                        path,
+                    } => this.ask_ai_about_pdf_selection(
+                        text.clone(),
+                        *page,
+                        title.clone(),
+                        path.clone(),
+                        cx,
+                    ),
+                    PaperEvent::OpenSource { path, line } => {
+                        this.pending_paper_open = Some((path.clone(), *line));
+                        cx.notify();
+                    }
+                },
+            )
+        };
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Paper {
+                path: tex_path,
+                title,
+            },
+            content: Some(TabContent::Paper {
+                entity: workspace,
+                _subscription: subscription,
+            }),
+        });
+        self.activate_tab(id);
+        self.search_menu_open = false;
+        cx.notify();
     }
 
     /// Apply a note saved by either the note tab or the reading page's Markdown
@@ -5619,6 +5798,7 @@ impl OpenLiterature {
                 .find(|item| item.id == *item_id)
                 .map(|item| format!("{} · {}", tr!("阅读模式", "Reading"), item.title))
                 .unwrap_or_else(|| tr!("阅读模式", "Reading").to_string()),
+            PageKind::Paper { title, .. } => title.clone(),
         }
     }
 
@@ -5672,6 +5852,7 @@ impl OpenLiterature {
             },
             PageKind::Pdf { .. } => "file-text",
             PageKind::Reading { .. } => "columns",
+            PageKind::Paper { .. } => "code",
         }
     }
 
@@ -6669,6 +6850,7 @@ impl OpenLiterature {
                 self.notice = None;
                 self.library = library;
                 self.library_root = root;
+                self.attach_papers_root();
                 ensure_default_templates(&self.library_root);
                 let root_text = self.library_root.display().to_string();
                 self.settings_path_input
@@ -10145,6 +10327,7 @@ impl OpenLiterature {
         }
         self.library_root = path.clone();
         self.library = loaded.library;
+        self.attach_papers_root();
         self.trash_entries.clear();
         self.trash_error = None;
         self.trash_pending_delete = None;
@@ -10867,6 +11050,19 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
+        if self.paper_menu.is_some() {
+            self.paper_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.paper_new_open {
+            self.close_new_paper(window, cx);
+            return;
+        }
+        if self.paper_rename.is_some() {
+            self.cancel_paper_rename(cx);
+            return;
+        }
         if self.inline_edit.is_some() {
             self.cancel_inline_edit(cx);
             return;
@@ -11364,6 +11560,9 @@ impl OpenLiterature {
 
 impl Render for OpenLiterature {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(language) = self.pending_paper_language.take() {
+            self.set_language(language, window, cx);
+        }
         if self.pending_open_settings {
             self.pending_open_settings = false;
             self.open_settings(window, cx);
@@ -11379,6 +11578,21 @@ impl Render for OpenLiterature {
         }
         if let Some(item_id) = self.pending_reading_mode.take() {
             self.open_reading_mode(item_id, window, cx);
+        }
+        if let Some((path, line)) = self.pending_paper_open.take() {
+            self.open_paper_tab(path, window, cx);
+            let entity = self.active_tab.and_then(|id| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .and_then(|tab| match &tab.content {
+                        Some(TabContent::Paper { entity, .. }) => Some(entity.clone()),
+                        _ => None,
+                    })
+            });
+            if let Some(entity) = entity {
+                entity.update(cx, |workspace, cx| workspace.jump_to_line(line, window, cx));
+            }
         }
         if self.rendered_active_tab != self.active_tab {
             self.rendered_active_tab = self.active_tab;
@@ -11506,18 +11720,26 @@ impl Render for OpenLiterature {
             .child(self.render_top_bar(window, cx))
             .child(body);
 
-        // A drag that ends outside the workspace still has to clear its ghost,
-        // so the whole window releases tab and divider drags as a fallback.
-        root = root.on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                let dropped_tab = this.tab_drag.take().is_some();
-                let dropped_split = this.split_drag.take().is_some();
-                if dropped_tab || dropped_split {
+        // Track drags at the window level so a divider keeps following the
+        // pointer across the sidebar and top bar, and so a release that lands
+        // outside the pane still ends the drag.
+        root = root
+            .on_mouse_move(cx.listener(Self::work_mouse_move))
+            .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.split_drag.take().is_some() {
                     cx.notify();
                 }
-            }),
-        );
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    let dropped_tab = this.tab_drag.take().is_some();
+                    let dropped_split = this.split_drag.take().is_some();
+                    if dropped_tab || dropped_split {
+                        cx.notify();
+                    }
+                }),
+            );
         #[cfg(target_os = "macos")]
         {
             root = root
@@ -11551,6 +11773,12 @@ impl Render for OpenLiterature {
         }
         if self.tree_menu.is_some() {
             root = root.child(self.render_tree_menu(cx));
+        }
+        if self.paper_menu.is_some() {
+            root = root.child(self.render_paper_menu(cx));
+        }
+        if self.paper_new_open {
+            root = root.child(self.render_new_paper_dialog(cx));
         }
         if self.get_translation_menu.is_some() {
             root = root.child(self.render_get_translation_menu(window, cx));
@@ -13465,6 +13693,12 @@ impl OpenLiterature {
             .size_full()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.column_resize = None;
+                    this.persist_columns();
+                    cx.notify();
+                    return;
+                }
                 if let Some(column) = this.columns.get_mut(index) {
                     let delta = f32::from(event.position.x) - start_x;
                     column.width = (start_width + delta).clamp(44.0, 720.0);
@@ -13528,6 +13762,11 @@ impl OpenLiterature {
             .occlude()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.panel_resize = None;
+                    cx.notify();
+                    return;
+                }
                 let delta = f32::from(event.position.x) - start_x;
                 let ResizePanel::Sidebar = panel;
                 this.sidebar_width = (start_width + delta).clamp(170.0, 480.0);
@@ -13546,6 +13785,10 @@ impl OpenLiterature {
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         if self.tree_dirty {
             self.rebuild_tree_rows();
+        }
+        let scope = self.render_sidebar_scope_switch(cx);
+        if self.sidebar_scope == SidebarScope::Papers {
+            return self.render_papers_sidebar(scope, cx);
         }
 
         let mut header = div()
@@ -13703,9 +13946,1070 @@ impl OpenLiterature {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .child(scope)
             .child(header)
             .child(tree)
             .child(footer)
+    }
+
+    /// The 文献 / 论文 switch at the very top of the sidebar. It sits above
+    /// both trees so switching scope never moves the control itself.
+    fn render_sidebar_scope_switch(&self, cx: &mut Context<Self>) -> Div {
+        let active = self.sidebar_scope;
+        let mut switch = div()
+            .h(px(38.))
+            .flex_shrink_0()
+            .px(px(8.))
+            .flex()
+            .items_center();
+        let mut inner = div()
+            .h(px(27.))
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(theme::colors().panel_alt));
+        for (scope, icon, label) in [
+            (
+                SidebarScope::Literature,
+                "library",
+                tr!("文献", "Literature"),
+            ),
+            (SidebarScope::Papers, "code", tr!("论文", "Papers")),
+        ] {
+            let selected = active == scope;
+            inner = inner.child(
+                div()
+                    .id(match scope {
+                        SidebarScope::Literature => "sidebar-scope-literature",
+                        SidebarScope::Papers => "sidebar-scope-papers",
+                    })
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(selected, |button| {
+                        button.bg(rgb(theme::colors().elevated)).shadow_sm()
+                    })
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.sidebar_scope != scope {
+                            this.sidebar_scope = scope;
+                            if scope == SidebarScope::Papers {
+                                let _ = papers::ensure_root(&this.papers_root);
+                            }
+                            this.papers_dirty = true;
+                            cx.notify();
+                        }
+                    }))
+                    .child(ui::icon(
+                        icon,
+                        11.,
+                        if selected {
+                            theme::colors().accent
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.))
+                            .font_weight(theme::medium())
+                            .text_color(rgb(if selected {
+                                theme::colors().text_strong
+                            } else {
+                                theme::colors().muted
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+        switch = switch.child(inner);
+        switch
+    }
+
+    // ---- Papers sidebar ---------------------------------------------------
+    //
+    // The 论文 scope is a plain file tree over `<library>/papers`. It shares
+    // the row styling of the literature tree but keeps its own state: a
+    // folder of papers is not a library entry and never enters the database.
+
+    fn render_papers_sidebar(&mut self, scope: Div, cx: &mut Context<Self>) -> Div {
+        if self.papers_dirty {
+            self.papers_rows = papers::visible_rows(&self.papers_root, &self.expanded_paper_dirs);
+            self.papers_dirty = false;
+        }
+
+        let mut header = div()
+            .h(theme::TAB_BAR_H)
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(&tr!("论文库", "PAPERS"))),
+            );
+        let mut actions = div().flex().items_center().gap_1();
+        actions = actions
+            .child(
+                self.icon_button("papers-new", "plus", false, cx, |this, _, window, cx| {
+                    this.start_new_paper(window, cx)
+                }),
+            )
+            .child(self.icon_button(
+                "papers-new-folder",
+                "folder-plus",
+                false,
+                cx,
+                |this, _, _, cx| this.create_paper_folder(cx),
+            ))
+            .child(self.icon_button_with_tooltip(
+                "papers-refresh",
+                "refresh",
+                tr!("刷新论文目录", "Refresh papers"),
+                false,
+                cx,
+                |this, _, _, cx| {
+                    this.papers_dirty = true;
+                    cx.notify();
+                },
+            ))
+            .child(self.icon_button_with_tooltip(
+                "papers-reveal",
+                "external-link",
+                tr!("在资源管理器中显示论文目录", "Show the papers folder"),
+                false,
+                cx,
+                |this, _, _, cx| {
+                    let root = this.papers_root.clone();
+                    cx.open_with_system(&root);
+                },
+            ));
+        header = header.child(actions);
+
+        let mut tree = div()
+            .id("papers-tree-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .p(px(6.))
+            .gap(px(1.))
+            .overflow_y_scroll();
+
+        if self.papers_rows.is_empty() {
+            tree = tree.child(self.render_papers_empty_state(cx));
+        } else {
+            for row in self.papers_rows.clone() {
+                tree = tree.child(self.render_paper_row(&row, cx));
+            }
+        }
+
+        let footer = div()
+            .flex_shrink_0()
+            .pt(px(6.))
+            .pb(px(6.))
+            .border_t_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .child(
+                div()
+                    .mx(px(6.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(12.))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().faint))
+                    .child(
+                        self.papers_root
+                            .strip_prefix(&self.library_root)
+                            .map(|path| format!("{}/", path.display()))
+                            .unwrap_or_else(|_| self.papers_root.display().to_string()),
+                    ),
+            );
+
+        div()
+            .w(px(self.sidebar_width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(scope)
+            .child(header)
+            .child(tree)
+            .child(footer)
+    }
+
+    /// Point the papers tree at the current library. Called whenever the
+    /// library root changes (first-run setup or settings).
+    fn attach_papers_root(&mut self) {
+        self.papers_root = papers::papers_root(&self.library_root);
+        let _ = papers::ensure_root(&self.papers_root);
+        self.expanded_paper_dirs.clear();
+        self.paper_selected_dir = self.papers_root.clone();
+        self.papers_rows.clear();
+        self.papers_dirty = true;
+        self.paper_menu = None;
+        self.paper_rename = None;
+        self.paper_new_open = false;
+    }
+
+    fn render_papers_empty_state(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .w_full()
+            .mt(px(10.))
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .border_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .bg(rgb(theme::colors().panel))
+            .child(ui::icon("code", 18., theme::colors().faint))
+            .child(
+                div()
+                    .text_size(theme::ui_text(10.))
+                    .text_color(rgb(theme::colors().text))
+                    .child(tr!("还没有论文", "No papers yet")),
+            )
+            .child(
+                div()
+                    .text_size(theme::ui_text(9.))
+                    .line_height(theme::ui_text(13.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!(
+                        "论文保存在书库的 papers 目录，新建后即可编辑 LaTeX 并预览 PDF。",
+                        "Papers live in the library's papers folder. Create one to edit LaTeX and preview its PDF."
+                    )),
+            )
+            .child(
+                div()
+                    .id("papers-empty-new")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| this.start_new_paper(window, cx)))
+                    .child(ui::icon("plus", 10., 0xffffff))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(0xffffff))
+                            .child(tr!("新建论文", "New paper")),
+                    ),
+            )
+    }
+
+    fn paper_tab_active(&self, path: &Path) -> bool {
+        self.active_tab.is_some_and(|id| {
+            self.tabs.iter().any(|tab| {
+                tab.id == id
+                    && matches!(&tab.kind, PageKind::Paper { path: open, .. } if open == path)
+            })
+        })
+    }
+
+    fn render_paper_row(&self, row: &papers::PaperRow, cx: &mut Context<Self>) -> AnyElement {
+        if self
+            .paper_rename
+            .as_ref()
+            .is_some_and(|rename| rename.path == row.path)
+        {
+            return self.render_paper_inline_row(row.depth, cx);
+        }
+        let is_dir = row.is_dir;
+        let expanded = is_dir && self.expanded_paper_dirs.contains(&row.path);
+        let is_tex = row
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("tex"));
+        let is_pdf = row
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+        let active = self.paper_tab_active(&row.path);
+        let selected = self.paper_selected_dir == row.path;
+        let icon_name = if is_dir {
+            if expanded { "folder-open" } else { "folder" }
+        } else if is_tex {
+            "code"
+        } else if is_pdf {
+            "file-text"
+        } else {
+            "file"
+        };
+
+        let click_path = row.path.clone();
+        let menu_path = row.path.clone();
+        let row_id = format!("paper-row-{}", row.path.display());
+        let mut row_element = div()
+            .id(ElementId::Name(row_id.into()))
+            .h(px(25.))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6. + row.depth as f32 * 12.))
+            .pr(px(6.))
+            .rounded_sm()
+            .bg(if active {
+                rgb(theme::colors().selection)
+            } else if selected && is_dir {
+                rgb(theme::colors().active)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .cursor_pointer()
+            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.paper_menu = Some(PaperMenu {
+                    position: event.position(),
+                    path: menu_path.clone(),
+                    is_dir,
+                });
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.paper_menu = None;
+                this.paper_row_click(click_path.clone(), is_dir, window, cx);
+            }));
+
+        row_element = row_element.child(if is_dir {
+            ui::icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                9.,
+                theme::colors().faint,
+            )
+            .into_any_element()
+        } else {
+            div().w(px(9.)).into_any_element()
+        });
+        row_element = row_element
+            .child(ui::icon(
+                icon_name,
+                12.,
+                if active {
+                    theme::colors().accent
+                } else if is_dir {
+                    theme::colors().faint
+                } else if is_tex {
+                    theme::colors().muted
+                } else {
+                    theme::colors().muted
+                },
+            ))
+            .child(
+                div()
+                    .max_w(px(
+                        (self.sidebar_width - 57. - row.depth as f32 * 12.).max(60.)
+                    ))
+                    .truncate()
+                    .text_size(theme::ui_text(11.))
+                    .text_color(rgb(if active {
+                        theme::colors().text_strong
+                    } else {
+                        theme::colors().text
+                    }))
+                    .child(row.name.clone()),
+            );
+        row_element.into_any_element()
+    }
+
+    fn render_paper_inline_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(rename) = &self.paper_rename else {
+            return div().into_any_element();
+        };
+        let input = rename.input.clone();
+        div()
+            .id("paper-inline-row")
+            .h(px(25.))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6. + depth as f32 * 12.))
+            .pr(px(6.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.commit_paper_rename(cx);
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.commit_paper_rename(cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_paper_rename(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(ui::icon("pencil", 11., theme::colors().accent))
+            .child(
+                div()
+                    .h(px(21.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .child(input),
+            )
+            .into_any_element()
+    }
+
+    fn paper_row_click(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_dir {
+            self.paper_selected_dir = path.clone();
+            if !self.expanded_paper_dirs.remove(&path) {
+                self.expanded_paper_dirs.insert(path);
+            }
+            self.papers_dirty = true;
+            cx.notify();
+            return;
+        }
+        self.paper_selected_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.papers_root.clone());
+        self.open_papers_file(path, window, cx);
+    }
+
+    /// Route a papers-tree file to the right in-app viewer. `.tex` opens the
+    /// paper workspace; everything else uses the standalone file viewers.
+    fn open_papers_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "tex" => self.open_paper_tab(path, window, cx),
+            "pdf" => self.open_standalone_pdf(path, window, cx),
+            "md" | "markdown" => self.open_template(path, window, cx),
+            _ if is_image_path(&path) => self.open_image(path, cx),
+            _ if is_office_path(&path) => self.open_office_view(path, cx),
+            _ => cx.open_with_system(&path),
+        }
+    }
+
+    fn start_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_menu = None;
+        let parent = if self.paper_selected_dir.is_dir() {
+            self.paper_selected_dir.clone()
+        } else {
+            self.papers_root.clone()
+        };
+        self.paper_new_parent = parent;
+        self.paper_new_open = true;
+        self.paper_new_error = None;
+        self.paper_new_input
+            .update(cx, |input, cx| input.replace_content("", cx));
+        cx.notify();
+        let _ = window;
+    }
+
+    fn close_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_new_open = false;
+        self.paper_new_error = None;
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn confirm_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.paper_new_input.read(cx).content().trim().to_string();
+        if name.is_empty() {
+            self.paper_new_error = Some(tr!("请输入论文名称。", "Enter a paper name.").to_string());
+            cx.notify();
+            return;
+        }
+        let parent = self.paper_new_parent.clone();
+        if let Err(error) = papers::ensure_root(&self.papers_root) {
+            self.paper_new_error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        match papers::create_paper(&parent, &name) {
+            Ok((folder, tex)) => {
+                self.paper_new_open = false;
+                self.paper_new_error = None;
+                self.expanded_paper_dirs.insert(parent);
+                self.expanded_paper_dirs.insert(folder.clone());
+                self.paper_selected_dir = folder;
+                self.papers_dirty = true;
+                self.open_paper_tab(tex, window, cx);
+                self.set_status(
+                    tr!(
+                        format!("已创建论文「{name}」"),
+                        format!("Created paper “{name}”")
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.paper_new_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn create_paper_folder(&mut self, cx: &mut Context<Self>) {
+        self.paper_menu = None;
+        let parent = if self.paper_selected_dir.is_dir() {
+            self.paper_selected_dir.clone()
+        } else {
+            self.papers_root.clone()
+        };
+        match papers::create_folder(&parent, tr!("新建文件夹", "New folder")) {
+            Ok(path) => {
+                self.expanded_paper_dirs.insert(parent);
+                self.paper_selected_dir = path.clone();
+                self.papers_dirty = true;
+                self.start_paper_rename(path, cx);
+            }
+            Err(error) => self.set_status(format!("{error:#}"), cx),
+        }
+    }
+
+    /// Add a `.tex` file next to the selected project and open it.
+    fn create_paper_tex_file(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_menu = None;
+        let path = papers::unique_path(&dir, "untitled.tex");
+        match fs::write(&path, "") {
+            Ok(()) => {
+                self.expanded_paper_dirs.insert(dir);
+                self.papers_dirty = true;
+                self.open_paper_tab(path, window, cx);
+            }
+            Err(error) => self.set_status(
+                tr!(
+                    format!("创建文件失败：{error}"),
+                    format!("Could not create the file: {error}")
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn start_paper_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let input = cx.new(|cx| TextInput::with_content("", name, cx));
+        self.paper_rename = Some(PaperRename { path, input });
+        cx.notify();
+    }
+
+    fn cancel_paper_rename(&mut self, cx: &mut Context<Self>) {
+        self.paper_rename = None;
+        cx.notify();
+    }
+
+    fn commit_paper_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.paper_rename.take() else {
+            return;
+        };
+        let old_path = rename.path.clone();
+        let raw = rename.input.read(cx).content().trim().to_string();
+        let name = papers::sanitize_name(&raw);
+        let current = old_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() || name == current {
+            cx.notify();
+            return;
+        }
+        let Some(parent) = old_path.parent() else {
+            cx.notify();
+            return;
+        };
+        let mut target = parent.join(&name);
+        if target.exists() {
+            let mut counter = 2;
+            while parent.join(format!("{name} {counter}")).exists() {
+                counter += 1;
+            }
+            target = parent.join(format!("{name} {counter}"));
+        }
+        match fs::rename(&old_path, &target) {
+            Ok(()) => {
+                // Keep open paper tabs and the expanded set pointing at the
+                // renamed files instead of the vanished paths.
+                for tab in self.tabs.iter_mut() {
+                    if let PageKind::Paper { path, .. } = &mut tab.kind
+                        && let Ok(relative) = path.strip_prefix(&old_path)
+                    {
+                        *path = target.join(relative);
+                    }
+                }
+                if self.paper_selected_dir.starts_with(&old_path) {
+                    if let Ok(relative) = self.paper_selected_dir.strip_prefix(&old_path) {
+                        self.paper_selected_dir = target.join(relative);
+                    }
+                }
+                let expanded: Vec<PathBuf> = self.expanded_paper_dirs.drain().collect();
+                for path in expanded {
+                    if let Ok(relative) = path.strip_prefix(&old_path) {
+                        self.expanded_paper_dirs.insert(target.join(relative));
+                    } else {
+                        self.expanded_paper_dirs.insert(path);
+                    }
+                }
+                self.papers_dirty = true;
+                self.set_status(
+                    tr!(
+                        format!("已重命名为「{name}」"),
+                        format!("Renamed to “{name}”")
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => self.set_status(
+                tr!(
+                    format!("重命名失败：{error}"),
+                    format!("Rename failed: {error}")
+                ),
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    fn run_paper_action(
+        &mut self,
+        action: PaperAction,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paper_menu = None;
+        let dir = if is_dir {
+            path.clone()
+        } else {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.papers_root.clone())
+        };
+        match action {
+            PaperAction::Open => {
+                self.paper_row_click(path, is_dir, window, cx);
+            }
+            PaperAction::NewPaper => {
+                self.paper_selected_dir = dir;
+                self.start_new_paper(window, cx);
+            }
+            PaperAction::NewFolder => {
+                self.paper_selected_dir = dir;
+                self.create_paper_folder(cx);
+            }
+            PaperAction::NewTex => {
+                self.create_paper_tex_file(dir, window, cx);
+            }
+            PaperAction::Rename => self.start_paper_rename(path, cx),
+            PaperAction::Delete => self.delete_paper_path(path, cx),
+            PaperAction::Reveal => cx.open_with_system(&path),
+        }
+    }
+
+    /// Deleting from the papers tree moves the folder into `papers/.trash` so
+    /// a mistaken delete stays recoverable without touching the library trash.
+    fn delete_paper_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let trash = self.papers_root.join(".trash");
+        if let Err(error) = fs::create_dir_all(&trash) {
+            self.set_status(format!("{error:#}"), cx);
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "paper".to_string());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let target = papers::unique_path(&trash, &format!("{stamp}-{name}"));
+        match fs::rename(&path, &target) {
+            Ok(()) => {
+                let ids: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        matches!(&tab.kind, PageKind::Paper { path: open, .. } if open.starts_with(&path))
+                    })
+                    .map(|tab| tab.id)
+                    .collect();
+                for id in ids {
+                    self.close_tab_inner(id, cx);
+                }
+                if self.paper_selected_dir.starts_with(&path) {
+                    self.paper_selected_dir = self.papers_root.clone();
+                }
+                self.expanded_paper_dirs.remove(&path);
+                self.papers_dirty = true;
+                self.set_status(tr!("已移入 papers/.trash", "Moved to papers/.trash"), cx);
+            }
+            Err(error) => self.set_status(
+                tr!(
+                    format!("删除失败：{error}"),
+                    format!("Delete failed: {error}")
+                ),
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    fn render_paper_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.paper_menu else {
+            return div();
+        };
+        let is_dir = menu.is_dir;
+        let mut entries: Vec<(PaperAction, &'static str, &'static str, bool)> = Vec::new();
+        entries.push((PaperAction::Open, "folder-open", tr!("打开", "Open"), false));
+        if is_dir {
+            entries.push((
+                PaperAction::NewPaper,
+                "plus",
+                tr!("在此新建论文", "New paper here"),
+                false,
+            ));
+            entries.push((
+                PaperAction::NewFolder,
+                "folder-plus",
+                tr!("新建文件夹", "New folder"),
+                false,
+            ));
+            entries.push((
+                PaperAction::NewTex,
+                "file-plus",
+                tr!("新建 .tex 文件", "New .tex file"),
+                false,
+            ));
+        }
+        entries.push((
+            PaperAction::Rename,
+            "pencil",
+            tr!("重命名", "Rename"),
+            false,
+        ));
+        entries.push((
+            PaperAction::Delete,
+            "trash",
+            tr!("移到 .trash", "Move to .trash"),
+            true,
+        ));
+        entries.push((
+            PaperAction::Reveal,
+            "external-link",
+            tr!("在资源管理器中显示", "Show in file manager"),
+            false,
+        ));
+
+        let mut panel = div()
+            .id("paper-menu")
+            .occlude()
+            .absolute()
+            .left(menu.position.x)
+            .top(menu.position.y)
+            .w(px(200.))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(theme::RADIUS_POPUP))
+            .shadow_lg();
+        for (index, (action, icon, label, danger)) in entries.into_iter().enumerate() {
+            let path = menu.path.clone();
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("paper-menu-item", index))
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_paper_action(action, path.clone(), is_dir, window, cx);
+                    }))
+                    .child(ui::icon(
+                        icon,
+                        12.,
+                        if danger {
+                            theme::colors().red
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.5))
+                            .text_color(rgb(if danger {
+                                theme::colors().red
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.paper_menu = None;
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("paper-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.paper_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn render_new_paper_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let can_create = !self.paper_new_input.read(cx).content().trim().is_empty();
+        let parent_label = self
+            .paper_new_parent
+            .strip_prefix(&self.papers_root)
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    "papers/".to_string()
+                } else {
+                    format!("papers/{}/", path.display())
+                }
+            })
+            .unwrap_or_else(|_| self.paper_new_parent.display().to_string());
+        let mut panel = div()
+            .id("new-paper-panel")
+            .occlude()
+            .mt(px(110.))
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(theme::RADIUS_POPUP))
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(theme::colors().border))
+                    .child(ui::icon("code", 14., theme::colors().accent))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(12.5))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(tr!("新建论文", "New paper")),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::keycap("Esc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.))
+                            .line_height(theme::ui_text(16.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(tr!(
+                                "会在论文库中创建独立文件夹与 main.tex，并在工作区打开 LaTeX 编辑与 PDF 预览。",
+                                "Creates a folder with main.tex in the papers library and opens its LaTeX editor and PDF preview."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .font_family(theme::MONO)
+                            .text_color(rgb(theme::colors().faint))
+                            .child(parent_label),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::colors().bg))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                            .child(self.paper_new_input.clone()),
+                    )
+                    .when_some(self.paper_new_error.clone(), |body, error| {
+                        body.child(
+                            div()
+                                .text_size(theme::ui_text(9.5))
+                                .text_color(rgb(theme::colors().red))
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("new-paper-cancel")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().panel_alt))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_new_paper(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(10.5))
+                                            .text_color(rgb(theme::colors().text))
+                                            .child(tr!("取消", "Cancel")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("new-paper-create")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .bg(rgb(if can_create {
+                                        theme::colors().accent
+                                    } else {
+                                        theme::colors().panel_alt
+                                    }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_new_paper(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(10.5))
+                                            .text_color(rgb(if can_create {
+                                                0xffffff
+                                            } else {
+                                                theme::colors().faint
+                                            }))
+                                            .child(tr!("创建", "Create")),
+                                    ),
+                            ),
+                    ),
+            );
+        if self.paper_new_error.is_some() {
+            panel = panel.border_color(rgb(theme::colors().red));
+        }
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.confirm_new_paper(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.close_new_paper(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .id("new-paper-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_new_paper(window, cx);
+                    })),
+            )
+            .child(panel)
     }
 
     fn render_inline_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -14390,7 +15694,6 @@ impl OpenLiterature {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .on_mouse_move(cx.listener(Self::work_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::work_mouse_up))
             .child(self.render_pane_node(&root, window, cx))
     }
@@ -14522,6 +15825,15 @@ impl OpenLiterature {
                 .find(|tab| tab.id == id)
                 .and_then(|tab| match &tab.content {
                     Some(TabContent::Office { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
+        let paper_entity = active_id.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Paper { entity, .. }) => Some(entity.clone()),
                     _ => None,
                 })
         });
@@ -14829,6 +16141,17 @@ impl OpenLiterature {
                 .h_full()
                 .child(reading)
                 .into_any_element(),
+            Some((PageKind::Paper { .. }, _, _, _, _)) => match paper_entity {
+                Some(paper) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(paper)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             // Closing every tab leaves the workspace intentionally blank. The
             // home page is a normal tab and is only shown while it is open.
             _ => div().into_any_element(),
@@ -15403,6 +16726,16 @@ impl OpenLiterature {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A macOS three-finger drag can end without a mouse-up reaching the
+        // window. Any move without the left button held therefore finishes the
+        // drag instead of letting the divider follow the pointer.
+        if event.pressed_button != Some(MouseButton::Left) {
+            let cleared = self.split_drag.take().is_some() | self.tab_drag.take().is_some();
+            if cleared {
+                cx.notify();
+            }
+            return;
+        }
         if let Some(split) = &self.split_drag {
             let current = match split.axis {
                 SplitAxis::Horizontal => f32::from(event.position.x),
