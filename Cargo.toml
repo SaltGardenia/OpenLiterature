@@ -20,6 +20,8 @@ gpui-component = { version = "1.1.0", features = ["syntect"] }
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 hmac = "0.13"
 image = { version = "0.25", default-features = false }
+latex-rust = { version = "4.0.3", default-features = false, features = ["std", "png"] }
+similar = "2"
 raw-window-handle = "0.6"
 regex = "1"
 roxmltree = "0.21"

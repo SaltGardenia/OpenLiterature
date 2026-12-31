@@ -5570,8 +5570,28 @@ impl OpenLiterature {
         }
     }
 
+    /// Switch the sidebar to the papers tree and reveal the file's folder.
+    fn reveal_paper_in_sidebar(&mut self, tex_path: &Path) {
+        self.sidebar_scope = SidebarScope::Papers;
+        let _ = papers::ensure_root(&self.papers_root);
+        let Some(parent) = tex_path.parent() else {
+            return;
+        };
+        self.paper_selected_dir = parent.to_path_buf();
+        let mut ancestor = parent.to_path_buf();
+        while ancestor.starts_with(&self.papers_root) && ancestor != self.papers_root {
+            self.expanded_paper_dirs.insert(ancestor.clone());
+            let Some(next) = ancestor.parent().map(Path::to_path_buf) else {
+                break;
+            };
+            ancestor = next;
+        }
+        self.papers_dirty = true;
+    }
+
     /// Open a `.tex` file from the papers folder in its workspace tab.
     fn open_paper_tab(&mut self, tex_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_paper_in_sidebar(&tex_path);
         if let Some(tab) = self
             .tabs
             .iter()

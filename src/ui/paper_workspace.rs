@@ -7,6 +7,7 @@
 
 use std::{
     cell::Cell,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -14,15 +15,19 @@ use std::{
 };
 
 use gpui::{
-    Bounds, ClipboardItem, Context, Div, ElementId, Entity, EventEmitter, IntoElement, MouseButton,
-    MouseDownEvent, Pixels, Render, Stateful, Subscription, Task, Window, div, img, prelude::*, px,
-    relative, rgb, rgba,
+    AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, Entity, EventEmitter, IntoElement,
+    MouseButton, MouseDownEvent, Pixels, Render, Stateful, Subscription, Task, Window, div, img,
+    prelude::*, px, relative, rgb, rgba,
 };
-use gpui_component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_component::input::{Editor, EditorState, InputEvent, Position, Textarea, TextareaState};
 
 use crate::{
     i18n::tr,
-    papers::{self, CompileResult, Engine, SyncPoint, Toolchain},
+    papers::{
+        self, CompileResult, Engine, SyncPoint, Toolchain,
+        math::MathImage,
+        tex::{self, BlockKind, Inline, InlineStyle, TexBlock},
+    },
     pdf, theme, ui,
 };
 
@@ -76,6 +81,61 @@ impl PaperLayout {
     }
 }
 
+/// Source editor vs. the rendered rich-text document inside the editor pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaperViewMode {
+    Source,
+    Rich,
+}
+
+impl PaperViewMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Source => tr!("源码", "Source"),
+            Self::Rich => tr!("富文本", "Rich text"),
+        }
+    }
+}
+
+/// How tracked revisions are displayed in the rich view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevisionView {
+    All,
+    Compact,
+    Off,
+}
+
+impl RevisionView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => tr!("全部", "All"),
+            Self::Compact => tr!("简洁", "Compact"),
+            Self::Off => tr!("无标记", "Off"),
+        }
+    }
+}
+
+fn circled(number: usize) -> String {
+    const DIGITS: [&str; 20] = [
+        "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱",
+        "⑲", "⑳",
+    ];
+    if (1..=20).contains(&number) {
+        DIGITS[number - 1].to_string()
+    } else {
+        format!("({number})")
+    }
+}
+
+/// Open conflict-resolution session after a push detected external edits.
+struct MergeSession {
+    theirs: String,
+    outcome: papers::merge::MergeOutcome,
+    choices: Vec<papers::merge::Resolution>,
+    manual_editor: Option<Entity<TextareaState>>,
+    manual_subscription: Option<Subscription>,
+}
+
 /// One rendered preview page. Sizes are CSS pixels at 100% zoom, i.e. PDF
 /// points.
 struct PageImage {
@@ -113,6 +173,27 @@ pub struct PaperWorkspace {
     fit_width: bool,
     /// Source/PDF layout chosen from the 布局 menu.
     layout: PaperLayout,
+    /// Whether the editor pane shows the source or the rich-text document.
+    view_mode: PaperViewMode,
+    /// Block currently open in the inline source editor, if any.
+    editing_block: Option<usize>,
+    block_editor: Option<Entity<TextareaState>>,
+    block_editor_subscription: Option<Subscription>,
+    /// Content last written to or read from the .tex file.
+    disk_source: String,
+    merge_session: Option<MergeSession>,
+    /// Source as of the last load or push, used for tracked revisions.
+    baseline_source: String,
+    baseline_blocks: Vec<TexBlock>,
+    revision_plan: papers::revision::RevisionPlan,
+    revision_view: RevisionView,
+    /// Block whose revision details are expanded.
+    revision_open: Option<usize>,
+    rich_blocks: Vec<TexBlock>,
+    math_images: HashMap<String, Option<MathImage>>,
+    math_pending: HashSet<String>,
+    math_task: Option<Task<()>>,
+    rich_source_open: HashSet<String>,
     layout_menu_open: bool,
     engine_menu_open: bool,
     /// The paper page's origin and the engine chip's rectangle in window
@@ -141,6 +222,8 @@ impl PaperWorkspace {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let source = fs::read_to_string(&tex_path).unwrap_or_default();
+        let baseline_source = source.clone();
+        let baseline_blocks = tex::parse_blocks(&baseline_source);
         let document_title = papers::document_title(&source)
             .or_else(|| {
                 dir.file_name()
@@ -215,6 +298,22 @@ impl PaperWorkspace {
             zoom: 1.0,
             fit_width: true,
             layout: PaperLayout::Split,
+            view_mode: PaperViewMode::Source,
+            editing_block: None,
+            block_editor: None,
+            block_editor_subscription: None,
+            disk_source: baseline_source.clone(),
+            merge_session: None,
+            baseline_source,
+            baseline_blocks,
+            revision_plan: papers::revision::RevisionPlan::default(),
+            revision_view: RevisionView::All,
+            revision_open: None,
+            rich_blocks: Vec::new(),
+            math_images: HashMap::new(),
+            math_pending: HashSet::new(),
+            math_task: None,
+            rich_source_open: HashSet::new(),
             layout_menu_open: false,
             engine_menu_open: false,
             page_origin: Rc::new(Cell::new(None)),
@@ -271,6 +370,7 @@ impl PaperWorkspace {
             Ok(()) => {
                 self.dirty = false;
                 self.save_error = None;
+                self.disk_source = self.source.clone();
                 let title = papers::document_title(&self.source);
                 if let Some(title) = title
                     && title != self.document_title
@@ -883,7 +983,883 @@ impl PaperWorkspace {
         bar
     }
 
+    fn set_view_mode(&mut self, mode: PaperViewMode, cx: &mut Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        if mode == PaperViewMode::Rich {
+            self.rebuild_rich(cx);
+        }
+        cx.notify();
+    }
+
+    fn rebuild_rich(&mut self, cx: &mut Context<Self>) {
+        self.rich_blocks = tex::parse_blocks(&self.source);
+        self.revision_plan = papers::revision::plan(
+            &self.rich_blocks,
+            &self.baseline_blocks,
+            &self.source,
+            &self.baseline_source,
+        );
+        if self
+            .revision_open
+            .is_some_and(|index| index >= self.rich_blocks.len())
+        {
+            self.revision_open = None;
+        }
+        self.ensure_math(cx);
+    }
+
+    /// Write the document back, merging any edits another tool saved on disk.
+    fn push_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let disk = fs::read_to_string(&self.tex_path).unwrap_or_default();
+        if disk != self.disk_source && disk != self.source {
+            let outcome = papers::merge::merge(&self.disk_source, &self.source, &disk);
+            if !outcome.conflicts.is_empty() {
+                self.open_merge_session(disk, outcome, cx);
+                return;
+            }
+            self.finish_push(outcome.merged, disk, 0, window, cx);
+        } else {
+            self.finish_push(self.source.clone(), disk, 0, window, cx);
+        }
+    }
+
+    /// Reflow prose to one sentence per line, then save and refresh the PDF.
+    fn tidy_tex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tidied = papers::tidy::tidy(&self.source);
+        if tidied == self.source {
+            self.set_status(
+                tr!("已经是一句一行", "Already one sentence per line").to_string(),
+                cx,
+            );
+            return;
+        }
+        self.replace_source_range(0, self.source.len(), &tidied, window, cx);
+        self.save(cx);
+        self.compile(cx);
+    }
+
+    fn open_merge_session(
+        &mut self,
+        theirs: String,
+        outcome: papers::merge::MergeOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let choices = vec![papers::merge::Resolution::Ours; outcome.conflicts.len()];
+        self.merge_session = Some(MergeSession {
+            theirs,
+            outcome,
+            choices,
+            manual_editor: None,
+            manual_subscription: None,
+        });
+        cx.notify();
+    }
+
+    fn finish_push(
+        &mut self,
+        merged: String,
+        expected_disk: String,
+        attempt: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let disk = fs::read_to_string(&self.tex_path).unwrap_or_default();
+        if attempt < 2 && disk != expected_disk && disk != merged {
+            let outcome = papers::merge::merge(&self.disk_source, &merged, &disk);
+            if !outcome.conflicts.is_empty() {
+                self.open_merge_session(disk, outcome, cx);
+                return;
+            }
+            return self.finish_push(outcome.merged, disk, attempt + 1, window, cx);
+        }
+        if let Err(error) = fs::write(&self.tex_path, &merged) {
+            let message = format!("{}: {error}", tr!("保存失败", "Save failed"));
+            self.save_error = Some(message.clone());
+            cx.emit(PaperEvent::Error(message));
+            cx.notify();
+            return;
+        }
+        self.source = merged.clone();
+        self.disk_source = merged.clone();
+        self.baseline_source = merged.clone();
+        self.baseline_blocks = tex::parse_blocks(&self.baseline_source);
+        self.dirty = false;
+        self.save_error = None;
+        self.revision_open = None;
+        self.merge_session = None;
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(merged, window, cx));
+        self.rebuild_rich(cx);
+        self.compile(cx);
+        cx.notify();
+    }
+
+    fn set_merge_choice(
+        &mut self,
+        index: usize,
+        resolution: papers::merge::Resolution,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = &mut self.merge_session {
+            if let Some(choice) = session.choices.get_mut(index) {
+                *choice = resolution;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_merge_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, has_editor)) = self.merge_session.as_ref().map(|session| {
+            (
+                session.outcome.merged.clone(),
+                session.manual_editor.is_some(),
+            )
+        }) else {
+            return;
+        };
+        if has_editor {
+            if let Some(session) = &mut self.merge_session {
+                session.manual_editor = None;
+                session.manual_subscription = None;
+            }
+        } else {
+            let state = cx.new(|cx| {
+                let mut state = TextareaState::new(window, cx);
+                state.set_value(text, window, cx);
+                state
+            });
+            state.update(cx, |state, cx| state.focus(window, cx));
+            let subscription = cx.subscribe(&state, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            if let Some(session) = &mut self.merge_session {
+                session.manual_editor = Some(state);
+                session.manual_subscription = Some(subscription);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.merge_session else {
+            return;
+        };
+        let merged = match &session.manual_editor {
+            Some(editor) => editor.read(cx).value().to_string(),
+            None => papers::merge::resolve(
+                &session.outcome.merged,
+                &session.outcome.conflicts,
+                &session.choices,
+            ),
+        };
+        let theirs = session.theirs.clone();
+        self.finish_push(merged, theirs, 0, window, cx);
+    }
+
+    fn dismiss_merge(&mut self, cx: &mut Context<Self>) {
+        self.merge_session = None;
+        cx.notify();
+    }
+
+    fn ensure_math(&mut self, cx: &mut Context<Self>) {
+        let mut requests: Vec<(String, String, bool)> = Vec::new();
+        let mut keys = HashSet::new();
+        for block in &self.rich_blocks {
+            match &block.kind {
+                BlockKind::Paragraph { runs } => collect_math(runs, &mut requests, &mut keys),
+                BlockKind::Section { title, .. } => collect_math(title, &mut requests, &mut keys),
+                BlockKind::DisplayMath { latex, .. } => {
+                    push_math(latex, true, &mut requests, &mut keys);
+                }
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        collect_math(item, &mut requests, &mut keys);
+                    }
+                }
+                BlockKind::Figure {
+                    caption: Some(caption),
+                    ..
+                }
+                | BlockKind::Table {
+                    caption: Some(caption),
+                    ..
+                } => collect_math(caption, &mut requests, &mut keys),
+                _ => {}
+            }
+        }
+        let mut pending = Vec::new();
+        for (key, latex, display) in requests {
+            if self.math_images.contains_key(&key) || self.math_pending.contains(&key) {
+                continue;
+            }
+            self.math_pending.insert(key.clone());
+            pending.push((key, latex, display));
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let color = theme::colors().text;
+        self.math_task = Some(cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    pending
+                        .into_iter()
+                        .map(|(key, latex, display)| {
+                            (key, papers::math::render_math(&latex, display, color))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for (key, image) in results {
+                    this.math_pending.remove(&key);
+                    this.math_images.insert(key, image);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Turn a rich block into an inline source editor. The draft keeps the
+    /// block's raw LaTeX so every edit maps back to the document without a
+    /// lossy rich-text round trip.
+    fn begin_block_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block) = self.rich_blocks.get(index) else {
+            return;
+        };
+        if matches!(
+            block.kind,
+            BlockKind::Preamble | BlockKind::Comment | BlockKind::Command { .. }
+        ) {
+            return;
+        }
+        let source = block.source(&self.source).to_string();
+        let state = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx);
+            state.set_value(source, window, cx);
+            state
+        });
+        let subscription = cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.save_error = None;
+                cx.notify();
+            }
+        });
+        state.update(cx, |state, cx| state.focus(window, cx));
+        self.block_editor = Some(state);
+        self.block_editor_subscription = Some(subscription);
+        self.editing_block = Some(index);
+        cx.notify();
+    }
+
+    fn cancel_block_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing_block = None;
+        self.block_editor = None;
+        self.block_editor_subscription = None;
+        cx.notify();
+    }
+
+    fn commit_block_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(index), Some(editor)) = (self.editing_block, self.block_editor.clone()) else {
+            return;
+        };
+        let value = editor.read(cx).value().to_string();
+        let Some(block) = self.rich_blocks.get(index).cloned() else {
+            self.cancel_block_edit(cx);
+            return;
+        };
+        self.editing_block = None;
+        self.block_editor = None;
+        self.block_editor_subscription = None;
+        self.replace_source_range(block.span.start, block.span.end, &value, window, cx);
+    }
+
+    /// Apply a source replacement from the rich view, then mirror it into the
+    /// code editor so both modes stay on the same document.
+    fn replace_source_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = clamp_boundary(&self.source, start);
+        let end = clamp_boundary(&self.source, end.max(start));
+        self.source.replace_range(start..end, replacement);
+        let source = self.source.clone();
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(source, window, cx));
+        self.dirty = true;
+        self.save_error = None;
+        self.rebuild_rich(cx);
+        cx.notify();
+    }
+
+    fn split_block_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(index), Some(editor)) = (self.editing_block, self.block_editor.clone()) else {
+            return;
+        };
+        let value = editor.read(cx).value().to_string();
+        let position = editor.read(cx).cursor_position();
+        let offset =
+            line_column_offset(&value, position.line as usize, position.character as usize);
+        let (before, after) = value.split_at(offset.min(value.len()));
+        let replacement = format!("{}\n\n{}", before.trim_end(), after.trim_start());
+        let Some(block) = self.rich_blocks.get(index).cloned() else {
+            return;
+        };
+        self.editing_block = None;
+        self.block_editor = None;
+        self.block_editor_subscription = None;
+        self.replace_source_range(block.span.start, block.span.end, &replacement, window, cx);
+    }
+
+    fn merge_block_with_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(index), Some(editor)) = (self.editing_block, self.block_editor.clone()) else {
+            return;
+        };
+        let value = editor.read(cx).value().to_string();
+        let Some(current) = self.rich_blocks.get(index).cloned() else {
+            return;
+        };
+        let Some(next) = self.rich_blocks.get(index + 1).cloned() else {
+            return;
+        };
+        if matches!(next.kind, BlockKind::Preamble | BlockKind::Command { .. }) {
+            return;
+        }
+        let next_text = next.source(&self.source).trim().to_string();
+        let joined = format!("{} {}", value.trim_end(), next_text);
+        self.editing_block = None;
+        self.block_editor = None;
+        self.block_editor_subscription = None;
+        self.replace_source_range(current.span.start, next.span.end, &joined, window, cx);
+    }
+
+    fn merge_block_with_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(index), Some(editor)) = (self.editing_block, self.block_editor.clone()) else {
+            return;
+        };
+        if index == 0 {
+            return;
+        }
+        let value = editor.read(cx).value().to_string();
+        let Some(previous) = self.rich_blocks.get(index - 1).cloned() else {
+            return;
+        };
+        let Some(current) = self.rich_blocks.get(index).cloned() else {
+            return;
+        };
+        if matches!(
+            previous.kind,
+            BlockKind::Preamble | BlockKind::Command { .. }
+        ) {
+            return;
+        }
+        let previous_text = previous.source(&self.source).trim_end().to_string();
+        let joined = format!("{} {}", previous_text, value.trim_start());
+        self.editing_block = None;
+        self.block_editor = None;
+        self.block_editor_subscription = None;
+        self.replace_source_range(previous.span.start, current.span.end, &joined, window, cx);
+    }
+
+    /// Insert an editable paragraph after `after` (or before `\end{document}`).
+    fn insert_paragraph(
+        &mut self,
+        after: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = after
+            .and_then(|index| self.rich_blocks.get(index))
+            .map(|block| block.span.end)
+            .unwrap_or_else(|| {
+                self.source
+                    .find("\\end{document}")
+                    .unwrap_or(self.source.len())
+            });
+        self.replace_source_range(position, position, "\n\n\\noindent\n\n", window, cx);
+        let marker = position + 2;
+        let target = self
+            .rich_blocks
+            .iter()
+            .position(|block| {
+                block.span.start <= marker
+                    && block.span.end >= marker
+                    && matches!(block.kind, BlockKind::Paragraph { .. })
+            })
+            .or_else(|| {
+                self.rich_blocks
+                    .iter()
+                    .position(|block| matches!(block.kind, BlockKind::Paragraph { .. }))
+            });
+        if let Some(target) = target {
+            self.begin_block_edit(target, window, cx);
+        }
+    }
+
+    fn paragraph_number(&self, index: usize) -> usize {
+        let mut number = 0;
+        for (position, block) in self.rich_blocks.iter().enumerate() {
+            if matches!(block.kind, BlockKind::Paragraph { .. }) {
+                number += 1;
+            }
+            if position == index {
+                break;
+            }
+        }
+        number.max(1)
+    }
+
+    fn revision_badge(
+        &self,
+        index: usize,
+        revision: &papers::revision::BlockRevision,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let number = matches!(
+            self.rich_blocks.get(index).map(|block| &block.kind),
+            Some(BlockKind::Paragraph { .. })
+        )
+        .then(|| circled(self.paragraph_number(index)));
+        let label = match self.revision_view {
+            RevisionView::Off => String::new(),
+            RevisionView::Compact => number.unwrap_or_default(),
+            RevisionView::All => {
+                if revision.formatting_only {
+                    format!("{} Aa", number.unwrap_or_default())
+                } else if revision.removed == 0 && revision.added > 0 {
+                    format!("{} +{}", number.unwrap_or_default(), revision.added)
+                } else {
+                    format!(
+                        "{} −{} +{}",
+                        number.unwrap_or_default(),
+                        revision.removed,
+                        revision.added
+                    )
+                }
+            }
+        };
+        let open = self.revision_open == Some(index);
+        div()
+            .id(ElementId::Name(format!("paper-revision-{index}").into()))
+            .flex_shrink_0()
+            .h(px(18.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(theme::RADIUS_CHIP))
+            .cursor_pointer()
+            .bg(rgb(if open {
+                theme::colors().selection
+            } else {
+                theme::colors().panel_alt
+            }))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.revision_open = (this.revision_open != Some(index)).then_some(index);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(theme::ui_text(8.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(label),
+            )
+    }
+
+    fn baseline_text(&self, revision: &papers::revision::BlockRevision) -> String {
+        self.baseline_blocks
+            .get(revision.baseline)
+            .map(|block| block.source(&self.baseline_source).to_string())
+            .unwrap_or_default()
+    }
+
+    fn revision_detail_card(
+        &self,
+        index: usize,
+        revision: &papers::revision::BlockRevision,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .w_full()
+            .mb(px(10.))
+            .p(px(9.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .bg(rgb(theme::colors().warning_bg))
+            .border_1()
+            .border_color(rgb(theme::colors().warning_border))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(if revision.formatting_only {
+                                tr!("仅格式变化", "Formatting only").to_string()
+                            } else {
+                                tr!(
+                                    format!("−{} +{} 字符", revision.removed, revision.added),
+                                    format!("−{} +{} characters", revision.removed, revision.added)
+                                )
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("paper-revision-revert")
+                            .h(px(19.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .bg(rgb(theme::colors().panel))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.revert_block(index, window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.5))
+                                    .text_color(rgb(theme::colors().red))
+                                    .child(tr!("还原此段", "Revert paragraph")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(
+                        format!("paper-revision-source-{index}").into(),
+                    ))
+                    .w_full()
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
+                    .font_family(theme::MONO)
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(12.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(self.baseline_text(revision)),
+            )
+    }
+
+    fn deleted_revision_card(
+        &self,
+        revision: &papers::revision::BlockRevision,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let before = self
+            .revision_plan
+            .deleted
+            .iter()
+            .find(|(_, value)| value == revision)
+            .map(|(before, _)| *before)
+            .unwrap_or(0);
+        let baseline_index = revision.baseline;
+        div()
+            .w_full()
+            .mb(px(8.))
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .border_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .bg(rgb(theme::colors().panel_alt))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.))
+                            .text_color(rgb(theme::colors().faint))
+                            .child(tr!("已删除的段落", "Deleted paragraph")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("paper-restore-{before}").into()))
+                            .h(px(18.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.restore_deleted_block(baseline_index, before, window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(8.))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(tr!("恢复", "Restore")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(theme::ui_text(8.5))
+                    .line_height(theme::ui_text(12.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(self.baseline_text(revision)),
+            )
+    }
+
+    fn revert_block(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block) = self.rich_blocks.get(index).cloned() else {
+            return;
+        };
+        let Some(revision) = self.revision_plan.blocks.get(index).and_then(Clone::clone) else {
+            return;
+        };
+        let text = self.baseline_text(&revision);
+        self.revision_open = None;
+        self.replace_source_range(block.span.start, block.span.end, &text, window, cx);
+    }
+
+    fn restore_deleted_block(
+        &mut self,
+        baseline_index: usize,
+        before: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block) = self.baseline_blocks.get(baseline_index) else {
+            return;
+        };
+        let text = format!(
+            "{}
+
+",
+            block.source(&self.baseline_source).trim()
+        );
+        let position = self
+            .rich_blocks
+            .get(before)
+            .map(|block| block.span.start)
+            .unwrap_or_else(|| {
+                self.source
+                    .find("\\end{document}")
+                    .unwrap_or(self.source.len())
+            });
+        self.replace_source_range(position, position, &text, window, cx);
+    }
+
+    fn insert_between_button(&self, after: usize, cx: &mut Context<Self>) -> Div {
+        div()
+            .w_full()
+            .h(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id(ElementId::Name(format!("paper-insert-{after}").into()))
+                    .h(px(12.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .cursor_pointer()
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().faint))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme::colors().hover))
+                            .text_color(rgb(theme::colors().accent))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_paragraph(Some(after), window, cx)
+                    }))
+                    .child("+"),
+            )
+    }
+
+    fn block_editor_card(&self, index: usize, block: &TexBlock, cx: &mut Context<Self>) -> Div {
+        let label = match &block.kind {
+            BlockKind::Section { .. } => tr!("编辑标题", "Edit heading"),
+            BlockKind::DisplayMath { .. } => tr!("编辑公式", "Edit formula"),
+            BlockKind::Figure { .. } => tr!("编辑图片", "Edit figure"),
+            BlockKind::Table { .. } => tr!("编辑表格", "Edit table"),
+            BlockKind::List { .. } => tr!("编辑列表", "Edit list"),
+            _ => tr!("编辑段落", "Edit paragraph"),
+        };
+        let mut actions = div().flex().items_center().gap_1();
+        if index > 0 {
+            actions = actions.child(self.editor_action(
+                "merge-prev",
+                tr!("与上一段合并", "Merge up"),
+                cx.listener(|this, _, window, cx| this.merge_block_with_previous(window, cx)),
+            ));
+        }
+        actions = actions
+            .child(self.editor_action(
+                "split",
+                tr!("在光标处拆分", "Split at caret"),
+                cx.listener(|this, _, window, cx| this.split_block_at_cursor(window, cx)),
+            ))
+            .child(self.editor_action(
+                "merge-next",
+                tr!("与下一段合并", "Merge down"),
+                cx.listener(|this, _, window, cx| this.merge_block_with_next(window, cx)),
+            ))
+            .child(self.editor_action(
+                "cancel",
+                tr!("取消", "Cancel"),
+                cx.listener(|this, _, _, cx| this.cancel_block_edit(cx)),
+            ))
+            .child(
+                div()
+                    .id("paper-block-save")
+                    .h(px(20.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .bg(rgb(theme::colors().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| this.commit_block_edit(window, cx)))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().bg))
+                            .child(tr!("保存", "Save")),
+                    ),
+            );
+        let mut card = div().w_full().flex().flex_col().gap_1().py(px(8.)).child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(theme::ui_text(8.5))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(label),
+                )
+                .child(div().flex_1())
+                .child(actions),
+        );
+        if let Some(editor) = &self.block_editor {
+            card = card.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .bg(rgb(theme::colors().panel))
+                    .p(px(6.))
+                    .child(
+                        Textarea::new(editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .min_h(px(72.))
+                            .font_family(theme::MONO)
+                            .text_size(theme::ui_text(10.5)),
+                    ),
+            );
+        }
+        card.child(
+            div()
+                .text_size(theme::ui_text(8.))
+                .text_color(rgb(theme::colors().faint))
+                .child(tr!(
+                    "⌘/Ctrl + Enter 保存 · Esc 取消",
+                    "⌘/Ctrl + Enter saves · Esc cancels"
+                )),
+        )
+    }
+
+    fn editor_action(
+        &self,
+        id: &str,
+        label: &'static str,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(ElementId::Name(format!("paper-editor-{id}").into()))
+            .h(px(20.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .rounded(px(theme::RADIUS_CHIP))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(listener)
+            .child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(label),
+            )
+    }
+
     fn editor_pane(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut mode_switch = div()
+            .h(px(20.))
+            .p(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(5.))
+            .bg(rgb(theme::colors().panel_alt));
+        for mode in [PaperViewMode::Source, PaperViewMode::Rich] {
+            let selected = self.view_mode == mode;
+            mode_switch = mode_switch.child(
+                div()
+                    .id(match mode {
+                        PaperViewMode::Source => "paper-mode-source",
+                        PaperViewMode::Rich => "paper-mode-rich",
+                    })
+                    .h(px(16.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .when(selected, |button| {
+                        button.bg(rgb(theme::colors().elevated)).shadow_sm()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_view_mode(mode, cx)))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(8.5))
+                            .text_color(rgb(if selected {
+                                theme::colors().text_strong
+                            } else {
+                                theme::colors().muted
+                            }))
+                            .child(mode.label()),
+                    ),
+            );
+        }
+
         let editor = Editor::new(&self.editor)
             .appearance(false)
             .bordered(false)
@@ -891,36 +1867,32 @@ impl PaperWorkspace {
             .h(relative(1.))
             .font_family(theme::MONO)
             .text_size(theme::ui_text(11.5));
-        div()
+        let mut header = div()
+            .h(px(28.))
+            .flex_shrink_0()
+            .px(px(12.))
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
+            .items_center()
+            .gap_2()
             .child(
                 div()
-                    .h(px(28.))
-                    .flex_shrink_0()
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                    .text_size(theme::ui_text(9.5))
+                    .font_family(theme::MONO)
+                    .text_color(rgb(theme::colors().muted))
+                    .child(
+                        self.tex_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "main.tex".to_string()),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(mode_switch)
+            .when(self.view_mode == PaperViewMode::Rich, |header| {
+                header
                     .child(
                         div()
-                            .text_size(theme::ui_text(9.5))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().muted))
-                            .child(
-                                self.tex_path
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "main.tex".to_string()),
-                            ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("paper-forward-search")
+                            .id("paper-tidy")
                             .h(px(20.))
                             .px(px(7.))
                             .flex()
@@ -928,32 +1900,746 @@ impl PaperWorkspace {
                             .rounded(px(theme::RADIUS_CHIP))
                             .cursor_pointer()
                             .tooltip(ui::tooltip(tr!(
-                                "跳到 PDF 中的对应位置",
-                                "Jump to the matching spot in the PDF"
+                                "一句一行并刷新 PDF",
+                                "One sentence per line, refresh PDF"
                             )))
                             .hover(|style| style.bg(rgb(theme::colors().hover)))
-                            .on_click(cx.listener(|this, _, _, cx| this.forward_search(cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.tidy_tex(window, cx)))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(tr!("梳理", "Tidy")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("paper-push-edits")
+                            .h(px(20.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!(
+                                "写回源文件并重新编译",
+                                "Write back and compile"
+                            )))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.push_edits(window, cx)),
+                            )
                             .child(
                                 div()
                                     .text_size(theme::ui_text(9.))
                                     .text_color(rgb(theme::colors().accent))
-                                    .child(tr!("定位 PDF", "Find in PDF")),
+                                    .child(tr!("推送", "Push")),
                             ),
-                    ),
-            )
+                    )
+                    .child(
+                        div()
+                            .id("paper-insert-paragraph")
+                            .h(px(20.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS_CHIP))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let after = (!this.rich_blocks.is_empty())
+                                    .then(|| this.rich_blocks.len() - 1);
+                                this.insert_paragraph(after, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(9.))
+                                    .text_color(rgb(theme::colors().accent))
+                                    .child(tr!("＋ 段落", "+ Paragraph")),
+                            ),
+                    )
+                    .child({
+                        let mut selector = div()
+                            .h(px(20.))
+                            .p(px(2.))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::colors().panel_alt));
+                        for view in [RevisionView::All, RevisionView::Compact, RevisionView::Off] {
+                            let selected = self.revision_view == view;
+                            selector = selector.child(
+                                div()
+                                    .id(match view {
+                                        RevisionView::All => "paper-revision-all",
+                                        RevisionView::Compact => "paper-revision-compact",
+                                        RevisionView::Off => "paper-revision-off",
+                                    })
+                                    .h(px(16.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .when(selected, |button| {
+                                        button.bg(rgb(theme::colors().elevated)).shadow_sm()
+                                    })
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.revision_view = view;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(8.))
+                                            .text_color(rgb(if selected {
+                                                theme::colors().text_strong
+                                            } else {
+                                                theme::colors().muted
+                                            }))
+                                            .child(view.label()),
+                                    ),
+                            );
+                        }
+                        selector
+                    })
+            })
+            .when(self.view_mode == PaperViewMode::Source, |header| {
+                header.child(
+                    div()
+                        .id("paper-forward-search")
+                        .h(px(20.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .cursor_pointer()
+                        .tooltip(ui::tooltip(tr!(
+                            "跳到 PDF 中的对应位置",
+                            "Jump to the matching spot in the PDF"
+                        )))
+                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.forward_search(cx)))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(9.))
+                                .text_color(rgb(theme::colors().accent))
+                                .child(tr!("定位 PDF", "Find in PDF")),
+                        ),
+                )
+            });
+
+        let body = match self.view_mode {
+            PaperViewMode::Source => div()
+                .flex_1()
+                .min_h(px(0.))
+                .mx(px(10.))
+                .mb(px(10.))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .border_1()
+                .border_color(rgb(theme::colors().border_soft))
+                .bg(rgb(theme::colors().panel))
+                .overflow_hidden()
+                .child(editor)
+                .into_any_element(),
+            PaperViewMode::Rich => self.rich_body(cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(header)
+            .child(body)
+    }
+
+    fn rich_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut column = div().w_full().max_w(px(760.)).flex().flex_col();
+        if self.rich_blocks.is_empty() {
+            column = column.child(
+                div()
+                    .w_full()
+                    .py(px(40.))
+                    .flex()
+                    .justify_center()
+                    .text_size(theme::ui_text(10.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(tr!("正在解析文档…", "Parsing document…")),
+            );
+        }
+        for (index, block) in self.rich_blocks.iter().enumerate() {
+            if matches!(block.kind, BlockKind::Comment) {
+                continue;
+            }
+            if self.revision_view != RevisionView::Off {
+                for (before, revision) in &self.revision_plan.deleted {
+                    if *before == index {
+                        column = column.child(self.deleted_revision_card(revision, cx));
+                    }
+                }
+            }
+            if self.editing_block == Some(index) {
+                column = column.child(self.block_editor_card(index, block, cx));
+                continue;
+            }
+            let content = div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(self.rich_block(index, block, cx));
+            let mut row = div().w_full().flex().items_start().gap_2().child(content);
+            if let Some(revision) = self.revision_plan.blocks.get(index).and_then(Clone::clone) {
+                row = row.child(self.revision_badge(index, &revision, cx));
+            }
+            column = column.child(
+                div()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.click_count >= 2 {
+                                this.begin_block_edit(index, window, cx);
+                            }
+                        }),
+                    )
+                    .child(row),
+            );
+            if self.revision_open == Some(index) {
+                if let Some(revision) = self.revision_plan.blocks.get(index).and_then(Clone::clone)
+                {
+                    column = column.child(self.revision_detail_card(index, &revision, cx));
+                }
+            }
+            if self.editing_block.is_none()
+                && !matches!(block.kind, BlockKind::Command { .. } | BlockKind::Preamble)
+                && index + 1 < self.rich_blocks.len()
+            {
+                column = column.child(self.insert_between_button(index, cx));
+            }
+        }
+        if self.revision_view != RevisionView::Off {
+            for (before, revision) in &self.revision_plan.deleted {
+                if *before >= self.rich_blocks.len() {
+                    column = column.child(self.deleted_revision_card(revision, cx));
+                }
+            }
+        }
+        div()
+            .id("paper-rich-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .bg(rgb(theme::colors().panel))
             .child(
                 div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .mx(px(10.))
-                    .mb(px(10.))
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .border_color(rgb(theme::colors().border_soft))
-                    .bg(rgb(theme::colors().panel))
-                    .overflow_hidden()
-                    .child(editor),
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px(px(28.))
+                    .py(px(26.))
+                    .child(column),
             )
+    }
+
+    fn rich_block(&self, index: usize, block: &TexBlock, cx: &mut Context<Self>) -> AnyElement {
+        let size = theme::reading_font_size();
+        match &block.kind {
+            BlockKind::Preamble => div()
+                .w_full()
+                .pb(px(10.))
+                .child(
+                    div()
+                        .h(px(20.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(theme::RADIUS_CHIP))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .child(ui::icon("file-text", 10., theme::colors().faint))
+                        .child(
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(theme::ui_text(8.5))
+                                .text_color(rgb(theme::colors().faint))
+                                .child(tr!(
+                                    format!(
+                                        "导言区 · {} 行",
+                                        block.source(&self.source).lines().count()
+                                    ),
+                                    format!(
+                                        "Preamble · {} lines",
+                                        block.source(&self.source).lines().count()
+                                    )
+                                )),
+                        ),
+                )
+                .into_any_element(),
+            BlockKind::Section { level, title } => {
+                let heading = match level {
+                    1 => size + px(8.),
+                    2 => size + px(4.),
+                    3 => size + px(1.),
+                    _ => size,
+                };
+                let plain = inline_plain(title);
+                div()
+                    .id(ElementId::Name(format!("paper-heading-{index}").into()))
+                    .w_full()
+                    .pt(if *level <= 2 { px(16.) } else { px(10.) })
+                    .pb(px(6.))
+                    .child(
+                        div()
+                            .text_size(heading)
+                            .line_height(heading + px(6.))
+                            .font_weight(theme::semibold())
+                            .text_color(rgb(theme::colors().text_strong))
+                            .child(plain),
+                    )
+                    .into_any_element()
+            }
+            BlockKind::Paragraph { runs } => div()
+                .w_full()
+                .pb(px(10.))
+                .child(self.rich_runs(runs, size, theme::colors().text, false, cx))
+                .into_any_element(),
+            BlockKind::DisplayMath { latex, env } => self
+                .display_math_block(index, env, latex, cx)
+                .into_any_element(),
+            BlockKind::Figure {
+                images,
+                caption,
+                label,
+            } => self
+                .figure_block(images, caption.as_deref(), label.as_deref(), cx)
+                .into_any_element(),
+            BlockKind::Table { caption, label } => {
+                let mut card = div().w_full().flex().flex_col().gap_1().pb(px(12.));
+                if let Some(caption) = caption {
+                    card = card.child(
+                        div()
+                            .text_size(theme::ui_text(9.5))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(inline_plain(caption)),
+                    );
+                }
+                if let Some(label) = label {
+                    card = card.child(self.label_chip(label));
+                }
+                card.child(self.source_card(
+                    &format!("block-{}", block.span.start),
+                    block.source(&self.source),
+                ))
+                .into_any_element()
+            }
+            BlockKind::List { ordered, items } => {
+                let mut list = div().w_full().flex().flex_col().gap_1().pb(px(10.));
+                for (item_index, item) in items.iter().enumerate() {
+                    let bullet = if *ordered {
+                        format!("{}.", item_index + 1)
+                    } else {
+                        "•".to_string()
+                    };
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w(px(16.))
+                                    .text_size(size)
+                                    .line_height(theme::reading_line_height())
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(bullet),
+                            )
+                            .child(self.rich_runs(item, size, theme::colors().text, false, cx)),
+                    );
+                }
+                list.into_any_element()
+            }
+            BlockKind::Environment { name } => {
+                let mut card = div().w_full().flex().flex_col().gap_1().pb(px(12.));
+                card = card.child(
+                    div()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .child(
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(theme::ui_text(8.5))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(format!("\\begin{{{name}}}")),
+                        ),
+                );
+                card.child(self.source_card(
+                    &format!("block-{}", block.span.start),
+                    block.source(&self.source),
+                ))
+                .into_any_element()
+            }
+            BlockKind::Command { name } => div()
+                .w_full()
+                .pb(px(6.))
+                .child(
+                    div()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(rgb(theme::colors().panel_alt))
+                        .child(
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(theme::ui_text(8.5))
+                                .text_color(rgb(theme::colors().faint))
+                                .child(format!("\\{name}")),
+                        ),
+                )
+                .into_any_element(),
+            BlockKind::Comment => div()
+                .w_full()
+                .pb(px(4.))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(9.))
+                        .line_height(theme::ui_text(13.))
+                        .text_color(rgb(theme::colors().faint))
+                        .child(
+                            block
+                                .source(&self.source)
+                                .trim_start_matches('%')
+                                .trim()
+                                .to_string(),
+                        ),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn rich_runs(
+        &self,
+        runs: &[Inline],
+        size: Pixels,
+        color: u32,
+        force_bold: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut flow = div().w_full().flex().flex_wrap().items_center();
+        let line_height = theme::reading_line_height();
+        for run in runs {
+            match run {
+                Inline::Text { text, style } => {
+                    for (chunk, is_space) in flow_tokens(text) {
+                        if is_space {
+                            flow = flow.child(div().flex_shrink_0().w(px(f32::from(size) * 0.3)));
+                            continue;
+                        }
+                        let mut font = theme::sans_font();
+                        if style.bold || force_bold {
+                            font.weight = theme::semibold();
+                        }
+                        if style.italic {
+                            font.style = gpui::FontStyle::Italic;
+                        }
+                        if style.mono {
+                            font.family = theme::MONO.into();
+                        }
+                        let displayed = if style.small_caps {
+                            chunk.to_uppercase()
+                        } else {
+                            chunk
+                        };
+                        flow = flow.child(
+                            div()
+                                .flex_shrink_0()
+                                .font(font)
+                                .text_size(size)
+                                .line_height(line_height)
+                                .text_color(rgb(color))
+                                .child(displayed),
+                        );
+                    }
+                }
+                Inline::Math { latex } => {
+                    let key = math_key(latex, false);
+                    let image = self.math_images.get(&key).and_then(|image| image.clone());
+                    if let Some(image) = image {
+                        let height = f32::from(size) * 1.4;
+                        let width = image.point_width() / image.point_height() * height;
+                        flow = flow.child(
+                            img(image.path)
+                                .flex_shrink_0()
+                                .mx(px(1.))
+                                .w(px(width))
+                                .h(px(height)),
+                        );
+                    } else {
+                        flow = flow.child(
+                            div()
+                                .flex_shrink_0()
+                                .mx(px(2.))
+                                .font_family(theme::MONO)
+                                .text_size(size - px(1.))
+                                .text_color(rgb(theme::colors().accent))
+                                .child(format!("${latex}$")),
+                        );
+                    }
+                }
+                Inline::Cite { keys } => {
+                    flow = flow.child(
+                        div()
+                            .flex_shrink_0()
+                            .mx(px(2.))
+                            .h(px(f32::from(size) * 1.5))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(3.))
+                            .bg(rgba((theme::colors().accent << 8) | 0x16))
+                            .font_family(theme::MONO)
+                            .text_size(size - px(2.))
+                            .text_color(rgb(theme::colors().accent))
+                            .child(format!("[{keys}]")),
+                    );
+                }
+                Inline::Ref { target } => {
+                    flow = flow.child(
+                        div()
+                            .flex_shrink_0()
+                            .mx(px(2.))
+                            .h(px(f32::from(size) * 1.5))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(3.))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .font_family(theme::MONO)
+                            .text_size(size - px(2.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!("({target})")),
+                    );
+                }
+                Inline::Footnote(inner) => {
+                    flow = flow.child(
+                        div()
+                            .flex_shrink_0()
+                            .mx(px(2.))
+                            .text_size(size - px(2.))
+                            .text_color(rgb(theme::colors().muted))
+                            .child(format!("（注：{}）", inline_plain(inner))),
+                    );
+                }
+                Inline::LineBreak => {
+                    flow = flow.child(div().flex_basis(relative(1.)).h(px(0.)));
+                }
+            }
+        }
+        let _ = cx;
+        flow
+    }
+
+    fn display_math_block(
+        &self,
+        index: usize,
+        env: &str,
+        latex: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = math_key(latex, true);
+        let open = self.rich_source_open.contains(&key);
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .py(px(10.))
+            .child(div().w_full().flex().justify_center().when_some(
+                self.math_images.get(&key).and_then(|image| image.clone()),
+                |body, image| {
+                    let max_width = 620.0;
+                    let scale = (max_width / image.point_width()).min(1.25);
+                    body.child(
+                        img(image.path.clone())
+                            .w(px(image.point_width() * scale))
+                            .h(px(image.point_height() * scale)),
+                    )
+                },
+            ));
+        if self.math_images.get(&key).is_none() {
+            card = card.child(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(theme::ui_text(9.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(latex.to_string()),
+            );
+        }
+        card = card.child(
+            div()
+                .id(ElementId::Name(format!("paper-math-source-{index}").into()))
+                .h(px(18.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .rounded(px(theme::RADIUS_CHIP))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .on_click({
+                    let key = key.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        if !this.rich_source_open.remove(&key) {
+                            this.rich_source_open.insert(key.clone());
+                        }
+                        cx.notify();
+                    })
+                })
+                .child(
+                    div()
+                        .text_size(theme::ui_text(8.5))
+                        .text_color(rgb(theme::colors().muted))
+                        .child(if open {
+                            tr!("收起源码", "Hide source")
+                        } else {
+                            tr!("编辑公式", "Edit formula")
+                        }),
+                ),
+        );
+        if open {
+            card = card.child(self.label_chip(env));
+            card = card.child(self.source_card(&format!("math-{index}"), latex));
+        }
+        card
+    }
+
+    fn figure_block(
+        &self,
+        images: &[PathBuf],
+        caption: Option<&[Inline]>,
+        label: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .pb(px(14.));
+        for image in images {
+            let path = resolve_figure_path(&self.dir, image);
+            match path {
+                Some(path) if is_thumbnail_path(&path) => {
+                    if let Ok((width, height)) = image::image_dimensions(&path) {
+                        let max_width = 620.0;
+                        let max_height = 420.0;
+                        let scale = (max_width / width as f32)
+                            .min(max_height / height as f32)
+                            .min(1.0);
+                        card = card.child(
+                            img(path)
+                                .rounded_sm()
+                                .shadow_sm()
+                                .w(px(width as f32 * scale))
+                                .h(px(height as f32 * scale)),
+                        );
+                    }
+                }
+                Some(path) => {
+                    card = card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .bg(rgb(theme::colors().panel_alt))
+                            .child(ui::icon("file-text", 12., theme::colors().muted))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::ui_text(9.))
+                                    .text_color(rgb(theme::colors().muted))
+                                    .child(
+                                        path.file_name()
+                                            .map(|name| name.to_string_lossy().to_string())
+                                            .unwrap_or_default(),
+                                    ),
+                            ),
+                    );
+                }
+                None => {
+                    card = card.child(
+                        div()
+                            .text_size(theme::ui_text(9.))
+                            .text_color(rgb(theme::colors().red))
+                            .child(tr!(
+                                format!("找不到插图：{}", image.display()),
+                                format!("Missing figure: {}", image.display())
+                            )),
+                    );
+                }
+            }
+        }
+        if let Some(caption) = caption {
+            card = card.child(
+                div()
+                    .max_w(px(620.))
+                    .flex()
+                    .justify_center()
+                    .text_size(theme::ui_text(9.5))
+                    .line_height(theme::ui_text(14.))
+                    .text_color(rgb(theme::colors().muted))
+                    .child(inline_plain(caption)),
+            );
+        }
+        if let Some(label) = label {
+            card = card.child(self.label_chip(label));
+        }
+        let _ = cx;
+        card
+    }
+
+    fn label_chip(&self, label: &str) -> Div {
+        div()
+            .h(px(16.))
+            .px(px(5.))
+            .flex()
+            .items_center()
+            .rounded(px(3.))
+            .bg(rgb(theme::colors().panel_alt))
+            .font_family(theme::MONO)
+            .text_size(theme::ui_text(8.))
+            .text_color(rgb(theme::colors().faint))
+            .child(label.to_string())
+    }
+
+    fn source_card(&self, key: &str, source: &str) -> impl IntoElement {
+        div()
+            .id(ElementId::Name(format!("paper-source-{key}").into()))
+            .w_full()
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .p(px(10.))
+            .rounded(px(theme::RADIUS_CONTROL))
+            .bg(rgb(theme::colors().panel_alt))
+            .border_1()
+            .border_color(rgb(theme::colors().border_soft))
+            .font_family(theme::MONO)
+            .text_size(theme::ui_text(8.5))
+            .line_height(theme::ui_text(13.))
+            .text_color(rgb(theme::colors().muted))
+            .child(source.to_string())
     }
 
     fn preview_pane(&mut self, full_width: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1423,6 +3109,309 @@ impl PaperWorkspace {
     }
 }
 
+impl PaperWorkspace {
+    fn merge_overlay(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(session) = &self.merge_session else {
+            return div().id("paper-merge-empty");
+        };
+        let mut conflict_list = div().w_full().flex().flex_col().gap_2();
+        for (index, conflict) in session.outcome.conflicts.iter().enumerate() {
+            let choice = session.choices.get(index);
+            let ours_selected = matches!(choice, Some(papers::merge::Resolution::Ours));
+            let theirs_selected = matches!(choice, Some(papers::merge::Resolution::Theirs));
+            let mut comparison = div()
+                .w_full()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(self.merge_choice_button(
+                            index,
+                            tr!("我的修改", "My edit"),
+                            ours_selected,
+                            conflict.ours.clone(),
+                            papers::merge::Resolution::Ours,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(96.))
+                                .overflow_hidden()
+                                .rounded(px(theme::RADIUS_CHIP))
+                                .bg(rgb(theme::colors().panel_alt))
+                                .p(px(6.))
+                                .font_family(theme::MONO)
+                                .text_size(theme::ui_text(8.))
+                                .line_height(theme::ui_text(11.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(conflict.ours.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(self.merge_choice_button(
+                            index,
+                            tr!("最新保存", "Latest saved"),
+                            theirs_selected,
+                            conflict.theirs.clone(),
+                            papers::merge::Resolution::Theirs,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(96.))
+                                .overflow_hidden()
+                                .rounded(px(theme::RADIUS_CHIP))
+                                .bg(rgb(theme::colors().panel_alt))
+                                .p(px(6.))
+                                .font_family(theme::MONO)
+                                .text_size(theme::ui_text(8.))
+                                .line_height(theme::ui_text(11.))
+                                .text_color(rgb(theme::colors().muted))
+                                .child(conflict.theirs.clone()),
+                        ),
+                );
+            comparison = comparison.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_size(theme::ui_text(8.))
+                    .text_color(rgb(theme::colors().faint))
+                    .child(format!("#{}", index + 1)),
+            );
+            conflict_list = conflict_list.child(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .bg(rgb(theme::colors().panel_alt))
+                    .child(comparison),
+            );
+        }
+        let manual = session.manual_editor.is_some();
+        let mut body = div()
+        .id("paper-merge-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_size(theme::ui_text(9.))
+                .text_color(rgb(theme::colors().muted))
+                .child(tr!(
+                    format!(
+                        "外部保存了新的源码，{} 处修改需要选择。其余修改已自动合并。",
+                        session.outcome.conflicts.len()
+                    ),
+                    format!(
+                        "The file changed on disk. Choose per conflict; {} conflicting region(s).",
+                        session.outcome.conflicts.len()
+                    )
+                )),
+        )
+        .child(conflict_list);
+        if let Some(editor) = &session.manual_editor {
+            body = body.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border_soft))
+                    .bg(rgb(theme::colors().panel))
+                    .p(px(6.))
+                    .child(
+                        Textarea::new(editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .min_h(px(220.))
+                            .font_family(theme::MONO)
+                            .text_size(theme::ui_text(9.5)),
+                    ),
+            );
+        }
+        div()
+            .id("paper-merge-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000a0))
+            .child(
+                div()
+                    .w(px(720.))
+                    .max_h(relative(0.82))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(theme::RADIUS_CARD))
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .bg(rgb(theme::colors().panel))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(42.))
+                            .flex_shrink_0()
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(11.))
+                                    .font_weight(theme::semibold())
+                                    .text_color(rgb(theme::colors().text_strong))
+                                    .child(tr!("合并外部修改", "Merge external edits")),
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(rgb(theme::colors().border_soft))
+                            .child(
+                                div()
+                                    .id("paper-merge-manual")
+                                    .h(px(24.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_merge_manual(window, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(9.))
+                                            .text_color(rgb(theme::colors().accent))
+                                            .child(if manual {
+                                                tr!("使用自动结果", "Use automatic result")
+                                            } else {
+                                                tr!("手动编辑合并结果", "Edit merged text")
+                                            }),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("paper-merge-later")
+                                    .h(px(24.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_merge(cx)))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(9.))
+                                            .text_color(rgb(theme::colors().muted))
+                                            .child(tr!("稍后处理", "Later")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paper-merge-apply")
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(theme::RADIUS_CHIP))
+                                    .bg(rgb(theme::colors().accent))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_merge(window, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ui_text(9.))
+                                            .text_color(rgb(theme::colors().bg))
+                                            .child(tr!("合并并推送", "Merge & push")),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn merge_choice_button(
+        &self,
+        index: usize,
+        label: &'static str,
+        selected: bool,
+        _preview: String,
+        resolution: papers::merge::Resolution,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(ElementId::Name(
+                format!("paper-merge-choice-{index}-{}", label).into(),
+            ))
+            .h(px(22.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(theme::RADIUS_CHIP))
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::colors().accent
+            } else {
+                theme::colors().border_soft
+            }))
+            .bg(rgb(if selected {
+                theme::colors().selection
+            } else {
+                theme::colors().panel
+            }))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_merge_choice(index, resolution.clone(), cx)
+            }))
+            .child(
+                div()
+                    .text_size(theme::ui_text(8.5))
+                    .text_color(rgb(if selected {
+                        theme::colors().accent
+                    } else {
+                        theme::colors().muted
+                    }))
+                    .child(label),
+            )
+    }
+}
+
 impl Render for PaperWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = div().flex().flex_row().flex_1().min_h(px(0.));
@@ -1452,16 +3441,28 @@ impl Render for PaperWorkspace {
             .flex()
             .flex_col()
             .bg(rgb(theme::colors().bg))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
                 let with_command = modifiers.platform || modifiers.control;
                 match event.keystroke.key.as_str() {
                     "enter" if with_command => {
-                        this.compile(cx);
+                        if this.editing_block.is_some() {
+                            this.commit_block_edit(window, cx);
+                        } else {
+                            this.compile(cx);
+                        }
                         cx.stop_propagation();
                     }
                     "s" if with_command => {
-                        this.save(cx);
+                        if this.view_mode == PaperViewMode::Rich {
+                            this.push_edits(window, cx);
+                        } else {
+                            this.save(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" if this.editing_block.is_some() => {
+                        this.cancel_block_edit(cx);
                         cx.stop_propagation();
                     }
                     "escape" if this.engine_menu_open || this.layout_menu_open => {
@@ -1484,8 +3485,176 @@ impl Render for PaperWorkspace {
         if self.layout_menu_open {
             page = page.child(self.layout_menu_overlay(cx));
         }
+        if self.merge_session.is_some() {
+            page = page.child(self.merge_overlay(cx));
+        }
         page
     }
+}
+
+fn clamp_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Map an LSP line/UTF-16-column position onto a byte offset.
+fn line_column_offset(text: &str, line: usize, column: usize) -> usize {
+    let mut offset = 0;
+    for (index, value) in text.split('\n').enumerate() {
+        if index == line {
+            let mut units = 0;
+            for (byte, character) in value.char_indices() {
+                if units >= column {
+                    return offset + byte;
+                }
+                units += character.len_utf16();
+            }
+            return offset + value.len();
+        }
+        offset += value.len() + 1;
+    }
+    text.len()
+}
+
+fn math_key(latex: &str, display: bool) -> String {
+    format!(
+        "{}:{:06x}:{}",
+        if display { 'd' } else { 'i' },
+        theme::colors().text,
+        latex
+    )
+}
+
+fn push_math(
+    latex: &str,
+    display: bool,
+    requests: &mut Vec<(String, String, bool)>,
+    seen: &mut HashSet<String>,
+) {
+    let key = math_key(latex, display);
+    if seen.insert(key.clone()) {
+        requests.push((key, latex.to_string(), display));
+    }
+}
+
+fn collect_math(
+    runs: &[Inline],
+    requests: &mut Vec<(String, String, bool)>,
+    seen: &mut HashSet<String>,
+) {
+    for run in runs {
+        match run {
+            Inline::Math { latex } => push_math(latex, false, requests, seen),
+            Inline::Footnote(inner) => collect_math(inner, requests, seen),
+            _ => {}
+        }
+    }
+}
+
+/// Flatten inline runs to a single line of text for headings and captions.
+fn inline_plain(runs: &[Inline]) -> String {
+    let mut text = String::new();
+    for run in runs {
+        match run {
+            Inline::Text { text: value, .. } => text.push_str(value),
+            Inline::Math { latex } => {
+                text.push('$');
+                text.push_str(latex);
+                text.push('$');
+            }
+            Inline::Cite { keys } => {
+                text.push('[');
+                text.push_str(keys);
+                text.push(']');
+            }
+            Inline::Ref { target } => {
+                text.push('(');
+                text.push_str(target);
+                text.push(')');
+            }
+            Inline::Footnote(inner) => {
+                text.push('（');
+                text.push_str(&inline_plain(inner));
+                text.push('）');
+            }
+            Inline::LineBreak => text.push(' '),
+        }
+    }
+    text
+}
+
+/// Split prose into wrapping units: words, whitespace and single CJK glyphs.
+fn flow_tokens(text: &str) -> Vec<(String, bool)> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, tokens: &mut Vec<(String, bool)>| {
+        if !word.is_empty() {
+            tokens.push((std::mem::take(word), false));
+        }
+    };
+    for character in text.chars() {
+        if character.is_whitespace() {
+            flush(&mut word, &mut tokens);
+            tokens.push((character.to_string(), true));
+        } else if is_cjk(character) {
+            flush(&mut word, &mut tokens);
+            tokens.push((character.to_string(), false));
+        } else {
+            word.push(character);
+        }
+    }
+    flush(&mut word, &mut tokens);
+    tokens
+}
+
+fn is_cjk(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x2E80..=0x2EFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x31C0..=0x31EF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn is_thumbnail_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )
+        })
+}
+
+/// Resolve an `\includegraphics` path against the paper folder, trying the
+/// extensions LaTeX would accept when the source omits one.
+fn resolve_figure_path(dir: &Path, image: &Path) -> Option<PathBuf> {
+    let candidate = if image.is_absolute() {
+        image.to_path_buf()
+    } else {
+        dir.join(image)
+    };
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.extension().is_none() {
+        for extension in ["png", "jpg", "jpeg", "pdf"] {
+            let with_extension = candidate.with_extension(extension);
+            if with_extension.is_file() {
+                return Some(with_extension);
+            }
+        }
+    }
+    None
 }
 
 /// Where rendered preview pages are cached. They stay out of the synced

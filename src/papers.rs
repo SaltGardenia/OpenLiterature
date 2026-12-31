@@ -15,6 +15,12 @@ use std::time::Instant;
 
 use crate::i18n::tr;
 
+pub mod math;
+pub mod merge;
+pub mod revision;
+pub mod tex;
+pub mod tidy;
+
 /// Dedicated storage for papers. It sits next to `items/` and `config/` in the
 /// single-root workspace, so Git and object sync carry it along with the
 /// library.
