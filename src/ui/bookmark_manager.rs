@@ -410,8 +410,13 @@ impl BookmarkManagerPage {
                 .gap_2()
                 .rounded(px(4.))
                 .cursor_pointer()
-                .when(selected, |row| row.bg(rgb(theme::colors().selection)))
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .when(selected, |row| {
+                    row.bg(rgb(theme::colors().selection))
+                        .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                })
+                .when(!selected, |row| {
+                    row.hover(|style| style.bg(rgb(theme::colors().hover)))
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.selected_folder = None;
                     this.selected = None;
@@ -485,8 +490,13 @@ impl BookmarkManagerPage {
                     .gap_1()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .when(selected, |row| row.bg(rgb(theme::colors().selection)))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(selected, |row| {
+                        row.bg(rgb(theme::colors().selection))
+                            .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!selected, |row| {
+                        row.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_folder = Some(click_id.clone());
                         this.selected = None;
@@ -641,8 +651,13 @@ impl BookmarkManagerPage {
             .gap_2()
             .rounded(px(4.))
             .cursor_pointer()
-            .when(selected, |row| row.bg(rgb(theme::colors().selection)))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(selected, |row| {
+                row.bg(rgb(theme::colors().selection))
+                    .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+            })
+            .when(!selected, |row| {
+                row.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.selected = Some(click_id.clone());
                 if is_folder {

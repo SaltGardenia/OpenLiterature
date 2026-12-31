@@ -58,14 +58,14 @@ pub const LIGHT: Palette = Palette {
     bg: 0xf7f7f9,
     tab_active: 0xf7f7f9,
     panel: 0xfbfbfc,
-    panel_alt: 0xf1f1f4,
+    panel_alt: 0xeef0f4,
     elevated: 0xffffff,
-    hover: 0xeeeef2,
-    active: 0xe5e5ea,
-    border: 0xdcdce2,
-    border_soft: 0xebebf0,
+    hover: 0xe1e4eb,
+    active: 0xd2d7e1,
+    border: 0xd5d8e0,
+    border_soft: 0xe4e6ec,
     selection: 0xdbe8fb,
-    selection_hover: 0xcbdaf6,
+    selection_hover: 0xbdd3f5,
 
     text: 0x3a3a41,
     text_strong: 0x141418,
@@ -92,14 +92,14 @@ pub const DARK: Palette = Palette {
     bg: 0x1b1b1d,
     tab_active: 0x1b1b1d,
     panel: 0x1e1e20,
-    panel_alt: 0x212124,
-    elevated: 0x27272b,
-    hover: 0x28282d,
-    active: 0x33333a,
-    border: 0x2f2f35,
-    border_soft: 0x252529,
+    panel_alt: 0x232327,
+    elevated: 0x2d2d33,
+    hover: 0x36363d,
+    active: 0x42424b,
+    border: 0x3a3a42,
+    border_soft: 0x2c2c31,
     selection: 0x1d3550,
-    selection_hover: 0x23405f,
+    selection_hover: 0x26486e,
 
     text: 0xd6d6da,
     text_strong: 0xf1f1f3,
@@ -208,7 +208,7 @@ pub const THEMES: &[ThemeChoice] = &[
             border: 0xc9c9ca,
             border_soft: 0xdfdfe0,
             selection: 0xcbcdf6,
-            selection_hover: 0xcacaca,
+            selection_hover: 0xb9bcea,
             text: 0x242529,
             text_strong: 0x242529,
             muted: 0x58585a,
@@ -278,7 +278,7 @@ pub const THEMES: &[ThemeChoice] = &[
             border: 0xcfd1d2,
             border_soft: 0xdfe0e1,
             selection: 0xc4daf6,
-            selection_hover: 0xcfd0d2,
+            selection_hover: 0xa9c8ed,
             text: 0x5c6166,
             text_strong: 0x5c6166,
             muted: 0x8b8e92,
@@ -313,7 +313,7 @@ pub const THEMES: &[ThemeChoice] = &[
             border: 0x53565d,
             border_soft: 0x43464f,
             selection: 0x24556f,
-            selection_hover: 0x53565d,
+            selection_hover: 0x2f6785,
             text: 0xcccac2,
             text_strong: 0xcccac2,
             muted: 0x9a9a98,
@@ -383,7 +383,7 @@ pub const THEMES: &[ThemeChoice] = &[
             border: 0xc8b899,
             border_soft: 0xddcca7,
             selection: 0xadc5cc,
-            selection_hover: 0xc8b899,
+            selection_hover: 0x94b3bc,
             text: 0x282828,
             text_strong: 0x282828,
             muted: 0x5f5650,
@@ -959,6 +959,51 @@ mod tests {
         set_theme("not-a-theme");
         assert_eq!(active_theme().id, "light");
         set_theme(original);
+    }
+
+    fn relative_luminance(color: u32) -> f64 {
+        fn channel(value: u32) -> f64 {
+            let value = value as f64 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel((color >> 16) & 0xff)
+            + 0.7152 * channel((color >> 8) & 0xff)
+            + 0.0722 * channel(color & 0xff)
+    }
+
+    fn contrast_ratio(left: u32, right: u32) -> f64 {
+        let left = relative_luminance(left);
+        let right = relative_luminance(right);
+        (left.max(right) + 0.05) / (left.min(right) + 0.05)
+    }
+
+    #[test]
+    fn interaction_states_stay_visibly_distinct_in_every_theme() {
+        // Hover and pressed states are painted over panel_alt in tab strips,
+        // sidebars and settings navigation. If they collapse into that
+        // surface the control gives no feedback at all.
+        for theme in THEMES {
+            let palette = theme.palette;
+            assert!(
+                contrast_ratio(palette.panel_alt, palette.hover) >= 1.10,
+                "{} hover is too close to panel_alt",
+                theme.id
+            );
+            assert!(
+                contrast_ratio(palette.panel_alt, palette.active) >= 1.10,
+                "{} active is too close to panel_alt",
+                theme.id
+            );
+            assert!(
+                contrast_ratio(palette.selection, palette.selection_hover) >= 1.10,
+                "{} selected hover is too close to selection",
+                theme.id
+            );
+        }
     }
 
     #[test]

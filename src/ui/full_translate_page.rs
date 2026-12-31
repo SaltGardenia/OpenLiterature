@@ -848,7 +848,12 @@ impl FullTranslatePage {
             } else {
                 theme::colors().border_soft
             }))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(active, |element| {
+                element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+            })
+            .when(!active, |element| {
+                element.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.set_section(section, cx)))
             .child(
                 div()
@@ -1442,7 +1447,12 @@ impl FullTranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_coco_target(code, cx);
                     }))
@@ -1629,7 +1639,12 @@ impl FullTranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_coco_output(value, cx);
                     }))
@@ -1693,7 +1708,12 @@ impl FullTranslatePage {
                                 theme::colors().border_soft
                             }))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .when(auto_open, |element| {
+                                element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                            })
+                            .when(!auto_open, |element| {
+                                element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_coco_auto_open(cx)))
                             .when(auto_open, |style| {
                                 style.child(ui::icon("check", 9., theme::colors().accent))
@@ -2119,7 +2139,12 @@ impl FullTranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_target(code, cx)))
                     .child(
                         div()
@@ -2159,7 +2184,12 @@ impl FullTranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_layout(value, cx)))
                     .child(
                         div()
@@ -2200,7 +2230,12 @@ impl FullTranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_output(value, cx)))
                     .child(
                         div()
@@ -2250,7 +2285,12 @@ impl FullTranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle, cx)))
                     .when(active, |style| {
                         style.child(ui::icon("check", 9., theme::colors().accent))

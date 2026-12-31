@@ -864,9 +864,13 @@ impl Render for GraphView {
                             .rounded_sm()
                             .cursor_pointer()
                             .when(self.settings_open, |button| {
-                                button.bg(rgb(theme::colors().active))
+                                button
+                                    .bg(rgb(theme::colors().selection))
+                                    .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
                             })
-                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .when(!self.settings_open, |button| {
+                                button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                            })
                             .tooltip(tooltip(tr!("外观与力度", "Appearance & forces")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_open = !this.settings_open;

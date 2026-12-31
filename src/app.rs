@@ -13616,9 +13616,13 @@ impl OpenLiterature {
                     .rounded_sm()
                     .cursor_pointer()
                     .when(selected, |element| {
-                        element.bg(rgb(theme::colors().selection))
+                        element
+                            .bg(rgb(theme::colors().selection))
+                            .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
                     })
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(!selected, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.tag_filter.remove(&filter_name) {
                             this.tag_filter.insert(filter_name.clone());
@@ -14282,9 +14286,14 @@ impl OpenLiterature {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .when(selected, |button| {
-                        button.bg(rgb(theme::colors().elevated)).shadow_sm()
+                        button
+                            .bg(rgb(theme::colors().elevated))
+                            .shadow_sm()
+                            .hover(|style| style.bg(rgb(theme::colors().selection)))
                     })
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(!selected, |button| {
+                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.sidebar_scope != scope {
                             this.sidebar_scope = scope;
@@ -14562,6 +14571,7 @@ impl OpenLiterature {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
         let active = self.paper_tab_active(&row.path);
         let selected = self.paper_selected_dir == row.path;
+        let selected_row = active || (selected && is_dir);
         let icon_name = if is_dir {
             if expanded { "folder-open" } else { "folder" }
         } else if is_tex {
@@ -14586,14 +14596,17 @@ impl OpenLiterature {
             .pl(px(6. + row.depth as f32 * 12.))
             .pr(px(6.))
             .rounded_sm()
-            .bg(if active {
+            .bg(if selected_row {
                 rgb(theme::colors().selection)
-            } else if selected && is_dir {
-                rgb(theme::colors().active)
             } else {
                 rgba(0x00000000)
             })
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(selected_row, |row| {
+                row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+            })
+            .when(!selected_row, |row| {
+                row.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .cursor_pointer()
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.paper_menu = Some(PaperMenu {
@@ -17135,6 +17148,7 @@ impl OpenLiterature {
         };
         let selected = self.selected_dir == entry.path;
         let tree_selected = self.tree_selection.contains(&entry.path);
+        let selected_row = tree_selected || active_item || (selected && is_dir);
         let renaming = self.inline_edit.as_ref().is_some_and(|edit| {
             edit.kind == InlineKind::Rename && edit.path.as_ref() == Some(&entry.path)
         });
@@ -17160,16 +17174,17 @@ impl OpenLiterature {
             .pl(px(6.))
             .pr(px(6.))
             .rounded_sm()
-            .bg(if tree_selected {
+            .bg(if selected_row {
                 rgb(theme::colors().selection)
-            } else if active_item {
-                rgb(theme::colors().selection)
-            } else if selected && is_dir {
-                rgb(theme::colors().active)
             } else {
                 rgba(0x00000000)
             })
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(selected_row, |row| {
+                row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+            })
+            .when(!selected_row, |row| {
+                row.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .cursor_pointer()
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.open_tree_menu(
@@ -18907,8 +18922,14 @@ impl OpenLiterature {
                 let active = !self.tag_filter.is_empty();
                 cell = cell
                     .cursor_pointer()
-                    .when(active, |element| element.bg(rgb(theme::colors().selection)))
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element
+                            .bg(rgb(theme::colors().selection))
+                            .hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -21552,7 +21573,12 @@ impl OpenLiterature {
                         theme::colors().elevated
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(selected, |chip| {
+                        chip.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!selected, |chip| {
+                        chip.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.apply_item_type(item_id, item_type.clone(), cx);
                     }))
@@ -22646,7 +22672,12 @@ impl OpenLiterature {
                         } else {
                             rgba(0x00000000)
                         })
-                        .hover(|style| style.bg(rgb(theme::colors().hover)))
+                        .when(selected, |row| {
+                            row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                        })
+                        .when(!selected, |row| {
+                            row.hover(|style| style.bg(rgb(theme::colors().hover)))
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_search_hit(hit_for_click.clone(), window, cx);
@@ -23737,7 +23768,12 @@ impl OpenLiterature {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |row| {
+                        row.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |row| {
+                        row.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = section;
                         cx.notify();
@@ -26841,7 +26877,14 @@ impl OpenLiterature {
                                 } else {
                                     rgba(0x00000000)
                                 })
-                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .when(selected, |row| {
+                                    row.hover(|style| {
+                                        style.bg(rgb(theme::colors().selection_hover))
+                                    })
+                                })
+                                .when(!selected, |row| {
+                                    row.hover(|style| style.bg(rgb(theme::colors().hover)))
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_palette(window, cx);
@@ -26914,7 +26957,14 @@ impl OpenLiterature {
                                 } else {
                                     rgba(0x00000000)
                                 })
-                                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                .when(selected, |row| {
+                                    row.hover(|style| {
+                                        style.bg(rgb(theme::colors().selection_hover))
+                                    })
+                                })
+                                .when(!selected, |row| {
+                                    row.hover(|style| style.bg(rgb(theme::colors().hover)))
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_palette(window, cx);

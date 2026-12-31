@@ -896,7 +896,12 @@ impl TranslatePage {
                         theme::colors().border_soft
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .when(active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                    })
+                    .when(!active, |element| {
+                        element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_target(code, cx)))
                     .child(
                         div()
@@ -957,7 +962,12 @@ impl TranslatePage {
                     theme::colors().border_soft
                 }))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
+                .when(active, |element| {
+                    element.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+                })
+                .when(!active, |element| {
+                    element.hover(|style| style.bg(rgb(theme::colors().hover)))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(action, cx)))
                 .when(active, |style| {
                     style.child(ui::icon("check", 9., theme::colors().accent))

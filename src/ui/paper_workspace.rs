@@ -2604,7 +2604,12 @@ impl PaperWorkspace {
             } else {
                 theme::colors().panel_alt
             }))
-            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .when(open, |chip| {
+                chip.hover(|style| style.bg(rgb(theme::colors().selection_hover)))
+            })
+            .when(!open, |chip| {
+                chip.hover(|style| style.bg(rgb(theme::colors().hover)))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.revision_open = (this.revision_open != Some(index)).then_some(index);
                 cx.notify();
@@ -3364,10 +3369,15 @@ impl PaperWorkspace {
                     .items_center()
                     .rounded(px(4.))
                     .when(selected, |button| {
-                        button.bg(rgb(theme::colors().elevated)).shadow_sm()
+                        button
+                            .bg(rgb(theme::colors().elevated))
+                            .shadow_sm()
+                            .hover(|style| style.bg(rgb(theme::colors().selection)))
+                    })
+                    .when(!selected, |button| {
+                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::colors().hover)))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_view_mode(mode, cx)))
                     .child(
                         div()
@@ -3505,9 +3515,14 @@ impl PaperWorkspace {
                                     .rounded(px(4.))
                                     .cursor_pointer()
                                     .when(selected, |button| {
-                                        button.bg(rgb(theme::colors().elevated)).shadow_sm()
+                                        button
+                                            .bg(rgb(theme::colors().elevated))
+                                            .shadow_sm()
+                                            .hover(|style| style.bg(rgb(theme::colors().selection)))
                                     })
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .when(!selected, |button| {
+                                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.revision_view = view;
                                         cx.notify();
@@ -4462,9 +4477,13 @@ impl PaperWorkspace {
                                     .rounded(px(theme::RADIUS_CHIP))
                                     .cursor_pointer()
                                     .when(self.selection_box, |button| {
-                                        button.bg(rgb(theme::colors().selection))
+                                        button.bg(rgb(theme::colors().selection)).hover(|style| {
+                                            style.bg(rgb(theme::colors().selection_hover))
+                                        })
                                     })
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    .when(!self.selection_box, |button| {
+                                        button.hover(|style| style.bg(rgb(theme::colors().hover)))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.selection_box = !this.selection_box;
                                         cx.notify();
