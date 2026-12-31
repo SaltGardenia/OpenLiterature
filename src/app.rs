@@ -2227,7 +2227,6 @@ struct OpenLiterature {
     /// Paper folder whose tab should reload from disk after an Overleaf sync.
     /// The async sync task has no window, so the render pass performs reload.
     pending_paper_reload: Option<PathBuf>,
-    pending_paper_language: Option<i18n::Lang>,
     /// Last tab drawn by the render pass. Re-entering a reading tab refreshes
     /// its Markdown pane from disk.
     rendered_active_tab: Option<u64>,
@@ -3092,7 +3091,6 @@ impl OpenLiterature {
             pending_reading_mode: None,
             pending_paper_open: None,
             pending_paper_reload: None,
-            pending_paper_language: None,
             rendered_active_tab: Some(1),
             columns: load_columns(),
             column_resize: None,
@@ -5755,10 +5753,6 @@ impl OpenLiterature {
                         cx.notify();
                     }
                     PaperEvent::Error(error) => this.set_status(error.clone(), cx),
-                    PaperEvent::SetLanguage(language) => {
-                        this.pending_paper_language = Some(*language);
-                        cx.notify();
-                    }
                     PaperEvent::AskAi {
                         text,
                         page,
@@ -11792,9 +11786,6 @@ impl OpenLiterature {
 
 impl Render for OpenLiterature {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(language) = self.pending_paper_language.take() {
-            self.set_language(language, window, cx);
-        }
         if self.pending_open_settings {
             self.pending_open_settings = false;
             self.open_settings(window, cx);
