@@ -16812,12 +16812,12 @@ impl OpenLiterature {
                 self.expanded_paper_dirs.remove(&path);
                 self.papers_dirty = true;
                 self.remove_overleaf_bindings(&path);
-                self.set_status(tr!("已移入 papers/.trash", "Moved to papers/.trash"), cx);
+                self.set_status(tr!("已移入回收站", "Moved to Trash"), cx);
             }
             Err(error) => self.set_status(
                 tr!(
-                    format!("删除失败：{error}"),
-                    format!("Delete failed: {error}")
+                    format!("移入回收站失败：{error}"),
+                    format!("Could not move it to the Trash: {error}")
                 ),
                 cx,
             ),
@@ -16882,7 +16882,7 @@ impl OpenLiterature {
         entries.push((
             PaperAction::Delete,
             "trash",
-            tr!("移到 .trash", "Move to .trash"),
+            tr!("移入回收站", "Move to Trash"),
             true,
         ));
         entries.push((
@@ -24743,7 +24743,7 @@ impl OpenLiterature {
                                                     .text_size(theme::ui_text(9.5))
                                                     .font_weight(theme::semibold())
                                                     .text_color(rgb(theme::colors().red))
-                                                    .child(tr!("全部删除", "Delete all")),
+                                                    .child(tr!("永久删除全部", "Delete all forever")),
                                             ),
                                     )
                             })
