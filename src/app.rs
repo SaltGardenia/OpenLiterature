@@ -21184,7 +21184,6 @@ impl OpenLiterature {
                         let selected = this.selected == Some(item.id);
                         let item_id = item.id;
                         let pdf = item.has_pdf();
-                        let type_color = theme::item_type_color(&item.item_type);
                         let mut row = div()
                             .id(ElementId::named_usize("item-row", index))
                             .h(px(34.))
@@ -21223,14 +21222,6 @@ impl OpenLiterature {
                                     .items_center()
                                     .gap_2()
                                     .px(px(10.))
-                                    .child(
-                                        div()
-                                            .w(px(3.))
-                                            .h(px(16.))
-                                            .flex_shrink_0()
-                                            .rounded_sm()
-                                            .bg(rgb(type_color)),
-                                    )
                                     .child(
                                         div()
                                             .flex_1()
