@@ -12211,7 +12211,7 @@ impl OpenLiterature {
         div()
             .id("sidebar-toggle")
             .w(px(28.))
-            .h(px(26.))
+            .h(px(28.))
             .mr(px(2.))
             .flex_shrink_0()
             .flex()
@@ -12231,7 +12231,7 @@ impl OpenLiterature {
             }))
             .child(ui::icon(
                 if open { "panel-left" } else { "panel-right" },
-                14.,
+                16.,
                 theme::colors().muted,
             ))
     }
@@ -12248,8 +12248,8 @@ impl OpenLiterature {
         });
         let mut button = div()
             .id("titlebar-overview")
-            .h(px(24.))
-            .w(px(24.))
+            .h(px(28.))
+            .w(px(28.))
             .ml(px(2.))
             .flex_shrink_0()
             .flex()
@@ -12268,7 +12268,7 @@ impl OpenLiterature {
             }))
             .child(ui::icon(
                 "table",
-                12.,
+                15.,
                 if overview_active {
                     theme::colors().accent
                 } else {
@@ -12383,8 +12383,8 @@ impl OpenLiterature {
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         gpui::img("branding/icon-256.png".to_string())
-                            .size(px(18.))
-                            .rounded(px(4.5))
+                            .size(px(20.))
+                            .rounded(px(5.))
                             .overflow_hidden(),
                     ),
             )
@@ -14297,8 +14297,8 @@ impl OpenLiterature {
         };
         let mut trash = div()
             .id("titlebar-trash")
-            .h(px(24.))
-            .w(px(24.))
+            .h(px(28.))
+            .w(px(28.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -14310,7 +14310,7 @@ impl OpenLiterature {
             .on_click(cx.listener(|this, _, _, cx| this.open_trash_tab(cx)))
             .child(ui::icon(
                 "trash",
-                12.,
+                15.,
                 if trash_active {
                     theme::colors().accent
                 } else {
@@ -14331,8 +14331,8 @@ impl OpenLiterature {
             .child(
                 div()
                     .id("titlebar-sync-all")
-                    .h(px(24.))
-                    .w(px(24.))
+                    .h(px(28.))
+                    .w(px(28.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -14349,7 +14349,7 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, window, cx| this.request_sync(window, cx)))
                     .child(ui::icon(
                         "refresh",
-                        12.,
+                        15.,
                         if self.sync_busy {
                             theme::colors().accent
                         } else {
