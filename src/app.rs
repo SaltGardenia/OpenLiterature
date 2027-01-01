@@ -11474,65 +11474,6 @@ impl OpenLiterature {
             ))
     }
 
-    /// One text-only entry in the titlebar menu bar. The active indicator is
-    /// the accent text color only: no underline, border, or filled tab
-    /// background.
-    fn menu_bar_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        active: bool,
-        index: usize,
-        cx: &mut Context<Self>,
-        on_press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let spans = self.menu_spans.clone();
-        div()
-            .on_children_prepainted(move |bounds, _, _| {
-                if let Some(label) = bounds.first() {
-                    spans.borrow_mut().insert(
-                        index,
-                        (
-                            f32::from(label.origin.x) - 7.0,
-                            f32::from(label.size.width) + 14.0,
-                        ),
-                    );
-                }
-            })
-            .id(id)
-            .h(px(27.))
-            .px(px(7.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_size(theme::ui_text(10.5))
-            .text_color(rgb(if active {
-                theme::colors().accent
-            } else {
-                theme::colors().text
-            }))
-            .hover(|style| {
-                style.text_color(rgb(if active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().text_strong
-                }))
-            })
-            // Titlebar items act on mouse-down, the way Zed's menu bar does:
-            // the label answers the moment the button goes down instead of
-            // waiting for a matched press/release pair, and the press never
-            // reaches the window's titlebar drag handling.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    on_press(this, window, cx);
-                }),
-            )
-            .child(label)
-    }
-
     /// A titlebar menu label that owns a text-only dropdown. Pressing it toggles
     /// the dropdown; once one dropdown is open, hovering another label switches
     /// to it — the same contract as Zed's menu bar.
@@ -12221,6 +12162,51 @@ impl OpenLiterature {
             ))
     }
 
+    /// The 总览 entry, which used to be the first label of the titlebar menu
+    /// bar. It is an icon now, sitting with the sync controls so the menu bar
+    /// holds dropdowns only.
+    fn titlebar_overview_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let overview_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| tab.kind == PageKind::Library)
+        });
+        let mut button = div()
+            .id("titlebar-overview")
+            .h(px(24.))
+            .w(px(24.))
+            .ml(px(2.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::RADIUS_CHIP))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("总览", "Overview")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.search_menu_open = false;
+                // The overview page and the dropdowns share the titlebar, so
+                // opening it puts any open menu away.
+                this.close_top_menu(cx);
+                this.ensure_library_tab(cx);
+            }))
+            .child(ui::icon(
+                "table",
+                12.,
+                if overview_active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().muted
+                },
+            ));
+        if overview_active {
+            button = button.bg(rgb(theme::colors().selection));
+        }
+        button
+    }
+
     fn render_top_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let search_focused = self
             .search_input
@@ -12229,15 +12215,6 @@ impl OpenLiterature {
             .is_focused(window);
         let search_shortcut =
             self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
-        let active_kind = self.active_tab.and_then(|id| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| &tab.kind)
-        });
-        let idle_menu = self.open_top_menu.is_none();
-        let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
-        let overview_active = page_is(&PageKind::Library);
         let mut menu_bar = div()
             .flex()
             .items_center()
@@ -12262,20 +12239,6 @@ impl OpenLiterature {
                 this.sync_top_menu_pointer(cx);
             }));
         menu_bar = menu_bar
-            .child(self.menu_bar_button(
-                "open-overview",
-                tr!("总览", "Overview"),
-                overview_active,
-                0,
-                cx,
-                |this, _, cx| {
-                    this.search_menu_open = false;
-                    // The overview label sits in the same row as the dropdown
-                    // triggers, so it dismisses whatever menu is open.
-                    this.close_top_menu(cx);
-                    this.ensure_library_tab(cx);
-                },
-            ))
             .child(self.top_menu_button(TopMenu::View, 1, cx))
             .child(self.top_menu_button(TopMenu::Tools, 2, cx))
             .child(self.top_menu_button(TopMenu::Agent, 3, cx))
@@ -12352,6 +12315,7 @@ impl OpenLiterature {
                     ),
             )
             .child(self.sidebar_toggle_button(cx))
+            .child(self.titlebar_overview_button(cx))
             .child(self.render_top_bar_sync_trash(cx))
             .child(
                 div()
