@@ -14587,11 +14587,11 @@ impl OpenLiterature {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.start_new_paper(window, cx)),
                             )
-                            .child(ui::icon("plus", 10., 0xffffff))
+                            .child(ui::icon("plus", 10., theme::colors().bg))
                             .child(
                                 div()
                                     .text_size(theme::ui_text(9.5))
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(rgb(theme::colors().bg))
                                     .child(tr!("新建论文", "New paper")),
                             ),
                     )
@@ -16260,7 +16260,7 @@ impl OpenLiterature {
                                         div()
                                             .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(if can_submit {
-                                                0xffffff
+                                                theme::colors().bg
                                             } else {
                                                 theme::colors().faint
                                             }))
@@ -16855,7 +16855,7 @@ impl OpenLiterature {
                                         div()
                                             .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(if can_create {
-                                                0xffffff
+                                                theme::colors().bg
                                             } else {
                                                 theme::colors().faint
                                             }))
