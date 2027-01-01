@@ -18502,6 +18502,7 @@ impl OpenLiterature {
             background: colors.panel_alt,
             tab: colors.bg,
             radius: theme::RADIUS_TAB,
+            edge_radius: SHELL_CARD_RADIUS,
             show_tab: backdrop.measured && active_index.is_some(),
         };
         let (from_left, from_right) = (backdrop.from_left, backdrop.from_right);
@@ -18693,6 +18694,7 @@ impl OpenLiterature {
         let mut strip = div()
             .on_children_prepainted({
                 let seams = self.pane_tab_backdrop.clone();
+                let first_tab = active_child == Some(1);
                 move |bounds: Vec<Bounds<Pixels>>, window, cx| {
                     let (Some(strip_bounds), Some(tab_bounds)) = (
                         bounds.first().copied(),
@@ -18701,8 +18703,15 @@ impl OpenLiterature {
                         return;
                     };
                     // Keep the fractions: the seam follows the tab's real edges
-                    // rather than a rounded guess at them.
-                    let left = f32::from(tab_bounds.left() - strip_bounds.left());
+                    // rather than a rounded guess at them. The first tab sits
+                    // against the pane's own edge, so its surface starts there
+                    // instead of leaving a sliver of strip tone whose corner
+                    // would collide with the card's.
+                    let left = if first_tab {
+                        0.0
+                    } else {
+                        f32::from(tab_bounds.left() - strip_bounds.left())
+                    };
                     let right = f32::from(strip_bounds.right() - tab_bounds.right());
                     let mut states = seams.borrow_mut();
                     let state = states.entry(pane_id).or_default();
@@ -28697,6 +28706,10 @@ struct TabBackdropPaint {
     background: u32,
     tab: u32,
     radius: f32,
+    /// Radius the selection's top left corner takes when it sits at the strip's
+    /// own left edge: there the pane's card already rounds the corner, so the
+    /// tab must not cut a second, nearly tangent arc inside it.
+    edge_radius: f32,
     /// False before the first measurement, and when nothing is selected.
     show_tab: bool,
 }
@@ -28776,11 +28789,19 @@ impl gpui::Element for TabBackdropPaint {
         let top = bounds.top();
         let bottom = bounds.bottom();
         let tab_left = bounds.left() + px(left);
+        let left_corner = if left <= 0.5 {
+            self.edge_radius
+        } else {
+            radius
+        }
+        .max(0.0)
+        .min(tab_width / 2.0)
+        .min(height);
         // The selected tab: rounded top corners, straight sides, open bottom.
         window.paint_quad(gpui::quad(
             Bounds::new(point(tab_left, top), size(px(tab_width), px(height))),
             gpui::Corners {
-                top_left: px(radius),
+                top_left: px(left_corner),
                 top_right: px(radius),
                 bottom_left: px(0.),
                 bottom_right: px(0.),
