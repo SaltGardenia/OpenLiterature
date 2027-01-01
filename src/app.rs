@@ -12398,10 +12398,10 @@ impl OpenLiterature {
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            // The wordmark itself is just the app icon: it sits left of the
-            // sidebar toggle and doubles as a drag handle for the titlebar. The
-            // icon is also the way back to the home page, so it is a button in
-            // its own right and only the space around it drags the window.
+            // The wordmark is just the app icon. It is also the way back to the
+            // home page, so it cannot sit inside a drag area: the platform
+            // hit-test walks the whole hitbox chain, and a caption area anywhere
+            // above the button turns the press into a window drag.
             .child(
                 div()
                     .id("titlebar-logo")
@@ -12410,7 +12410,6 @@ impl OpenLiterature {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .id("titlebar-home")
