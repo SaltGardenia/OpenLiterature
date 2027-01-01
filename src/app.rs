@@ -9,13 +9,12 @@ use std::{
 };
 
 use gpui::{
-    Action, Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, Entity, Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction,
-    OperatingSystem, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy, Subscription,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, ease_out_quint, point, prelude::*, px, relative, rgb, rgba, size,
-    uniform_list,
+    Action, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem, PathPromptOptions,
+    Pixels, Render, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
+    point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{
     InteractiveElementExt as _,
@@ -2061,10 +2060,6 @@ struct OpenLiterature {
     menu_spans: Rc<RefCell<HashMap<usize, (f32, f32)>>>,
     /// Total width of the menu button group, so the bar can center it.
     menu_width: Rc<Cell<f32>>,
-    /// Top-bar menu hover pill: hovered menu index and its measured span.
-    menu_hover: Rc<Cell<Option<(usize, f32, f32)>>>,
-    /// Previous pill span, so the indicator animates from where it was.
-    menu_pill: Rc<Cell<(f32, f32)>>,
     /// Ambient backdrop raster, cached per theme id.
     backdrop_cache: Option<(String, std::sync::Arc<gpui::RenderImage>)>,
     search_input: Entity<TextInput>,
@@ -2969,8 +2964,6 @@ impl OpenLiterature {
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             menu_spans: Rc::new(RefCell::new(HashMap::new())),
             menu_width: Rc::new(Cell::new(0.0)),
-            menu_hover: Rc::new(Cell::new(None)),
-            menu_pill: Rc::new(Cell::new((0.0, 0.0))),
             backdrop_cache: None,
             search_input,
             palette_input,
@@ -11494,9 +11487,6 @@ impl OpenLiterature {
         on_press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let spans = self.menu_spans.clone();
-        let spans_hover = self.menu_spans.clone();
-        let hover = self.menu_hover.clone();
-        let pill = self.menu_pill.clone();
         div()
             .on_children_prepainted(move |bounds, _, _| {
                 if let Some(label) = bounds.first() {
@@ -11510,17 +11500,6 @@ impl OpenLiterature {
                 }
             })
             .id(id)
-            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
-                if *hovered {
-                    if let Some((_, x, width)) = hover.get() {
-                        pill.set((x, width));
-                    }
-                    if let Some((x, width)) = spans_hover.borrow().get(&index).copied() {
-                        hover.set(Some((index, x, width)));
-                        cx.notify();
-                    }
-                }
-            }))
             .h(px(27.))
             .px(px(7.))
             .flex()
@@ -11565,9 +11544,6 @@ impl OpenLiterature {
     ) -> impl IntoElement {
         let anchors = self.top_menu_anchors.clone();
         let spans = self.menu_spans.clone();
-        let spans_hover = self.menu_spans.clone();
-        let hover = self.menu_hover.clone();
-        let pill = self.menu_pill.clone();
         let active = self.top_menu_active(menu);
         div()
             .on_children_prepainted({
@@ -11615,15 +11591,6 @@ impl OpenLiterature {
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                if *hovered {
-                    if let Some((_, x, width)) = hover.get() {
-                        pill.set((x, width));
-                    }
-                    if let Some((x, width)) = spans_hover.borrow().get(&index).copied() {
-                        hover.set(Some((index, x, width)));
-                        cx.notify();
-                    }
-                }
                 // A hover only steers a menu bar that is already engaged: it
                 // switches to the label under the pointer. Opening from a cold
                 // hover is what made the labels feel dead, because whether a
@@ -12291,11 +12258,6 @@ impl OpenLiterature {
             .id("menu-bar")
             .relative()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                // The moving pill only lives while the pointer stays on the bar.
-                if !*hovered && this.menu_hover.get().is_some() {
-                    this.menu_hover.set(None);
-                    cx.notify();
-                }
                 this.top_menu_bar_hovered.set(*hovered);
                 this.sync_top_menu_pointer(cx);
             }));
@@ -12342,37 +12304,8 @@ impl OpenLiterature {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.dismiss_search_menu(cx)),
             );
-        // One moving pill follows the hovered menu, sliding from the previous
-        // item instead of flashing per-button backgrounds. It is painted at the
-        // bar level because the spans are recorded in window coordinates.
-        if let Some((hovered, x, width)) = self.menu_hover.get() {
-            // The first hover fades the pill in place; later hovers slide it
-            // from the menu it just left.
-            let previous = self.menu_pill.get();
-            let from = if previous.1 > 0.0 {
-                previous
-            } else {
-                (x, width)
-            };
-            top_bar = top_bar.child(
-                // A paint-only pill: it never joins hit testing, so the menu
-                // labels underneath keep receiving their own clicks.
-                MenuHoverPill {
-                    left: from.0,
-                    width: from.1,
-                }
-                .with_animation(
-                    ElementId::Name(format!("menu-hover-pill-{hovered}").into()),
-                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                    move |pill, t| {
-                        let left = from.0 + (x - from.0) * t;
-                        let width = from.1 + (width - from.1) * t;
-                        pill.at(left, width)
-                    },
-                )
-                .into_any_element(),
-            );
-        }
+        // The labels carry no hover or open-state fill: the titlebar only
+        // shifts their text tone, so nothing is painted behind them.
         let menu_width = self.menu_width.get();
         let menu_left = if menu_width > 0.0 {
             let viewport_width = f32::from(window.viewport_size().width);
@@ -28474,86 +28407,6 @@ impl gpui::Element for ListEdgeFade {
         if !settled {
             window.request_animation_frame();
         }
-    }
-}
-
-/// Paints the moving highlight behind the hovered titlebar menu.
-///
-/// It is a raw element rather than a div on purpose: a div would register a
-/// hitbox on top of the menu label and swallow its clicks while the pointer
-/// hovers the bar.
-struct MenuHoverPill {
-    left: f32,
-    width: f32,
-}
-
-impl MenuHoverPill {
-    fn at(mut self, left: f32, width: f32) -> Self {
-        self.left = left;
-        self.width = width;
-        self
-    }
-}
-
-impl gpui::Element for MenuHoverPill {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut style = gpui::Style::default();
-        style.position = gpui::Position::Absolute;
-        style.inset.left = px(self.left).into();
-        style.inset.top = px(9.).into();
-        style.size.width = px(self.width.max(0.0)).into();
-        style.size.height = px(27.).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _state: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _state: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        _cx: &mut App,
-    ) {
-        window.paint_quad(gpui::quad(
-            bounds,
-            gpui::Corners::all(px(theme::RADIUS_CONTROL)),
-            // The bar itself is white in light themes, so the indicator uses
-            // the soft hover tone instead of `elevated` to stay visible.
-            rgb(theme::colors().hover),
-            gpui::Edges::<Pixels>::default(),
-            gpui::transparent_black(),
-            gpui::BorderStyle::default(),
-        ));
     }
 }
 
