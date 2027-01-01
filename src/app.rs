@@ -2259,6 +2259,10 @@ struct OpenLiterature {
     top_menu_panel_hovered: Rc<Cell<bool>>,
     /// Cancels a pending auto-close timer when the pointer comes back.
     top_menu_close_generation: u64,
+    /// Whether the open dropdown was opened by a click. A hover-opened menu is
+    /// only committed by its first click, so a click never appears to be
+    /// ignored just because the hover timer beat it to the menu.
+    top_menu_click_opened: bool,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -3120,6 +3124,7 @@ impl OpenLiterature {
             top_menu_bar_hovered: Rc::new(Cell::new(false)),
             top_menu_panel_hovered: Rc::new(Cell::new(false)),
             top_menu_close_generation: 0,
+            top_menu_click_opened: false,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -11575,7 +11580,17 @@ impl OpenLiterature {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
                 if this.open_top_menu == Some(menu) {
-                    this.close_top_menu(cx);
+                    if this.top_menu_click_opened {
+                        this.close_top_menu(cx);
+                    } else {
+                        // The dropdown was opened by the hover timer, not by
+                        // this click. Closing it here is what used to make the
+                        // labels feel dead: whether a click opened or closed a
+                        // menu depended on how long the pointer had been
+                        // resting on the label. A click always keeps the menu
+                        // the user clicked visible instead.
+                        this.hold_top_menu_open();
+                    }
                 } else {
                     let anchor = this
                         .top_menu_anchors
@@ -11583,7 +11598,7 @@ impl OpenLiterature {
                         .get(&menu)
                         .copied()
                         .unwrap_or_else(|| event.position().x);
-                    this.open_top_menu_at(menu, anchor, cx);
+                    this.open_top_menu_at(menu, anchor, true, cx);
                 }
             }))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
@@ -11608,7 +11623,7 @@ impl OpenLiterature {
                     .unwrap_or_else(|| window.mouse_position().x);
                 if this.open_top_menu.is_some() {
                     if this.open_top_menu != Some(menu) {
-                        this.open_top_menu_at(menu, anchor, cx);
+                        this.open_top_menu_at(menu, anchor, false, cx);
                     }
                     return;
                 }
@@ -11619,7 +11634,7 @@ impl OpenLiterature {
                         if this.top_menu_hover_generation == generation
                             && this.open_top_menu.is_none()
                         {
-                            this.open_top_menu_at(menu, anchor, cx);
+                            this.open_top_menu_at(menu, anchor, false, cx);
                             // The pointer may already have moved on, e.g. while
                             // the menu was opening; let the pointer state close
                             // it again if it has left the bar.
@@ -11638,8 +11653,15 @@ impl OpenLiterature {
         self.open_top_menu == Some(menu)
     }
 
-    fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
+    fn open_top_menu_at(
+        &mut self,
+        menu: TopMenu,
+        anchor: Pixels,
+        by_click: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.open_top_menu = Some(menu);
+        self.top_menu_click_opened = by_click;
         self.top_menu_anchors.borrow_mut().insert(menu, anchor);
         self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
         // A menu that was just opened must not be dismissed by a timer that was
@@ -11653,8 +11675,17 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Turns a hover-opened dropdown into a click-opened one, so the next click
+    /// on the label closes it. The pending auto-close is cancelled as well: the
+    /// pointer sitting on the label means the user is using this menu.
+    fn hold_top_menu_open(&mut self) {
+        self.top_menu_click_opened = true;
+        self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+    }
+
     fn close_top_menu(&mut self, cx: &mut Context<Self>) {
         if self.open_top_menu.take().is_some() {
+            self.top_menu_click_opened = false;
             self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
             self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
             // The panel disappears without a hover-out of its own, so clear the
@@ -11679,18 +11710,24 @@ impl OpenLiterature {
             return;
         };
         let generation = self.top_menu_close_generation;
-        let bar_hovered = self.top_menu_bar_hovered.clone();
         let panel_hovered = self.top_menu_panel_hovered.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TOP_MENU_CLOSE_DELAY).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.top_menu_close_generation == generation
-                    && this.open_top_menu == Some(menu)
-                    && !bar_hovered.get()
-                    && !panel_hovered.get()
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.top_menu_close_generation != generation
+                    || this.open_top_menu != Some(menu)
+                    || panel_hovered.get()
                 {
-                    this.close_top_menu(cx);
+                    return;
                 }
+                // Hover flags only change when the platform reports a pointer
+                // move. A window that lost focus can therefore leave the label
+                // flag stale, so the dismissal also re-reads the live pointer
+                // position before closing a menu the user is still pointing at.
+                if this.top_menu_row_owns(window.mouse_position()) {
+                    return;
+                }
+                this.close_top_menu(cx);
             });
         })
         .detach();
