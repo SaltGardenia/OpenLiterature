@@ -2354,6 +2354,12 @@ struct TreeDrag {
     path: PathBuf,
 }
 
+/// A row of the papers tree being dragged. It is a separate payload so paper
+/// files can only be dropped back into the papers tree.
+struct PaperDrag {
+    path: PathBuf,
+}
+
 struct TreeDragChip {
     label: String,
 }
@@ -14508,6 +14514,7 @@ impl OpenLiterature {
             ));
         header = header.child(actions);
 
+        let root_target = self.papers_root.clone();
         let mut tree = div()
             .id("papers-tree-scroll")
             .flex()
@@ -14516,7 +14523,22 @@ impl OpenLiterature {
             .min_h(px(0.))
             .p(px(6.))
             .gap(px(1.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            // Empty space below the rows drops into the papers root.
+            .drag_over::<PaperDrag>(move |style, drag, _, _| {
+                if paper_drop_allowed(&root_target, &drag.path, &root_target) {
+                    style.bg(rgba((theme::colors().accent << 8) | 0x14))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener({
+                let root = self.papers_root.clone();
+                move |this, drag: &PaperDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_paper_path(drag.path.clone(), root.clone(), cx);
+                }
+            }));
 
         // The row being named sits where its parent is, so a nested creation
         // reads as part of that subtree instead of jumping to the top.
@@ -14757,6 +14779,39 @@ impl OpenLiterature {
                 this.paper_menu = None;
                 this.paper_row_click(click_path.clone(), is_dir, window, cx);
             }));
+
+        // Drag to move, the same gesture the literature tree uses. A folder is
+        // its own target; a file is dropped into the folder it belongs to.
+        let drag_path = row.path.clone();
+        let drag_label = row.name.clone();
+        row_element = row_element.on_drag(PaperDrag { path: drag_path }, move |_drag, _, _, cx| {
+            let label = drag_label.clone();
+            cx.new(move |_| TreeDragChip { label })
+        });
+        let drop_parent = if is_dir {
+            Some(row.path.clone())
+        } else {
+            row.path.parent().map(Path::to_path_buf)
+        };
+        if let Some(drop_parent) = drop_parent {
+            let root = self.papers_root.clone();
+            let style_parent = drop_parent.clone();
+            row_element = row_element
+                .drag_over::<PaperDrag>(move |style, drag, _, _| {
+                    if paper_drop_allowed(&root, &drag.path, &style_parent) {
+                        style
+                            .bg(rgb(theme::colors().selection))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &PaperDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_paper_path(drag.path.clone(), drop_parent.clone(), cx);
+                }));
+        }
 
         row_element = row_element.child(if is_dir {
             ui::icon(
@@ -15084,6 +15139,107 @@ impl OpenLiterature {
             cx,
         );
         cx.notify();
+    }
+
+    /// Move a paper-tree file or folder into `target`, the way a file manager
+    /// would: same tree, no paper semantics attached to it.
+    fn move_paper_path(&mut self, source: PathBuf, target: PathBuf, cx: &mut Context<Self>) {
+        if !paper_drop_allowed(&self.papers_root, &source, &target) {
+            return;
+        }
+        let Some(name) = source.file_name().map(ToOwned::to_owned) else {
+            return;
+        };
+        let destination = target.join(&name);
+        if destination.exists() {
+            self.set_status(
+                tr!(
+                    "目标位置已有同名文件或文件夹。",
+                    "A file or folder with this name already exists there."
+                ),
+                cx,
+            );
+            return;
+        }
+        if let Err(error) = fs::rename(&source, &destination) {
+            self.set_status(
+                tr!(
+                    format!("移动失败：{error}"),
+                    format!("Move failed: {error}")
+                ),
+                cx,
+            );
+            return;
+        }
+        self.paper_paths_moved(&source, &destination, cx);
+        self.expanded_paper_dirs.insert(target.clone());
+        self.paper_selected_dir = target;
+        self.papers_dirty = true;
+        self.set_status(
+            tr!(
+                format!("已移动「{}」", name.to_string_lossy()),
+                format!("Moved “{}”", name.to_string_lossy())
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Point everything the app holds at the new location after a paper path
+    /// moved or was renamed.
+    fn paper_paths_moved(&mut self, old_path: &Path, new_path: &Path, cx: &mut Context<Self>) {
+        // LaTeX workspaces keep the directory inside the entity, so they cannot
+        // follow a move; the rest only carry a path.
+        let stale: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(&tab.kind, PageKind::Paper { path, .. } if path.starts_with(old_path))
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in stale {
+            self.close_tab_inner(id, cx);
+        }
+        for tab in self.tabs.iter_mut() {
+            let follows = match &mut tab.kind {
+                PageKind::Text(open) => open
+                    .strip_prefix(old_path)
+                    .ok()
+                    .map(|relative| new_path.join(relative)),
+                PageKind::Image(open) | PageKind::Office(open) => open
+                    .strip_prefix(old_path)
+                    .ok()
+                    .map(|relative| new_path.join(relative)),
+                _ => None,
+            };
+            let Some(moved) = follows else {
+                continue;
+            };
+            match &mut tab.kind {
+                PageKind::Text(open) => *open = moved.clone(),
+                PageKind::Image(open) | PageKind::Office(open) => *open = moved.clone(),
+                _ => continue,
+            }
+            if let Some(TabContent::Text { entity }) = &tab.content {
+                entity.update(cx, |file, cx| file.move_to(moved, cx));
+            }
+        }
+        if self.paper_selected_dir.starts_with(old_path) {
+            if let Ok(relative) = self.paper_selected_dir.strip_prefix(old_path) {
+                self.paper_selected_dir = new_path.join(relative);
+            }
+        }
+        let expanded: Vec<PathBuf> = self.expanded_paper_dirs.drain().collect();
+        for path in expanded {
+            if let Ok(relative) = path.strip_prefix(old_path) {
+                self.expanded_paper_dirs.insert(new_path.join(relative));
+            } else {
+                self.expanded_paper_dirs.insert(path);
+            }
+        }
+        self.remap_overleaf_bindings(old_path, new_path);
+        self.papers_dirty = true;
     }
 
     fn start_paper_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -27760,6 +27916,18 @@ fn external_document_folder(path: &Path) -> PathBuf {
 /// folder keep their normal target; the blank part of a row outside that folder
 /// means the library root, so users do not have to scroll to the empty space
 /// below the whole tree to move an item out of a folder.
+/// A paper row may be dropped on a folder that is neither itself nor one of its
+/// own descendants, and only when that would actually change its parent.
+fn paper_drop_allowed(_root: &Path, source: &Path, target: &Path) -> bool {
+    if !source.exists() || !target.is_dir() {
+        return false;
+    }
+    if target.starts_with(source) {
+        return false;
+    }
+    source.parent() != Some(target)
+}
+
 fn tree_drop_target(root: &Path, source: &Path, row_path: &Path, row_target: &Path) -> PathBuf {
     if let Some(parent) = source.parent()
         && parent != root

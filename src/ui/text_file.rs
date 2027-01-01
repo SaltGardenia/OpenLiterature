@@ -81,6 +81,16 @@ impl TextFileView {
         .detach();
     }
 
+    /// Follow a move on disk, so later saves land in the new home.
+    pub fn move_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.path = path;
+        cx.notify();
+    }
+
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let content = self.editor.read(cx).value().to_string();
         match fs::write(&self.path, &content) {
