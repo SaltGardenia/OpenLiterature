@@ -14132,6 +14132,19 @@ impl OpenLiterature {
                 false,
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
+            ))
+            // Same third action the papers header carries: hand the tree root
+            // to the system file manager.
+            .child(self.icon_button_with_tooltip(
+                "sidebar-reveal-root",
+                "external-link",
+                tr!("在资源管理器中显示文献目录", "Show the library folder"),
+                false,
+                cx,
+                |this, _, _, cx| {
+                    let root = this.library_root.join("items");
+                    cx.open_with_system(&root);
+                },
             ));
         header = header.child(actions);
 
