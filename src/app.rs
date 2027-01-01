@@ -7462,6 +7462,17 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Puts the search dropdown away. Shared by the click-away backdrop and by
+    /// presses on titlebar space that no other control claims.
+    fn dismiss_search_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.search_menu_open {
+            return;
+        }
+        self.search_menu_open = false;
+        self.search_result_index = 0;
+        cx.notify();
+    }
+
     /// Rebuild the in-memory search catalogue from the loaded library. Entry
     /// names, PDF filenames and Markdown note names/contents all live here, so
     /// typing never has to hit the filesystem on every keystroke.
@@ -12318,7 +12329,19 @@ impl OpenLiterature {
         } else {
             px(14.)
         };
-        let mut top_bar = div().relative().h(theme::TOP_BAR_H).flex().items_center();
+        // A press anywhere in the bar that no control claims puts the search
+        // dropdown away. Controls that own the press stop propagation, so this
+        // only ever sees blank titlebar space. It deliberately does not prevent
+        // the default: blank titlebar drags the window.
+        let mut top_bar = div()
+            .relative()
+            .h(theme::TOP_BAR_H)
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.dismiss_search_menu(cx)),
+            );
         // One moving pill follows the hovered menu, sliding from the previous
         // item instead of flashing per-button backgrounds. It is painted at the
         // bar level because the spans are recorded in window coordinates.
@@ -12457,6 +12480,10 @@ impl OpenLiterature {
                         theme::colors().border
                     }))
                     .rounded(px(f32::from(field_h) / 2.))
+                    // The field owns its presses: clicking it must not read as
+                    // a click on blank titlebar and close the dropdown under the
+                    // pointer, which is also where the caret goes.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| this.open_search_menu(window, cx)))
                     .child(ui::icon(
                         "search",
@@ -22903,6 +22930,8 @@ impl OpenLiterature {
                     "↑↓ select · Enter open · Esc close"
                 )),
         );
+        // Covers everything below the titlebar; the bar itself dismisses the
+        // dropdown with its own press handler, so the field stays clickable.
         div()
             .absolute()
             .top(theme::TOP_BAR_H)
@@ -22915,11 +22944,7 @@ impl OpenLiterature {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_menu_open = false;
-                        this.search_result_index = 0;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_search_menu(cx))),
             )
             .child(panel)
             .into_any_element()
