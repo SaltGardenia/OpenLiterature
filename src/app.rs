@@ -12399,7 +12399,9 @@ impl OpenLiterature {
                     .window_control_area(WindowControlArea::Drag),
             )
             // The wordmark itself is just the app icon: it sits left of the
-            // sidebar toggle and doubles as a drag handle for the titlebar.
+            // sidebar toggle and doubles as a drag handle for the titlebar. The
+            // icon is also the way back to the home page, so it is a button in
+            // its own right and only the space around it drags the window.
             .child(
                 div()
                     .id("titlebar-logo")
@@ -12410,10 +12412,26 @@ impl OpenLiterature {
                     .items_center()
                     .window_control_area(WindowControlArea::Drag)
                     .child(
-                        gpui::img("branding/icon-256.png".to_string())
-                            .size(px(20.))
-                            .rounded(px(5.))
-                            .overflow_hidden(),
+                        div()
+                            .id("titlebar-home")
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("主页", "Home")))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_top_menu(cx);
+                                this.open_home_tab(cx);
+                            }))
+                            .child(
+                                gpui::img("branding/icon-256.png".to_string())
+                                    .size(px(20.))
+                                    .rounded(px(5.))
+                                    .overflow_hidden(),
+                            ),
                     ),
             )
             .child(self.sidebar_toggle_button(cx))
