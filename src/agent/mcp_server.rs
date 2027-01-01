@@ -318,7 +318,10 @@ fn error_response(id: Value, code: i32, message: &str) -> Value {
 /// In-process handshake used by the one-click setup checklist. It exercises the
 /// same request handlers the host agent will talk to.
 pub fn self_check(root: &Path, permission: PermissionMode) -> Result<usize, String> {
-    if let Err(error) = crate::config::prepare_workspace(root) {
+    // A check must not decide which library this machine opens next: the
+    // checklist runs against a throwaway folder in tests, and persisting that
+    // as the active workspace would send the next launch to a deleted path.
+    if let Err(error) = crate::config::prepare_draft_workspace(root) {
         return Err(format!("无法准备工作区：{error:#}"));
     }
     if let Err(error) = crate::data::library_db::ensure_library(root) {

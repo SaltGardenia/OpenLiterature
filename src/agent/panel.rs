@@ -8155,8 +8155,12 @@ impl AgentPanel {
                 .items_center()
                 .gap_2()
                 .child(
+                    // The note has to be able to shrink, or its intrinsic width
+                    // pushes the button past the card's edge.
                     div()
                         .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
                         .text_size(theme::ui_text(8.5))
                         .text_color(rgb(theme::colors().faint))
                         .child(tr!(
@@ -8169,6 +8173,7 @@ impl AgentPanel {
                         .id("agent-import-all")
                         .h(px(26.))
                         .px(px(10.))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .rounded(px(5.))

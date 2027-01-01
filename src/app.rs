@@ -14,14 +14,14 @@ use gpui::{
     KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction,
     OperatingSystem, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy, Subscription,
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, ease_out_quint, point, prelude::*, px, relative, rgb, rgba, size,
-    uniform_list,
+    WindowOptions, actions, div, point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{
     InteractiveElementExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use gpui_platform::application;
 
@@ -30,6 +30,10 @@ const AUTHOR_PREVIEW_LIMIT: usize = 6;
 // Layered shell geometry: the workspace and Agent cards float above the
 // window backdrop. One gap drives the sidebar, workspace and split-pane seams;
 // the titlebar uses its own tighter inset below.
+/// The tab seam settles quickly on the side the selection moves towards and a
+/// touch slower on the side it leaves behind.
+const TAB_SEAM_FAST_MS: u64 = 150;
+const TAB_SEAM_SLOW_MS: u64 = 200;
 const SHELL_GAP: f32 = 8.;
 // The titlebar already carries its own vertical centering space, so its seam
 // to the content uses a tighter inset than the gaps between workspace cards.
@@ -90,6 +94,7 @@ use crate::{
         paper_workspace::{PaperEvent, PaperWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
+        text_file::TextFileView,
         text_input::TextInput,
         translate_page::{TranslatePage, TranslatePageEvent},
         web_page::{WebPage, normalize_web_url},
@@ -689,6 +694,8 @@ enum PageKind {
     },
     Image(PathBuf),
     Office(PathBuf),
+    /// Any other file, opened in a plain text editor by its extension.
+    Text(PathBuf),
     /// A LaTeX paper from the `papers/` folder, opened in the paper workspace
     /// with the source editor and PDF preview.
     Paper {
@@ -833,6 +840,12 @@ impl WebPageKind {
         }
     }
 }
+
+/// Once the pointer has left both the label row and the open dropdown the menu
+/// dismisses itself after this grace period. It has to outlast the moment the
+/// pointer spends in the seam between a label and the panel below it, or menus
+/// would flicker shut on the way down to their own items.
+const TOP_MENU_CLOSE_DELAY: Duration = Duration::from_millis(220);
 
 /// Dropdown entries owned by the left half of the titlebar menu bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1531,6 +1544,9 @@ enum TabContent {
         entity: Entity<BookmarkManagerPage>,
         _subscription: gpui::Subscription,
     },
+    Text {
+        entity: Entity<TextFileView>,
+    },
     Office {
         entity: Entity<OfficePage>,
     },
@@ -1597,6 +1613,27 @@ struct TabDrag {
     current: gpui::Point<gpui::Pixels>,
     started: bool,
     drop: Option<TabDrop>,
+}
+
+/// Where the selected tab sits inside a pane's tab strip, and how the seam
+/// between the two background blocks should travel to reach it.
+#[derive(Clone, Copy, Default)]
+struct TabBackdrop {
+    /// Selected tab's span inside the strip, in the strip's own pixels.
+    left: f32,
+    right: f32,
+    /// Selection the span belongs to.
+    active: Option<u64>,
+    /// Span the running animation starts from.
+    from_left: f32,
+    from_right: f32,
+    /// +1 when the selection moved right, -1 when it moved left, 0 when it was
+    /// placed rather than moved.
+    direction: i8,
+    /// Bumped every time a new animation begins, so the element restarts.
+    generation: u32,
+    /// False until the first measurement lands, so nothing animates in from 0.
+    measured: bool,
 }
 
 struct SplitDrag {
@@ -1735,6 +1772,22 @@ struct PaperRename {
     input: Entity<TextInput>,
 }
 
+/// Name-first creation row for the papers tree. Nothing touches the disk until
+/// the name is confirmed, so backing out leaves nothing behind.
+struct PaperNew {
+    kind: PaperNewKind,
+    parent: PathBuf,
+    input: Entity<TextInput>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaperNewKind {
+    /// A plain folder, exactly like the file manager would make.
+    Folder,
+    /// A plain file; the typed name carries its own extension.
+    File,
+}
+
 struct OverleafDialog {
     /// Folder being connected to the Overleaf project.
     target: PathBuf,
@@ -1764,9 +1817,8 @@ struct OverleafAlert {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaperAction {
     Open,
-    NewPaper,
+    NewFile,
     NewFolder,
-    NewTex,
     BindOverleaf,
     SyncOverleaf,
     UnbindOverleaf,
@@ -2048,16 +2100,14 @@ struct OpenLiterature {
     split_drag: Option<SplitDrag>,
     /// Pane rectangles captured during prepaint; used to resolve drop targets.
     pane_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    /// Measured tab seam per pane, driving the tab strip backdrop.
+    pane_tab_backdrop: Rc<RefCell<HashMap<u64, TabBackdrop>>>,
     /// Split spans captured during prepaint; used to drag the divider.
     split_bounds: Rc<RefCell<HashMap<u64, f32>>>,
     /// Measured spans of the top-bar menu buttons, keyed by menu index.
     menu_spans: Rc<RefCell<HashMap<usize, (f32, f32)>>>,
     /// Total width of the menu button group, so the bar can center it.
     menu_width: Rc<Cell<f32>>,
-    /// Top-bar menu hover pill: hovered menu index and its measured span.
-    menu_hover: Rc<Cell<Option<(usize, f32, f32)>>>,
-    /// Previous pill span, so the indicator animates from where it was.
-    menu_pill: Rc<Cell<(f32, f32)>>,
     /// Ambient backdrop raster, cached per theme id.
     backdrop_cache: Option<(String, std::sync::Arc<gpui::RenderImage>)>,
     search_input: Entity<TextInput>,
@@ -2067,6 +2117,12 @@ struct OpenLiterature {
     /// split panes scroll independently instead of fighting over one offset.
     overview_list_scrolls: HashMap<u64, UniformListScrollHandle>,
     overview_table_scrolls: HashMap<u64, ScrollHandle>,
+    /// Last measured width of each overview table area. The columns stretch to
+    /// fill it, and one re-render follows whenever it changes.
+    overview_table_widths: HashMap<u64, f32>,
+    /// Alpha carried between frames for the two list edge fades.
+    overview_fade_top: Rc<Cell<f32>>,
+    overview_fade_bottom: Rc<Cell<f32>>,
     item_detail_scrolls: HashMap<u64, ScrollHandle>,
     focus_handle: gpui::FocusHandle,
     startup: StartupOptions,
@@ -2148,10 +2204,7 @@ struct OpenLiterature {
     papers_dirty: bool,
     expanded_paper_dirs: HashSet<PathBuf>,
     paper_selected_dir: PathBuf,
-    paper_new_open: bool,
-    paper_new_input: Entity<TextInput>,
-    paper_new_parent: PathBuf,
-    paper_new_error: Option<String>,
+    paper_new: Option<PaperNew>,
     paper_rename: Option<PaperRename>,
     paper_menu: Option<PaperMenu>,
     overleaf: config::OverleafConfig,
@@ -2240,8 +2293,12 @@ struct OpenLiterature {
     /// Left edge of each titlebar menu label, measured during prepaint so the
     /// popover aligns to the trigger instead of the pointer.
     top_menu_anchors: Rc<RefCell<HashMap<TopMenu, Pixels>>>,
-    /// Cancels a pending hover-to-open timer when the pointer leaves.
-    top_menu_hover_generation: u64,
+    /// True while the pointer is over the titlebar label row.
+    top_menu_bar_hovered: Rc<Cell<bool>>,
+    /// True while the pointer is over the open dropdown.
+    top_menu_panel_hovered: Rc<Cell<bool>>,
+    /// Cancels a pending auto-close timer when the pointer comes back.
+    top_menu_close_generation: u64,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -2321,6 +2378,12 @@ enum TreeAction {
 
 #[derive(Clone)]
 struct TreeDrag {
+    path: PathBuf,
+}
+
+/// A row of the papers tree being dragged. It is a separate payload so paper
+/// files can only be dropped back into the papers tree.
+struct PaperDrag {
     path: PathBuf,
 }
 
@@ -2603,7 +2666,6 @@ impl OpenLiterature {
         if !onboarding {
             let _ = papers::ensure_root(&papers_root);
         }
-        let paper_new_input = cx.new(|cx| TextInput::new(tr!("论文名称", "Paper name"), cx));
         let settings_path_input = cx.new(|cx| {
             TextInput::with_content(
                 tr!("书库文件夹路径", "Library folder path"),
@@ -2949,17 +3011,19 @@ impl OpenLiterature {
             tab_drag: None,
             split_drag: None,
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pane_tab_backdrop: Rc::new(RefCell::new(HashMap::new())),
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             menu_spans: Rc::new(RefCell::new(HashMap::new())),
             menu_width: Rc::new(Cell::new(0.0)),
-            menu_hover: Rc::new(Cell::new(None)),
-            menu_pill: Rc::new(Cell::new((0.0, 0.0))),
             backdrop_cache: None,
             search_input,
             palette_input,
             palette: None,
             overview_list_scrolls: HashMap::new(),
             overview_table_scrolls: HashMap::new(),
+            overview_table_widths: HashMap::new(),
+            overview_fade_top: Rc::new(Cell::new(0.0)),
+            overview_fade_bottom: Rc::new(Cell::new(0.0)),
             item_detail_scrolls: HashMap::new(),
             focus_handle: cx.focus_handle(),
             startup,
@@ -3022,10 +3086,7 @@ impl OpenLiterature {
             papers_dirty: true,
             expanded_paper_dirs: HashSet::new(),
             paper_selected_dir: papers_root,
-            paper_new_open: false,
-            paper_new_input,
-            paper_new_parent: PathBuf::new(),
-            paper_new_error: None,
+            paper_new: None,
             paper_rename: None,
             paper_menu: None,
             overleaf,
@@ -3099,7 +3160,9 @@ impl OpenLiterature {
             tab_menu: None,
             open_top_menu: None,
             top_menu_anchors: Rc::new(RefCell::new(HashMap::new())),
-            top_menu_hover_generation: 0,
+            top_menu_bar_hovered: Rc::new(Cell::new(false)),
+            top_menu_panel_hovered: Rc::new(Cell::new(false)),
+            top_menu_close_generation: 0,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -3467,6 +3530,9 @@ impl OpenLiterature {
                 _subscription: cx.observe(entity, |_, _, _| {}),
             },
             TabContent::Office { entity } => TabContent::Office {
+                entity: entity.clone(),
+            },
+            TabContent::Text { entity } => TabContent::Text {
                 entity: entity.clone(),
             },
             TabContent::Paper { entity, .. } => TabContent::Paper {
@@ -4998,6 +5064,32 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Open any file as text, the way an editor would. Files that already have
+    /// a dedicated viewer never reach here.
+    fn open_text_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, PageKind::Text(candidate) if candidate == &path))
+        {
+            self.activate_tab(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| TextFileView::new(path.clone(), window, cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Text(path),
+            content: Some(TabContent::Text { entity }),
+        });
+        self.activate_tab(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     /// Item folder that owns a file, if the file lives inside one.
     fn item_id_for_path(&self, path: &Path) -> Option<i64> {
         self.library
@@ -5127,8 +5219,12 @@ impl OpenLiterature {
                 true
             }
             _ => {
-                cx.open_with_system(&path);
-                false
+                if is_text_like(&path) {
+                    self.open_text_file(path, window, cx);
+                } else {
+                    cx.open_with_system(&path);
+                }
+                true
             }
         }
     }
@@ -5608,6 +5704,13 @@ impl OpenLiterature {
             Some(TabContent::Paper { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
+            Some(TabContent::Text { entity }) => {
+                entity.update(cx, |file, cx| {
+                    if file.dirty(cx) {
+                        file.save(cx);
+                    }
+                });
+            }
             Some(TabContent::Reading { entity, .. }) => {
                 let note = entity.read(cx).note().clone();
                 note.update(cx, |note, cx| note.save(cx));
@@ -5623,6 +5726,7 @@ impl OpenLiterature {
             | Some(TabContent::Browser { .. })
             | Some(TabContent::BookmarkManager { .. })
             | Some(TabContent::Office { .. })
+            | Some(TabContent::Text { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -5907,6 +6011,11 @@ impl OpenLiterature {
                 .and_then(|name| name.to_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| tr!("图片", "Image").to_string()),
+            PageKind::Text(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| tr!("文件", "File").to_string()),
             PageKind::Office(path) => path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -5966,6 +6075,7 @@ impl OpenLiterature {
             PageKind::Note { .. } => "file-text",
             PageKind::Template(_) => "file-text",
             PageKind::Image(_) => "file",
+            PageKind::Text(_) => "file-text",
             PageKind::Office(ref path) => match path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -7437,6 +7547,17 @@ impl OpenLiterature {
         self.open_top_menu = None;
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Puts the search dropdown away. Shared by the click-away backdrop and by
+    /// presses on titlebar space that no other control claims.
+    fn dismiss_search_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.search_menu_open {
+            return;
+        }
+        self.search_menu_open = false;
+        self.search_result_index = 0;
         cx.notify();
     }
 
@@ -11181,6 +11302,16 @@ impl OpenLiterature {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An inline name field owns Enter: confirm it instead of opening the
+        // selection underneath.
+        if self.paper_new.is_some() {
+            self.commit_paper_new(window, cx);
+            return;
+        }
+        if self.paper_rename.is_some() {
+            self.commit_paper_rename(cx);
+            return;
+        }
         if self.search_menu_open {
             self.confirm_search_selection(window, cx);
             return;
@@ -11281,8 +11412,8 @@ impl OpenLiterature {
             self.close_overleaf_dialog(window, cx);
             return;
         }
-        if self.paper_new_open {
-            self.close_new_paper(window, cx);
+        if self.paper_new.is_some() {
+            self.cancel_paper_new(cx);
             return;
         }
         if self.paper_rename.is_some() {
@@ -11448,70 +11579,9 @@ impl OpenLiterature {
             ))
     }
 
-    /// One text-only entry in the titlebar menu bar. The active indicator is
-    /// the accent text color only: no underline, border, or filled tab
-    /// background.
-    fn menu_bar_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        active: bool,
-        index: usize,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let spans = self.menu_spans.clone();
-        let spans_hover = self.menu_spans.clone();
-        let hover = self.menu_hover.clone();
-        let pill = self.menu_pill.clone();
-        div()
-            .on_children_prepainted(move |bounds, _, _| {
-                if let Some(label) = bounds.first() {
-                    spans.borrow_mut().insert(
-                        index,
-                        (
-                            f32::from(label.origin.x) - 7.0,
-                            f32::from(label.size.width) + 14.0,
-                        ),
-                    );
-                }
-            })
-            .id(id)
-            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
-                if *hovered {
-                    if let Some((_, x, width)) = hover.get() {
-                        pill.set((x, width));
-                    }
-                    if let Some((x, width)) = spans_hover.borrow().get(&index).copied() {
-                        hover.set(Some((index, x, width)));
-                        cx.notify();
-                    }
-                }
-            }))
-            .h(px(27.))
-            .px(px(7.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_size(theme::ui_text(10.5))
-            .text_color(rgb(if active {
-                theme::colors().accent
-            } else {
-                theme::colors().text
-            }))
-            .hover(|style| {
-                style.text_color(rgb(if active {
-                    theme::colors().accent
-                } else {
-                    theme::colors().text_strong
-                }))
-            })
-            .on_click(cx.listener(on_click))
-            .child(label)
-    }
-
-    /// A titlebar menu label that owns a text-only dropdown. Hovering opens it
-    /// after a short delay; clicking toggles it immediately.
+    /// A titlebar menu label that owns a text-only dropdown. Pressing it toggles
+    /// the dropdown; once one dropdown is open, hovering another label switches
+    /// to it — the same contract as Zed's menu bar.
     fn top_menu_button(
         &self,
         menu: TopMenu,
@@ -11520,9 +11590,6 @@ impl OpenLiterature {
     ) -> impl IntoElement {
         let anchors = self.top_menu_anchors.clone();
         let spans = self.menu_spans.clone();
-        let spans_hover = self.menu_spans.clone();
-        let hover = self.menu_hover.clone();
-        let pill = self.menu_pill.clone();
         let active = self.top_menu_active(menu);
         div()
             .on_children_prepainted({
@@ -11552,32 +11619,30 @@ impl OpenLiterature {
                 theme::colors().text
             }))
             .id(ElementId::Name(format!("open-top-menu-{menu:?}").into()))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
-                if this.open_top_menu == Some(menu) {
-                    this.close_top_menu(cx);
-                } else {
+            // Same trigger contract as Zed's menu bar: the press toggles the
+            // dropdown immediately, and no click has to be reconstructed from a
+            // matched press/release pair afterwards.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
                     let anchor = this
                         .top_menu_anchors
                         .borrow()
                         .get(&menu)
                         .copied()
-                        .unwrap_or_else(|| event.position().x);
-                    this.open_top_menu_at(menu, anchor, cx);
-                }
-            }))
+                        .unwrap_or_else(|| window.mouse_position().x);
+                    this.toggle_top_menu(menu, anchor, cx);
+                }),
+            )
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                if *hovered {
-                    if let Some((_, x, width)) = hover.get() {
-                        pill.set((x, width));
-                    }
-                    if let Some((x, width)) = spans_hover.borrow().get(&index).copied() {
-                        hover.set(Some((index, x, width)));
-                        cx.notify();
-                    }
-                }
-                this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
-                if !*hovered {
+                // A hover only steers a menu bar that is already engaged: it
+                // switches to the label under the pointer. Opening from a cold
+                // hover is what made the labels feel dead, because whether a
+                // click opened or closed a dropdown then depended on how long
+                // the pointer had rested on the label before the press.
+                if !*hovered || this.open_top_menu.is_none() || this.open_top_menu == Some(menu) {
                     return;
                 }
                 let anchor = this
@@ -11586,26 +11651,7 @@ impl OpenLiterature {
                     .get(&menu)
                     .copied()
                     .unwrap_or_else(|| window.mouse_position().x);
-                if this.open_top_menu.is_some() {
-                    if this.open_top_menu != Some(menu) {
-                        this.open_top_menu_at(menu, anchor, cx);
-                    }
-                    return;
-                }
-                let generation = this.top_menu_hover_generation;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(260))
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.top_menu_hover_generation == generation
-                            && this.open_top_menu.is_none()
-                        {
-                            this.open_top_menu_at(menu, anchor, cx);
-                        }
-                    });
-                })
-                .detach();
+                this.open_top_menu_at(menu, anchor, cx);
             }))
             .child(menu.label())
     }
@@ -11619,7 +11665,9 @@ impl OpenLiterature {
     fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
         self.open_top_menu = Some(menu);
         self.top_menu_anchors.borrow_mut().insert(menu, anchor);
-        self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
+        // A menu that was just opened must not be dismissed by a timer that was
+        // scheduled for the menu it replaced.
+        self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
         self.search_menu_open = false;
         self.columns_menu = None;
         self.tag_menu = None;
@@ -11628,11 +11676,99 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// A press on a menubar label: show that label's dropdown, or put it away
+    /// when it is the one already showing.
+    fn toggle_top_menu(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
+        if self.open_top_menu == Some(menu) {
+            self.close_top_menu(cx);
+        } else {
+            self.open_top_menu_at(menu, anchor, cx);
+        }
+    }
+
     fn close_top_menu(&mut self, cx: &mut Context<Self>) {
         if self.open_top_menu.take().is_some() {
-            self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
+            self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+            // The panel disappears without a hover-out of its own, so clear the
+            // flag here or the next menu would think the pointer is still on it.
+            self.top_menu_panel_hovered.set(false);
             cx.notify();
         }
+    }
+
+    /// Reconciles the open dropdown with the pointer: the menu stays up while
+    /// the pointer is over the label row or over the panel itself, and dismisses
+    /// itself once the pointer has left both. A menu opened by hovering would
+    /// otherwise stay on screen until the next click somewhere else.
+    fn sync_top_menu_pointer(&mut self, cx: &mut Context<Self>) {
+        // Any pointer event that reaches the menu cancels a pending dismissal,
+        // including the one the panel fires when the pointer lands on it.
+        self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+        if self.top_menu_bar_hovered.get() || self.top_menu_panel_hovered.get() {
+            return;
+        }
+        let Some(menu) = self.open_top_menu else {
+            return;
+        };
+        let generation = self.top_menu_close_generation;
+        let panel_hovered = self.top_menu_panel_hovered.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOP_MENU_CLOSE_DELAY).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.top_menu_close_generation != generation
+                    || this.open_top_menu != Some(menu)
+                    || panel_hovered.get()
+                {
+                    return;
+                }
+                // Hover flags only change when the platform reports a pointer
+                // move. A window that lost focus can therefore leave the label
+                // flag stale, so the dismissal also re-reads the live pointer
+                // position before closing a menu the user is still pointing at.
+                if this.top_menu_row_owns(window.mouse_position()) {
+                    return;
+                }
+                this.close_top_menu(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// True when `position` lands on one of the titlebar menu labels. Those
+    /// clicks belong to the label, which toggles the menu itself, so a panel
+    /// must not treat them as an outside click.
+    fn top_menu_row_owns(&self, position: gpui::Point<Pixels>) -> bool {
+        if position.y >= theme::TOP_BAR_H {
+            return false;
+        }
+        let spans = self.menu_spans.borrow();
+        spans
+            .values()
+            .any(|(left, width)| position.x >= px(*left) && position.x <= px(left + width))
+    }
+
+    /// Wires the pointer bookkeeping every dropdown flavour shares: hovering the
+    /// panel keeps the menu alive, and a click anywhere off the label row
+    /// dismisses it.
+    fn wire_top_menu_panel(
+        &self,
+        panel: gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let panel_hovered = self.top_menu_panel_hovered.clone();
+        panel
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                panel_hovered.set(*hovered);
+                this.sync_top_menu_pointer(cx);
+            }))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // Clicking the label that owns this menu is a toggle, not an
+                // outside click. Closing here would let the click that follows
+                // the mouse-down reopen the menu straight away.
+                if !this.top_menu_row_owns(event.position) {
+                    this.close_top_menu(cx);
+                }
+            }))
     }
 
     fn run_top_menu_action(
@@ -12020,9 +12156,6 @@ impl Render for OpenLiterature {
         if self.paper_menu.is_some() {
             root = root.child(self.render_paper_menu(cx));
         }
-        if self.paper_new_open {
-            root = root.child(self.render_new_paper_dialog(cx));
-        }
         if self.overleaf_dialog.is_some() {
             root = root.child(self.render_overleaf_overlay(cx));
         }
@@ -12106,7 +12239,7 @@ impl OpenLiterature {
         div()
             .id("sidebar-toggle")
             .w(px(28.))
-            .h(px(26.))
+            .h(px(28.))
             .mr(px(2.))
             .flex_shrink_0()
             .flex()
@@ -12126,9 +12259,54 @@ impl OpenLiterature {
             }))
             .child(ui::icon(
                 if open { "panel-left" } else { "panel-right" },
-                14.,
+                16.,
                 theme::colors().muted,
             ))
+    }
+
+    /// The 总览 entry, which used to be the first label of the titlebar menu
+    /// bar. It is an icon now, sitting with the sync controls so the menu bar
+    /// holds dropdowns only.
+    fn titlebar_overview_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let overview_active = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| tab.kind == PageKind::Library)
+        });
+        let mut button = div()
+            .id("titlebar-overview")
+            .h(px(28.))
+            .w(px(28.))
+            .ml(px(2.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::RADIUS_CHIP))
+            .cursor_pointer()
+            .tooltip(ui::tooltip(tr!("总览", "Overview")))
+            .hover(|style| style.bg(rgb(theme::colors().hover)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.search_menu_open = false;
+                // The overview page and the dropdowns share the titlebar, so
+                // opening it puts any open menu away.
+                this.close_top_menu(cx);
+                this.ensure_library_tab(cx);
+            }))
+            .child(ui::icon(
+                "table",
+                15.,
+                if overview_active {
+                    theme::colors().accent
+                } else {
+                    theme::colors().muted
+                },
+            ));
+        if overview_active {
+            button = button.bg(rgb(theme::colors().selection));
+        }
+        button
     }
 
     fn render_top_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -12139,15 +12317,6 @@ impl OpenLiterature {
             .is_focused(window);
         let search_shortcut =
             self.shortcut_label(ShortcutAction::FocusSearch, cx.platform_info().os);
-        let active_kind = self.active_tab.and_then(|id| {
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| &tab.kind)
-        });
-        let idle_menu = self.open_top_menu.is_none();
-        let page_is = |kind: &PageKind| idle_menu && active_kind == Some(kind);
-        let overview_active = page_is(&PageKind::Library);
         let mut menu_bar = div()
             .flex()
             .items_center()
@@ -12168,24 +12337,10 @@ impl OpenLiterature {
             .id("menu-bar")
             .relative()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                // The moving pill only lives while the pointer stays on the bar.
-                if !*hovered && this.menu_hover.get().is_some() {
-                    this.menu_hover.set(None);
-                    cx.notify();
-                }
+                this.top_menu_bar_hovered.set(*hovered);
+                this.sync_top_menu_pointer(cx);
             }));
         menu_bar = menu_bar
-            .child(self.menu_bar_button(
-                "open-overview",
-                tr!("总览", "Overview"),
-                overview_active,
-                0,
-                cx,
-                |this, _, _, cx| {
-                    this.search_menu_open = false;
-                    this.ensure_library_tab(cx);
-                },
-            ))
             .child(self.top_menu_button(TopMenu::View, 1, cx))
             .child(self.top_menu_button(TopMenu::Tools, 2, cx))
             .child(self.top_menu_button(TopMenu::Agent, 3, cx))
@@ -12201,44 +12356,27 @@ impl OpenLiterature {
         } else {
             px(14.)
         };
-        let mut top_bar = div().relative().h(theme::TOP_BAR_H).flex().items_center();
-        // One moving pill follows the hovered menu, sliding from the previous
-        // item instead of flashing per-button backgrounds. It is painted at the
-        // bar level because the spans are recorded in window coordinates.
-        if let Some((hovered, x, width)) = self.menu_hover.get() {
-            // The first hover fades the pill in place; later hovers slide it
-            // from the menu it just left.
-            let previous = self.menu_pill.get();
-            let from = if previous.1 > 0.0 {
-                previous
-            } else {
-                (x, width)
-            };
-            top_bar = top_bar.child(
-                // A paint-only pill: it never joins hit testing, so the menu
-                // labels underneath keep receiving their own clicks.
-                MenuHoverPill {
-                    left: from.0,
-                    width: from.1,
-                }
-                .with_animation(
-                    ElementId::Name(format!("menu-hover-pill-{hovered}").into()),
-                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                    move |pill, t| {
-                        let left = from.0 + (x - from.0) * t;
-                        let width = from.1 + (width - from.1) * t;
-                        pill.at(left, width)
-                    },
-                )
-                .into_any_element(),
+        // A press anywhere in the bar that no control claims puts the search
+        // dropdown away. Controls that own the press stop propagation, so this
+        // only ever sees blank titlebar space. It deliberately does not prevent
+        // the default: blank titlebar drags the window.
+        let mut top_bar = div()
+            .relative()
+            .h(theme::TOP_BAR_H)
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.dismiss_search_menu(cx)),
             );
-        }
+        // The labels carry no hover or open-state fill: the titlebar only
+        // shifts their text tone, so nothing is painted behind them.
         let menu_width = self.menu_width.get();
         let menu_left = if menu_width > 0.0 {
             let viewport_width = f32::from(window.viewport_size().width);
             // Keep the centered group clear of the search field and the
             // Windows/Linux caption buttons on very narrow windows.
-            let reserve_right = 272.0
+            let reserve_right = 224.0
                 + if cfg!(target_os = "macos") {
                     0.0
                 } else {
@@ -12252,7 +12390,7 @@ impl OpenLiterature {
         let top_bar = top_bar
             .child(
                 // Reserve the traffic-light / window-edge area without showing
-                // an app icon or wordmark in the titlebar.
+                // an app wordmark in the titlebar.
                 div()
                     .id("titlebar-leading-space")
                     .w(brand_padding)
@@ -12260,7 +12398,43 @@ impl OpenLiterature {
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag),
             )
+            // The wordmark is just the app icon. It is also the way back to the
+            // home page, so it cannot sit inside a drag area: the platform
+            // hit-test walks the whole hitbox chain, and a caption area anywhere
+            // above the button turns the press into a window drag.
+            .child(
+                div()
+                    .id("titlebar-logo")
+                    .h_full()
+                    .mr(px(6.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("titlebar-home")
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip(tr!("主页", "Home")))
+                            .hover(|style| style.bg(rgb(theme::colors().hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_top_menu(cx);
+                                this.open_home_tab(cx);
+                            }))
+                            .child(
+                                gpui::img("branding/icon-256.png".to_string())
+                                    .size(px(20.))
+                                    .rounded(px(5.))
+                                    .overflow_hidden(),
+                            ),
+                    ),
+            )
             .child(self.sidebar_toggle_button(cx))
+            .child(self.titlebar_overview_button(cx))
             .child(self.render_top_bar_sync_trash(cx))
             .child(
                 div()
@@ -12290,13 +12464,16 @@ impl OpenLiterature {
                     .when(menu_width > 0.0, |layer| layer.w(px(menu_width)))
                     .child(menu_bar),
             )
-            .child(
+            .child({
+                // Capsule field: the corner radius follows the height so the
+                // ends stay fully round at every zoom level.
+                let field_h = theme::ui_metric(26.);
                 // Pin the search field to the right edge on macOS. Windows and
                 // Linux append minimize/maximize/close after this child, so the
                 // field naturally sits just left of the caption buttons there.
                 div()
-                    .w(px(256.))
-                    .h(theme::ui_metric(30.))
+                    .w(px(208.))
+                    .h(field_h)
                     .mr(px(8.))
                     .on_children_prepainted({
                         let cell = self.search_anchor.clone();
@@ -12310,7 +12487,7 @@ impl OpenLiterature {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(10.))
+                    .px(px(11.))
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(if search_focused {
@@ -12318,7 +12495,11 @@ impl OpenLiterature {
                     } else {
                         theme::colors().border
                     }))
-                    .rounded(px(theme::RADIUS_CONTROL))
+                    .rounded(px(f32::from(field_h) / 2.))
+                    // The field owns its presses: clicking it must not read as
+                    // a click on blank titlebar and close the dropdown under the
+                    // pointer, which is also where the caret goes.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| this.open_search_menu(window, cx)))
                     .child(ui::icon(
                         "search",
@@ -12335,8 +12516,8 @@ impl OpenLiterature {
                             .min_w(px(0.))
                             .child(self.search_input.clone()),
                     )
-                    .child(ui::keycap(&search_shortcut)),
-            )
+                    .child(ui::keycap(&search_shortcut))
+            })
             .child(div().flex().items_center().gap_1().pr(px(8.)).when(
                 update::badge_visible(self.update.phase),
                 |row| {
@@ -12665,10 +12846,7 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_top_menu(cx);
-            }));
+            .shadow_lg();
         for (index, action) in menu.actions().iter().copied().enumerate() {
             panel = panel.child(
                 div()
@@ -12693,7 +12871,7 @@ impl OpenLiterature {
                     ),
             );
         }
-        panel.into_any_element()
+        self.wire_top_menu_panel(panel, cx).into_any_element()
     }
 
     /// Enabled catalog entries in alphabetical order, then a separator and the
@@ -12714,10 +12892,7 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_top_menu(cx);
-            }));
+            .shadow_lg();
         if sources.is_empty() {
             panel = panel.child(
                 div()
@@ -12770,29 +12945,32 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().border)),
             );
         }
-        panel.child(
-            div()
-                .id("online-menu-edit")
-                .h(px(28.))
-                .mx(px(4.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap_2()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_top_menu(cx);
-                    this.open_online_sources_tab(cx);
-                }))
-                .child(ui::icon("pencil", 11., theme::colors().muted))
-                .child(
-                    div()
-                        .text_size(theme::ui_text(10.5))
-                        .text_color(rgb(theme::colors().text))
-                        .child(tr!("编辑", "Edit")),
-                ),
+        self.wire_top_menu_panel(
+            panel.child(
+                div()
+                    .id("online-menu-edit")
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_top_menu(cx);
+                        this.open_online_sources_tab(cx);
+                    }))
+                    .child(ui::icon("pencil", 11., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("编辑", "Edit")),
+                    ),
+            ),
+            cx,
         )
     }
 
@@ -12814,10 +12992,7 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_top_menu(cx);
-            }));
+            .shadow_lg();
         if empty {
             panel = panel.child(self.bookmark_menu_row(
                 "bookmarks-import",
@@ -12860,16 +13035,19 @@ impl OpenLiterature {
                 },
             ));
         }
-        panel.child(self.bookmark_menu_row(
-            "bookmarks-edit",
-            "pencil",
-            tr!("编辑书签", "Edit bookmarks"),
+        self.wire_top_menu_panel(
+            panel.child(self.bookmark_menu_row(
+                "bookmarks-edit",
+                "pencil",
+                tr!("编辑书签", "Edit bookmarks"),
+                cx,
+                |this, _window, cx| {
+                    this.close_top_menu(cx);
+                    this.open_bookmark_manager_tab(cx);
+                },
+            )),
             cx,
-            |this, _window, cx| {
-                this.close_top_menu(cx);
-                this.open_bookmark_manager_tab(cx);
-            },
-        ))
+        )
     }
 
     fn bookmark_menu_nodes(
@@ -14073,6 +14251,19 @@ impl OpenLiterature {
                 false,
                 cx,
                 |this, _, window, cx| this.start_inline_create(InlineKind::NewFolder, window, cx),
+            ))
+            // Same third action the papers header carries: hand the tree root
+            // to the system file manager.
+            .child(self.icon_button_with_tooltip(
+                "sidebar-reveal-root",
+                "external-link",
+                tr!("在资源管理器中显示文献目录", "Show the library folder"),
+                false,
+                cx,
+                |this, _, _, cx| {
+                    let root = this.library_root.join("items");
+                    cx.open_with_system(&root);
+                },
             ));
         header = header.child(actions);
 
@@ -14151,47 +14342,28 @@ impl OpenLiterature {
         };
         let mut trash = div()
             .id("titlebar-trash")
-            .h(px(24.))
-            .w(px(24.))
+            .h(px(28.))
+            .w(px(28.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(theme::RADIUS_CHIP))
             .cursor_pointer()
-            .relative()
             .tooltip(ui::tooltip(trash_tooltip))
             .hover(|style| style.bg(rgb(theme::colors().hover)))
             .on_click(cx.listener(|this, _, _, cx| this.open_trash_tab(cx)))
             .child(ui::icon(
                 "trash",
-                12.,
+                15.,
                 if trash_active {
                     theme::colors().accent
                 } else {
                     theme::colors().muted
                 },
             ));
-        if trash_count > 0 {
-            trash = trash.child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .right(px(0.))
-                    .h(px(11.))
-                    .min_w(px(11.))
-                    .px(px(2.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(theme::colors().accent))
-                    .text_size(px(7.))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().bg))
-                    .child(trash_count.to_string()),
-            );
-        }
+        // The count stays in the tooltip only: a numeric badge on a 12px icon
+        // reads as noise next to the menu labels.
         if trash_active {
             trash = trash.bg(rgb(theme::colors().selection));
         }
@@ -14204,8 +14376,8 @@ impl OpenLiterature {
             .child(
                 div()
                     .id("titlebar-sync-all")
-                    .h(px(24.))
-                    .w(px(24.))
+                    .h(px(28.))
+                    .w(px(28.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -14222,7 +14394,7 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, window, cx| this.request_sync(window, cx)))
                     .child(ui::icon(
                         "refresh",
-                        12.,
+                        15.,
                         if self.sync_busy {
                             theme::colors().accent
                         } else {
@@ -14358,17 +14530,21 @@ impl OpenLiterature {
                 cx,
                 |this, _, window, cx| this.open_overleaf_page(window, cx),
             ))
-            .child(
-                self.icon_button("papers-new", "plus", false, cx, |this, _, window, cx| {
-                    this.start_new_paper(window, cx)
-                }),
-            )
-            .child(self.icon_button(
-                "papers-new-folder",
-                "folder-plus",
+            .child(self.icon_button_with_tooltip(
+                "papers-new-file",
+                "file-plus",
+                tr!("新建文件", "New file"),
                 false,
                 cx,
-                |this, _, _, cx| this.create_paper_folder(cx),
+                |this, _, window, cx| this.start_paper_create(PaperNewKind::File, window, cx),
+            ))
+            .child(self.icon_button_with_tooltip(
+                "papers-new-folder",
+                "folder-plus",
+                tr!("新建文件夹", "New folder"),
+                false,
+                cx,
+                |this, _, window, cx| this.start_paper_create(PaperNewKind::Folder, window, cx),
             ))
             .child(self.icon_button_with_tooltip(
                 "papers-reveal",
@@ -14383,6 +14559,7 @@ impl OpenLiterature {
             ));
         header = header.child(actions);
 
+        let root_target = self.papers_root.clone();
         let mut tree = div()
             .id("papers-tree-scroll")
             .flex()
@@ -14391,14 +14568,55 @@ impl OpenLiterature {
             .min_h(px(0.))
             .p(px(6.))
             .gap(px(1.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            // Empty space below the rows drops into the papers root.
+            .drag_over::<PaperDrag>(move |style, drag, _, _| {
+                if paper_drop_allowed(&root_target, &drag.path, &root_target) {
+                    style.bg(rgba((theme::colors().accent << 8) | 0x14))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener({
+                let root = self.papers_root.clone();
+                move |this, drag: &PaperDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_paper_path(drag.path.clone(), root.clone(), cx);
+                }
+            }));
 
-        if self.papers_rows.is_empty() {
-            tree = tree.child(self.render_papers_empty_state(cx));
-        } else {
-            for row in self.papers_rows.clone() {
-                tree = tree.child(self.render_paper_row(&row, cx));
+        // The row being named sits where its parent is, so a nested creation
+        // reads as part of that subtree instead of jumping to the top.
+        let pending_parent = self.paper_new.as_ref().map(|new| new.parent.clone());
+        let mut placed = false;
+        let rows = self.papers_rows.clone();
+        for row in &rows {
+            if !placed
+                && pending_parent
+                    .as_ref()
+                    .is_some_and(|parent| *parent == self.papers_root)
+            {
+                tree = tree.child(self.render_paper_new_row(0, cx));
+                placed = true;
             }
+            tree = tree.child(self.render_paper_row(row, cx));
+            if !placed
+                && row.is_dir
+                && pending_parent
+                    .as_ref()
+                    .is_some_and(|parent| *parent == row.path)
+            {
+                tree = tree.child(self.render_paper_new_row(row.depth + 1, cx));
+                placed = true;
+            }
+        }
+        if !placed && pending_parent.is_some() {
+            // The parent is collapsed or gone: still show the row.
+            tree = tree.child(self.render_paper_new_row(0, cx));
+            placed = true;
+        }
+        if rows.is_empty() && !placed {
+            tree = tree.child(self.render_papers_empty_state(cx));
         }
 
         div()
@@ -14429,7 +14647,7 @@ impl OpenLiterature {
         self.papers_dirty = true;
         self.paper_menu = None;
         self.paper_rename = None;
-        self.paper_new_open = false;
+        self.paper_new = None;
     }
 
     fn render_papers_empty_state(&self, cx: &mut Context<Self>) -> Div {
@@ -14450,7 +14668,7 @@ impl OpenLiterature {
                 div()
                     .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().text))
-                    .child(tr!("还没有论文", "No papers yet")),
+                    .child(tr!("还没有文件", "Nothing here yet")),
             )
             .child(
                 div()
@@ -14458,8 +14676,8 @@ impl OpenLiterature {
                     .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
-                        "论文保存在书库的 papers 目录，新建后即可编辑 LaTeX 并预览 PDF。",
-                        "Papers live in the library's papers folder. Create one to edit LaTeX and preview its PDF."
+                        "文件保存在书库的 papers 目录，新建后按文件类型打开。",
+                        "Files live in the library's papers folder and open by their kind."
                     )),
             )
             .child(
@@ -14481,15 +14699,15 @@ impl OpenLiterature {
                             .bg(rgb(theme::colors().accent))
                             .cursor_pointer()
                             .hover(|style| style.opacity(0.9))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.start_new_paper(window, cx)),
-                            )
-                            .child(ui::icon("plus", 10., 0xffffff))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_paper_create(PaperNewKind::File, window, cx)
+                            }))
+                            .child(ui::icon("plus", 10., theme::colors().bg))
                             .child(
                                 div()
                                     .text_size(theme::ui_text(9.5))
-                                    .text_color(rgb(0xffffff))
-                                    .child(tr!("新建论文", "New paper")),
+                                    .text_color(rgb(theme::colors().bg))
+                                    .child(tr!("新建文件", "New file")),
                             ),
                     )
                     .child(
@@ -14509,11 +14727,7 @@ impl OpenLiterature {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_overleaf_page(window, cx)
                             }))
-                            .child(ui::icon(
-                                "cloud-download",
-                                10.,
-                                theme::colors().accent,
-                            ))
+                            .child(ui::icon("cloud-download", 10., theme::colors().accent))
                             .child(
                                 div()
                                     .text_size(theme::ui_text(9.5))
@@ -14610,6 +14824,39 @@ impl OpenLiterature {
                 this.paper_menu = None;
                 this.paper_row_click(click_path.clone(), is_dir, window, cx);
             }));
+
+        // Drag to move, the same gesture the literature tree uses. A folder is
+        // its own target; a file is dropped into the folder it belongs to.
+        let drag_path = row.path.clone();
+        let drag_label = row.name.clone();
+        row_element = row_element.on_drag(PaperDrag { path: drag_path }, move |_drag, _, _, cx| {
+            let label = drag_label.clone();
+            cx.new(move |_| TreeDragChip { label })
+        });
+        let drop_parent = if is_dir {
+            Some(row.path.clone())
+        } else {
+            row.path.parent().map(Path::to_path_buf)
+        };
+        if let Some(drop_parent) = drop_parent {
+            let root = self.papers_root.clone();
+            let style_parent = drop_parent.clone();
+            row_element = row_element
+                .drag_over::<PaperDrag>(move |style, drag, _, _| {
+                    if paper_drop_allowed(&root, &drag.path, &style_parent) {
+                        style
+                            .bg(rgb(theme::colors().selection))
+                            .border_1()
+                            .border_color(rgb(theme::colors().accent))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &PaperDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.move_paper_path(drag.path.clone(), drop_parent.clone(), cx);
+                }));
+        }
 
         row_element = row_element.child(if is_dir {
             ui::icon(
@@ -14734,6 +14981,62 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    /// The row that names something not created yet. Enter confirms, Escape or
+    /// a click elsewhere gives up without touching the disk.
+    fn render_paper_new_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(new) = &self.paper_new else {
+            return div().into_any_element();
+        };
+        let input = new.input.clone();
+        let icon = match new.kind {
+            PaperNewKind::Folder => "folder-plus",
+            PaperNewKind::File => "file-plus",
+        };
+        div()
+            .id("paper-new-row")
+            .h(px(25.))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6. + depth as f32 * 12.))
+            .pr(px(6.))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.commit_paper_new(window, cx);
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.commit_paper_new(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_paper_new(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(ui::icon(icon, 11., theme::colors().accent))
+            .child(
+                div()
+                    .h(px(21.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .child(input),
+            )
+            .into_any_element()
+    }
+
     fn paper_row_click(
         &mut self,
         path: PathBuf,
@@ -14771,107 +15074,217 @@ impl OpenLiterature {
             "md" | "markdown" => self.open_template(path, window, cx),
             _ if is_image_path(&path) => self.open_image(path, cx),
             _ if is_office_path(&path) => self.open_office_view(path, cx),
+            // Anything else that reads as text opens in the editor; only real
+            // binaries are handed to the system.
+            _ if is_text_like(&path) => self.open_text_file(path, window, cx),
             _ => cx.open_with_system(&path),
         }
     }
 
-    fn start_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Start naming something new in the papers tree. The tree stays a plain
+    /// file tree: a paper is a folder with `main.tex`, a folder is a folder and
+    /// a file is whatever name — extension included — the user types.
+    fn start_paper_create(
+        &mut self,
+        kind: PaperNewKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.paper_menu = None;
         let parent = if self.paper_selected_dir.is_dir() {
             self.paper_selected_dir.clone()
         } else {
             self.papers_root.clone()
         };
-        self.paper_new_parent = parent;
-        self.paper_new_open = true;
-        self.paper_new_error = None;
-        self.paper_new_input
-            .update(cx, |input, cx| input.replace_content("", cx));
-        cx.notify();
-        let _ = window;
-    }
-
-    fn close_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.paper_new_open = false;
-        self.paper_new_error = None;
-        let focus = self.search_input.read(cx).focus_handle(cx);
+        let (placeholder, initial) = match kind {
+            PaperNewKind::Folder => (
+                tr!("文件夹名称", "Folder name"),
+                tr!("新建文件夹", "New folder"),
+            ),
+            // The whole name is the user's to type, so the extension decides
+            // the type of the file that gets created.
+            PaperNewKind::File => (tr!("文件名.扩展名", "name.ext"), ""),
+        };
+        let input = cx.new(|cx| TextInput::with_content(placeholder, initial, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        self.expanded_paper_dirs.insert(parent.clone());
+        self.paper_new = Some(PaperNew {
+            kind,
+            parent,
+            input,
+        });
+        self.papers_dirty = true;
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    fn confirm_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.paper_new_input.read(cx).content().trim().to_string();
+    fn cancel_paper_new(&mut self, cx: &mut Context<Self>) {
+        self.paper_new = None;
+        cx.notify();
+    }
+
+    fn commit_paper_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.paper_new.take() else {
+            return;
+        };
+        // The name goes in verbatim, extension included; only characters the
+        // filesystem forbids are replaced.
+        let name = papers::sanitize_name(&pending.input.read(cx).content().trim().to_string());
         if name.is_empty() {
-            self.paper_new_error = Some(tr!("请输入论文名称。", "Enter a paper name.").to_string());
             cx.notify();
             return;
         }
-        let parent = self.paper_new_parent.clone();
-        if let Err(error) = papers::ensure_root(&self.papers_root) {
-            self.paper_new_error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
-        match papers::create_paper(&parent, &name) {
-            Ok((folder, tex)) => {
-                self.paper_new_open = false;
-                self.paper_new_error = None;
-                self.expanded_paper_dirs.insert(parent);
-                self.expanded_paper_dirs.insert(folder.clone());
-                self.paper_selected_dir = folder;
-                self.papers_dirty = true;
-                self.open_paper_tab(tex, window, cx);
+        let parent = pending.parent.clone();
+        let created: anyhow::Result<(PathBuf, Option<PathBuf>)> = match pending.kind {
+            PaperNewKind::Folder => {
+                papers::create_folder(&parent, &name).map(|folder| (folder, None))
+            }
+            PaperNewKind::File => {
+                let path = papers::unique_path(&parent, &name);
+                fs::write(&path, "")
+                    .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+                    .map(|()| (path.clone(), Some(path)))
+            }
+        };
+        let (path, open) = match created {
+            Ok(pair) => pair,
+            Err(error) => {
                 self.set_status(
                     tr!(
-                        format!("已创建论文「{name}」"),
-                        format!("Created paper “{name}”")
+                        format!("创建失败：{error}"),
+                        format!("Could not create it: {error}")
                     ),
                     cx,
                 );
-            }
-            Err(error) => {
-                self.paper_new_error = Some(format!("{error:#}"));
                 cx.notify();
+                return;
             }
-        }
-    }
-
-    fn create_paper_folder(&mut self, cx: &mut Context<Self>) {
-        self.paper_menu = None;
-        let parent = if self.paper_selected_dir.is_dir() {
-            self.paper_selected_dir.clone()
-        } else {
-            self.papers_root.clone()
         };
-        match papers::create_folder(&parent, tr!("新建文件夹", "New folder")) {
-            Ok(path) => {
-                self.expanded_paper_dirs.insert(parent);
-                self.paper_selected_dir = path.clone();
-                self.papers_dirty = true;
-                self.start_paper_rename(path, cx);
-            }
-            Err(error) => self.set_status(format!("{error:#}"), cx),
+        self.expanded_paper_dirs.insert(parent);
+        if path.is_dir() {
+            self.expanded_paper_dirs.insert(path.clone());
         }
+        self.paper_selected_dir = path;
+        self.papers_dirty = true;
+        if let Some(file) = open {
+            // A new file opens the way clicking its row would.
+            self.paper_row_click(file, false, window, cx);
+        }
+        self.set_status(
+            match pending.kind {
+                PaperNewKind::Folder => tr!(
+                    format!("已创建文件夹「{name}」"),
+                    format!("Created folder “{name}”")
+                ),
+                PaperNewKind::File => tr!(
+                    format!("已创建文件「{name}」"),
+                    format!("Created file “{name}”")
+                ),
+            },
+            cx,
+        );
+        cx.notify();
     }
 
-    /// Add a `.tex` file next to the selected project and open it.
-    fn create_paper_tex_file(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.paper_menu = None;
-        let path = papers::unique_path(&dir, "untitled.tex");
-        match fs::write(&path, "") {
-            Ok(()) => {
-                self.expanded_paper_dirs.insert(dir);
-                self.papers_dirty = true;
-                self.open_paper_tab(path, window, cx);
-            }
-            Err(error) => self.set_status(
+    /// Move a paper-tree file or folder into `target`, the way a file manager
+    /// would: same tree, no paper semantics attached to it.
+    fn move_paper_path(&mut self, source: PathBuf, target: PathBuf, cx: &mut Context<Self>) {
+        if !paper_drop_allowed(&self.papers_root, &source, &target) {
+            return;
+        }
+        let Some(name) = source.file_name().map(ToOwned::to_owned) else {
+            return;
+        };
+        let destination = target.join(&name);
+        if destination.exists() {
+            self.set_status(
                 tr!(
-                    format!("创建文件失败：{error}"),
-                    format!("Could not create the file: {error}")
+                    "目标位置已有同名文件或文件夹。",
+                    "A file or folder with this name already exists there."
                 ),
                 cx,
-            ),
+            );
+            return;
         }
+        if let Err(error) = fs::rename(&source, &destination) {
+            self.set_status(
+                tr!(
+                    format!("移动失败：{error}"),
+                    format!("Move failed: {error}")
+                ),
+                cx,
+            );
+            return;
+        }
+        self.paper_paths_moved(&source, &destination, cx);
+        self.expanded_paper_dirs.insert(target.clone());
+        self.paper_selected_dir = target;
+        self.papers_dirty = true;
+        self.set_status(
+            tr!(
+                format!("已移动「{}」", name.to_string_lossy()),
+                format!("Moved “{}”", name.to_string_lossy())
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Point everything the app holds at the new location after a paper path
+    /// moved or was renamed.
+    fn paper_paths_moved(&mut self, old_path: &Path, new_path: &Path, cx: &mut Context<Self>) {
+        // LaTeX workspaces keep the directory inside the entity, so they cannot
+        // follow a move; the rest only carry a path.
+        let stale: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(&tab.kind, PageKind::Paper { path, .. } if path.starts_with(old_path))
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in stale {
+            self.close_tab_inner(id, cx);
+        }
+        for tab in self.tabs.iter_mut() {
+            let follows = match &mut tab.kind {
+                PageKind::Text(open) => open
+                    .strip_prefix(old_path)
+                    .ok()
+                    .map(|relative| new_path.join(relative)),
+                PageKind::Image(open) | PageKind::Office(open) => open
+                    .strip_prefix(old_path)
+                    .ok()
+                    .map(|relative| new_path.join(relative)),
+                _ => None,
+            };
+            let Some(moved) = follows else {
+                continue;
+            };
+            match &mut tab.kind {
+                PageKind::Text(open) => *open = moved.clone(),
+                PageKind::Image(open) | PageKind::Office(open) => *open = moved.clone(),
+                _ => continue,
+            }
+            if let Some(TabContent::Text { entity }) = &tab.content {
+                entity.update(cx, |file, cx| file.move_to(moved, cx));
+            }
+        }
+        if self.paper_selected_dir.starts_with(old_path) {
+            if let Ok(relative) = self.paper_selected_dir.strip_prefix(old_path) {
+                self.paper_selected_dir = new_path.join(relative);
+            }
+        }
+        let expanded: Vec<PathBuf> = self.expanded_paper_dirs.drain().collect();
+        for path in expanded {
+            if let Ok(relative) = path.strip_prefix(old_path) {
+                self.expanded_paper_dirs.insert(new_path.join(relative));
+            } else {
+                self.expanded_paper_dirs.insert(path);
+            }
+        }
+        self.remap_overleaf_bindings(old_path, new_path);
+        self.papers_dirty = true;
     }
 
     fn start_paper_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -14981,16 +15394,13 @@ impl OpenLiterature {
             PaperAction::Open => {
                 self.paper_row_click(path, is_dir, window, cx);
             }
-            PaperAction::NewPaper => {
+            PaperAction::NewFile => {
                 self.paper_selected_dir = dir;
-                self.start_new_paper(window, cx);
+                self.start_paper_create(PaperNewKind::File, window, cx);
             }
             PaperAction::NewFolder => {
                 self.paper_selected_dir = dir;
-                self.create_paper_folder(cx);
-            }
-            PaperAction::NewTex => {
-                self.create_paper_tex_file(dir, window, cx);
+                self.start_paper_create(PaperNewKind::Folder, window, cx);
             }
             PaperAction::BindOverleaf => {
                 self.open_overleaf_bind(path, window, cx);
@@ -16157,7 +16567,7 @@ impl OpenLiterature {
                                         div()
                                             .text_size(theme::ui_text(10.5))
                                             .text_color(rgb(if can_submit {
-                                                0xffffff
+                                                theme::colors().bg
                                             } else {
                                                 theme::colors().faint
                                             }))
@@ -16447,12 +16857,12 @@ impl OpenLiterature {
                 self.expanded_paper_dirs.remove(&path);
                 self.papers_dirty = true;
                 self.remove_overleaf_bindings(&path);
-                self.set_status(tr!("已移入 papers/.trash", "Moved to papers/.trash"), cx);
+                self.set_status(tr!("已移入回收站", "Moved to Trash"), cx);
             }
             Err(error) => self.set_status(
                 tr!(
-                    format!("删除失败：{error}"),
-                    format!("Delete failed: {error}")
+                    format!("移入回收站失败：{error}"),
+                    format!("Could not move it to the Trash: {error}")
                 ),
                 cx,
             ),
@@ -16469,21 +16879,15 @@ impl OpenLiterature {
         entries.push((PaperAction::Open, "folder-open", tr!("打开", "Open"), false));
         if is_dir {
             entries.push((
-                PaperAction::NewPaper,
-                "plus",
-                tr!("在此新建论文", "New paper here"),
+                PaperAction::NewFile,
+                "file-plus",
+                tr!("在此新建文件", "New file here"),
                 false,
             ));
             entries.push((
                 PaperAction::NewFolder,
                 "folder-plus",
-                tr!("新建文件夹", "New folder"),
-                false,
-            ));
-            entries.push((
-                PaperAction::NewTex,
-                "file-plus",
-                tr!("新建 .tex 文件", "New .tex file"),
+                tr!("在此新建文件夹", "New folder here"),
                 false,
             ));
             if self.overleaf_binding(&menu.path).is_some() {
@@ -16523,7 +16927,7 @@ impl OpenLiterature {
         entries.push((
             PaperAction::Delete,
             "trash",
-            tr!("移到 .trash", "Move to .trash"),
+            tr!("移入回收站", "Move to Trash"),
             true,
         ));
         entries.push((
@@ -16608,192 +17012,6 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.paper_menu = None;
                         cx.notify();
-                    })),
-            )
-            .child(panel)
-    }
-
-    fn render_new_paper_dialog(&self, cx: &mut Context<Self>) -> Div {
-        let can_create = !self.paper_new_input.read(cx).content().trim().is_empty();
-        let parent_label = self
-            .paper_new_parent
-            .strip_prefix(&self.papers_root)
-            .map(|path| {
-                if path.as_os_str().is_empty() {
-                    "papers/".to_string()
-                } else {
-                    format!("papers/{}/", path.display())
-                }
-            })
-            .unwrap_or_else(|_| self.paper_new_parent.display().to_string());
-        let mut panel = div()
-            .id("new-paper-panel")
-            .occlude()
-            .mt(px(110.))
-            .w(px(520.))
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::colors().elevated))
-            .border_1()
-            .border_color(rgb(theme::colors().border))
-            .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .overflow_hidden()
-            .child(
-                div()
-                    .h(px(46.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(theme::colors().border))
-                    .child(ui::icon("code", 14., theme::colors().accent))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(12.5))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("新建论文", "New paper")),
-                    )
-                    .child(div().flex_1())
-                    .child(ui::keycap("Esc")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p(px(18.))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(10.))
-                            .line_height(theme::ui_text(16.))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(tr!(
-                                "会在论文库中创建独立文件夹与 main.tex，并在工作区打开 LaTeX 编辑与 PDF 预览。",
-                                "Creates a folder with main.tex in the papers library and opens its LaTeX editor and PDF preview."
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(9.))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(parent_label),
-                    )
-                    .child(
-                        div()
-                            .h(px(38.))
-                            .flex()
-                            .items_center()
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .bg(rgb(theme::colors().bg))
-                            .border_1()
-                            .border_color(rgb(theme::colors().accent))
-                            .child(self.paper_new_input.clone()),
-                    )
-                    .when_some(self.paper_new_error.clone(), |body, error| {
-                        body.child(
-                            div()
-                                .text_size(theme::ui_text(9.5))
-                                .text_color(rgb(theme::colors().red))
-                                .child(error),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id("new-paper-cancel")
-                                    .h(px(30.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(rgb(theme::colors().border))
-                                    .bg(rgb(theme::colors().panel_alt))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_new_paper(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(theme::ui_text(10.5))
-                                            .text_color(rgb(theme::colors().text))
-                                            .child(tr!("取消", "Cancel")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("new-paper-create")
-                                    .h(px(30.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .bg(rgb(if can_create {
-                                        theme::colors().accent
-                                    } else {
-                                        theme::colors().panel_alt
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_new_paper(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(theme::ui_text(10.5))
-                                            .text_color(rgb(if can_create {
-                                                0xffffff
-                                            } else {
-                                                theme::colors().faint
-                                            }))
-                                            .child(tr!("创建", "Create")),
-                                    ),
-                            ),
-                    ),
-            );
-        if self.paper_new_error.is_some() {
-            panel = panel.border_color(rgb(theme::colors().red));
-        }
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" => {
-                        this.confirm_new_paper(window, cx);
-                        cx.stop_propagation();
-                    }
-                    "escape" => {
-                        this.close_new_paper(window, cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(
-                div()
-                    .id("new-paper-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_new_paper(window, cx);
                     })),
             )
             .child(panel)
@@ -17619,6 +17837,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let text_entity = active_id.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Text { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let paper_entity = active_id.and_then(|id| {
             self.tabs
                 .iter()
@@ -17908,6 +18135,17 @@ impl OpenLiterature {
             Some((PageKind::Image(path), _, _, _, _)) => {
                 self.render_image_page(path.as_path()).into_any_element()
             }
+            Some((PageKind::Text(_), _, _, _, _)) => match text_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             Some((PageKind::Office(_), _, _, _, _)) => match office_entity {
                 Some(page) => div()
                     .flex()
@@ -18253,21 +18491,71 @@ impl OpenLiterature {
         active: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut strip = div()
-            .id(ElementId::Name(format!("pane-tab-strip-{pane_id}").into()))
-            .flex()
-            .items_center()
-            .h_full()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(2.))
-            .px(px(6.))
-            .overflow_hidden();
+        let colors = theme::colors();
+        let active_index = active.and_then(|id| tabs.iter().position(|tab| *tab == id));
+        // Remember which way the selection moved, so the block trailing behind
+        // it can settle a beat after the one it moves towards.
+        let backdrop = {
+            let mut states = self.pane_tab_backdrop.borrow_mut();
+            let state = states.entry(pane_id).or_default();
+            if state.active != active {
+                let previous = state
+                    .active
+                    .and_then(|id| tabs.iter().position(|tab| *tab == id));
+                state.direction = match (previous, active_index) {
+                    (Some(from), Some(to)) if to > from => 1,
+                    (Some(from), Some(to)) if to < from => -1,
+                    _ => 0,
+                };
+                state.active = active;
+            }
+            *state
+        };
+        // The strip paints its own background, which lets the selected tab bleed
+        // into the page below: top corners rounded, sides straight, open bottom.
+        let seam = TabBackdropPaint {
+            left: backdrop.from_left,
+            right: backdrop.from_right,
+            background: colors.panel_alt,
+            tab: colors.bg,
+            radius: theme::RADIUS_TAB,
+            edge_radius: SHELL_CARD_RADIUS,
+            show_tab: backdrop.measured && active_index.is_some(),
+        };
+        let (from_left, from_right) = (backdrop.from_left, backdrop.from_right);
+        let (to_left, to_right) = (backdrop.left, backdrop.right);
+        let direction = backdrop.direction;
+        let ease = gpui::ease_out_quint();
+        let fast_share = TAB_SEAM_FAST_MS as f32 / TAB_SEAM_SLOW_MS as f32;
+        let seam = seam.with_animation(
+            ElementId::Name(format!("pane-tab-seam-{pane_id}-{}", backdrop.generation).into()),
+            Animation::new(Duration::from_millis(TAB_SEAM_SLOW_MS)),
+            move |seam, t| {
+                // Only the two widths travel: the block the selection moves
+                // towards lands in 150ms, the one it leaves behind in 200ms.
+                let (left_t, right_t) = match direction {
+                    1 => (t, (t / fast_share).min(1.)),
+                    -1 => ((t / fast_share).min(1.), t),
+                    _ => (t, t),
+                };
+                seam.at(
+                    from_left + (to_left - from_left) * ease(left_t),
+                    from_right + (to_right - from_right) * ease(right_t),
+                )
+            },
+        );
+        let mut children: Vec<AnyElement> = Vec::new();
+        // Index of the selected tab among the strip's children, counting the
+        // seam that is pushed first and paints the strip's own bounds.
+        let mut active_child = None;
         for (index, tab_id) in tabs.iter().enumerate() {
             let Some(tab) = self.tabs.iter().find(|tab| tab.id == *tab_id) else {
                 continue;
             };
             let is_active = active == Some(*tab_id);
+            if is_active {
+                active_child = Some(children.len() + 1);
+            }
             // Chrome keeps narrow tabs readable by dropping the close button
             // on the crowded ones instead of squeezing the title to an ellipsis.
             let dense = tabs.len() > 7;
@@ -18278,7 +18566,7 @@ impl OpenLiterature {
             let next_active = tabs
                 .get(index + 1)
                 .is_some_and(|next| active == Some(*next));
-            strip = strip.child(
+            children.push(
                 div()
                     .id(ElementId::named_usize("pane-tab", id as usize))
                     .relative()
@@ -18292,26 +18580,10 @@ impl OpenLiterature {
                     .max_w(px(220.))
                     .rounded(px(theme::RADIUS_TAB))
                     .overflow_hidden()
-                    .bg(if is_active {
-                        rgb(theme::colors().elevated)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .when(is_active, |tab| {
-                        tab.border_1()
-                            .border_color(rgb(theme::colors().border_soft))
-                            .shadow_xs()
-                    })
-                    // Hover previews the exact active-tab surface instead of
-                    // introducing a separate hover color.
+                    // The selected tab has no surface of its own: the seam
+                    // paints it, so it can run straight into the page.
                     .when(!is_active, |tab| {
-                        tab.hover(|style| {
-                            style
-                                .bg(rgb(theme::colors().elevated))
-                                .border_1()
-                                .border_color(rgb(theme::colors().border_soft))
-                                .shadow_xs()
-                        })
+                        tab.hover(|style| style.bg(rgb(theme::colors().hover)))
                     })
                     .cursor_pointer()
                     .on_mouse_down(
@@ -18422,17 +18694,76 @@ impl OpenLiterature {
                                 ))
                                 .child(ui::icon("x", 9., theme::colors().faint)),
                         )
-                    }),
+                    })
+                    .into_any_element(),
             );
             if !is_active && !next_active && index + 1 < tabs.len() {
-                strip = strip.child(
+                children.push(
                     div()
                         .w(px(1.))
                         .h(px(14.))
                         .flex_shrink_0()
-                        .bg(rgb(theme::colors().border_soft)),
+                        .bg(rgb(theme::colors().border_soft))
+                        .into_any_element(),
                 );
             }
+        }
+        let mut strip = div()
+            .on_children_prepainted({
+                let seams = self.pane_tab_backdrop.clone();
+                let first_tab = active_child == Some(1);
+                move |bounds: Vec<Bounds<Pixels>>, window, cx| {
+                    let (Some(strip_bounds), Some(tab_bounds)) = (
+                        bounds.first().copied(),
+                        active_child.and_then(|index| bounds.get(index).copied()),
+                    ) else {
+                        return;
+                    };
+                    // Keep the fractions: the seam follows the tab's real edges
+                    // rather than a rounded guess at them. The first tab sits
+                    // against the pane's own edge, so its surface starts there
+                    // instead of leaving a sliver of strip tone whose corner
+                    // would collide with the card's.
+                    let left = if first_tab {
+                        0.0
+                    } else {
+                        f32::from(tab_bounds.left() - strip_bounds.left())
+                    };
+                    let right = f32::from(strip_bounds.right() - tab_bounds.right());
+                    let mut states = seams.borrow_mut();
+                    let state = states.entry(pane_id).or_default();
+                    if state.measured
+                        && (state.left - left).abs() < 0.05
+                        && (state.right - right).abs() < 0.05
+                    {
+                        return;
+                    }
+                    state.from_left = if state.measured { state.left } else { left };
+                    state.from_right = if state.measured { state.right } else { right };
+                    state.left = left;
+                    state.right = right;
+                    state.measured = true;
+                    state.generation = state.generation.wrapping_add(1);
+                    drop(states);
+                    // The measurement is one frame behind the click, so ask for
+                    // that frame explicitly: without it the seam sits still until
+                    // some unrelated input happens to repaint the window.
+                    window.request_animation_frame();
+                    cx.notify(window.current_view());
+                }
+            })
+            .flex()
+            .items_center()
+            .h_full()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(2.))
+            .px(px(6.))
+            .overflow_hidden()
+            // Painted first, so the seam sits under the labels.
+            .child(div().absolute().inset_0().child(seam));
+        for child in children {
+            strip = strip.child(child);
         }
         div()
             .id(ElementId::Name(format!("pane-tab-bar-{pane_id}").into()))
@@ -18441,8 +18772,6 @@ impl OpenLiterature {
             .h(theme::TAB_BAR_H)
             .min_w(px(0.))
             .bg(rgb(theme::colors().panel_alt))
-            .border_b_1()
-            .border_color(rgb(theme::colors().border_soft))
             .child(strip)
             .child(
                 div()
@@ -18832,56 +19161,104 @@ impl OpenLiterature {
             );
         }
 
-        let visible_columns = self
-            .columns
-            .iter()
-            .filter(|column| column.visible)
-            .cloned()
-            .map(|mut column| {
-                column.width = effective_column_width(&column);
-                column
-            })
-            .collect::<Vec<_>>();
-        let total_width = visible_columns
-            .iter()
-            .map(|column| column.width)
-            .sum::<f32>()
-            .max(480.0);
         let table_scroll = self
             .overview_table_scrolls
             .entry(tab_id)
             .or_default()
             .clone();
+        // The table stretches to fill its pane instead of ending in a strip of
+        // empty space. The pane width is only known once the scroll area has been
+        // laid out, so the first frame uses the natural widths and one more frame
+        // follows the measurement.
+        let available = f32::from(table_scroll.bounds().size.width);
+        let measured = self.overview_table_widths.get(&tab_id).copied();
+        if (measured.unwrap_or(-1.0) - available).abs() > 0.5 {
+            self.overview_table_widths.insert(tab_id, available);
+            cx.notify();
+        }
+        let visible_columns = overview_columns(&self.columns, available);
+        let total_width = visible_columns
+            .iter()
+            .map(|column| column.width)
+            .sum::<f32>()
+            .max(480.0);
 
         results = results.child(
+            // The scrollbar is a sibling of the scrolled element: a child would
+            // be painted with the scroll offset applied and slide away with the
+            // columns.
             div()
-                .id(ElementId::Name(
-                    format!("overview-table-scroll-{tab_id}").into(),
-                ))
+                .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_scroll()
-                .track_scroll(&table_scroll)
                 .child(
                     div()
-                        .w(px(total_width))
-                        .h_full()
+                        .id(ElementId::Name(
+                            format!("overview-table-scroll-{tab_id}").into(),
+                        ))
                         .flex()
                         .flex_col()
-                        .child(self.render_table_header(&visible_columns, cx))
-                        .child({
-                            let mut area = div()
-                                .relative()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .child(self.render_list(tab_id, visible_columns, window, cx));
-                            if self.filtered.is_empty() {
-                                area = area.child(self.render_empty_state(cx));
-                            }
-                            area
-                        }),
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_scroll()
+                        .track_scroll(&table_scroll)
+                        .child(
+                            div()
+                                .w(px(total_width))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_table_header(&visible_columns, cx))
+                                .child({
+                                    let mut area = div().relative().flex_1().min_h(px(0.)).child(
+                                        self.render_list(tab_id, visible_columns, window, cx),
+                                    );
+                                    if self.filtered.is_empty() {
+                                        area = area.child(self.render_empty_state(cx));
+                                    }
+                                    // Rows fade out at either end of the viewport
+                                    // while there is more of the list past it.
+                                    let list_scroll = self
+                                        .overview_list_scrolls
+                                        .entry(tab_id)
+                                        .or_default()
+                                        .clone();
+                                    let bg = theme::colors().bg;
+                                    for (edge, alpha) in [
+                                        (FadeEdge::Top, self.overview_fade_top.clone()),
+                                        (FadeEdge::Bottom, self.overview_fade_bottom.clone()),
+                                    ] {
+                                        area = area.child(ListEdgeFade {
+                                            handle: list_scroll.clone(),
+                                            edge,
+                                            color: bg,
+                                            height: 26.,
+                                            alpha,
+                                        });
+                                    }
+                                    area
+                                }),
+                        ),
+                )
+                // Wide column sets scroll sideways; the bar disappears on its own as
+                // soon as the columns fit again. The wrapper gives the bar a
+                // viewport to lay itself out against, the way the component
+                // library's own table does it.
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(Scrollbar::width())
+                        .child(
+                            Scrollbar::horizontal(&table_scroll)
+                                .viewport_from_layout()
+                                .id(ElementId::Name(format!("overview-hscroll-{tab_id}").into()))
+                                .mode(ScrollbarMode::Always),
+                        ),
                 ),
         );
 
@@ -18897,6 +19274,13 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().panel))
             .border_b_1()
             .border_color(rgb(theme::colors().border));
+        // A divider drag freezes the stretched layout first, so the columns keep the
+        // widths the user sees and the divider tracks the pointer exactly instead
+        // of re-stretching on every frame.
+        let rendered_widths = columns
+            .iter()
+            .map(|column| (column.key.clone(), column.width))
+            .collect::<Vec<_>>();
         for column in columns {
             let key = column.key.clone();
             let is_tags = key == "tags";
@@ -18944,6 +19328,8 @@ impl OpenLiterature {
                     ));
             }
             let resize_key = key.clone();
+            let resize_width = column.width;
+            let rendered = rendered_widths.clone();
             cell = cell.child(
                 div()
                     .id(ElementId::Name(
@@ -18964,10 +19350,17 @@ impl OpenLiterature {
                                 .iter()
                                 .position(|column| column.key == resize_key)
                             {
+                                for (key, width) in &rendered {
+                                    if let Some(column) =
+                                        this.columns.iter_mut().find(|column| column.key == *key)
+                                    {
+                                        column.width = *width;
+                                    }
+                                }
                                 this.column_resize = Some(ColumnResize {
                                     index,
                                     start_x: f32::from(event.position.x),
-                                    start_width: this.columns[index].width,
+                                    start_width: resize_width,
                                 });
                                 cx.stop_propagation();
                                 cx.notify();
@@ -21006,8 +21399,6 @@ impl OpenLiterature {
                         let item = &this.library.items[*item_index];
                         let selected = this.selected == Some(item.id);
                         let item_id = item.id;
-                        let pdf = item.has_pdf();
-                        let type_color = theme::item_type_color(&item.item_type);
                         let mut row = div()
                             .id(ElementId::named_usize("item-row", index))
                             .h(px(34.))
@@ -21044,16 +21435,7 @@ impl OpenLiterature {
                                     .h_full()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
                                     .px(px(10.))
-                                    .child(
-                                        div()
-                                            .w(px(3.))
-                                            .h(px(16.))
-                                            .flex_shrink_0()
-                                            .rounded_sm()
-                                            .bg(rgb(type_color)),
-                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -21072,12 +21454,6 @@ impl OpenLiterature {
                                             }))
                                             .child(item.title.clone()),
                                     )
-                                    .child(if pdf {
-                                        ui::icon("paperclip", 11., theme::colors().faint)
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    })
                             } else if key == "tags" {
                                 let mut tags = div()
                                     .w(px(width))
@@ -22740,6 +23116,8 @@ impl OpenLiterature {
                     "↑↓ select · Enter open · Esc close"
                 )),
         );
+        // Covers everything below the titlebar; the bar itself dismisses the
+        // dropdown with its own press handler, so the field stays clickable.
         div()
             .absolute()
             .top(theme::TOP_BAR_H)
@@ -22752,11 +23130,7 @@ impl OpenLiterature {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_menu_open = false;
-                        this.search_result_index = 0;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_search_menu(cx))),
             )
             .child(panel)
             .into_any_element()
@@ -24505,7 +24879,7 @@ impl OpenLiterature {
                                                     .text_size(theme::ui_text(9.5))
                                                     .font_weight(theme::semibold())
                                                     .text_color(rgb(theme::colors().red))
-                                                    .child(tr!("全部删除", "Delete all")),
+                                                    .child(tr!("永久删除全部", "Delete all forever")),
                                             ),
                                     )
                             })
@@ -27158,6 +27532,30 @@ fn load_columns() -> Vec<ColumnState> {
     columns
 }
 
+/// The visible overview columns at their working widths. The natural widths are
+/// stretched proportionally so the table always fills the pane; when they already
+/// overflow it they keep their width and the table scrolls sideways instead.
+/// Widths the user dragged earlier stay the base, so only the surplus is shared.
+fn overview_columns(columns: &[ColumnState], available: f32) -> Vec<ColumnState> {
+    let mut columns = columns
+        .iter()
+        .filter(|column| column.visible)
+        .cloned()
+        .map(|mut column| {
+            column.width = effective_column_width(&column);
+            column
+        })
+        .collect::<Vec<_>>();
+    let natural = columns.iter().map(|column| column.width).sum::<f32>();
+    if available > natural + 0.5 && natural > 0.0 {
+        let stretch = available / natural;
+        for column in &mut columns {
+            column.width *= stretch;
+        }
+    }
+    columns
+}
+
 /// Fixed-content columns must grow with the interface font so years, issue
 /// numbers and tag pills stay readable. User-resized widths are still honored
 /// when they are wider than this floor.
@@ -27601,6 +27999,41 @@ fn is_office_path(path: &Path) -> bool {
         })
 }
 
+/// True when the file reads as text, so the editor can show it. Extensions we
+/// know are decided outright; anything else is probed by looking for bytes that
+/// never appear in text.
+fn is_text_like(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "tex" | "bib" | "sty" | "cls" | "bst" | "aux" | "toc" | "out" | "log" | "txt" | "text"
+        | "md" | "markdown" | "rst" | "csv" | "tsv" | "json" | "jsonc" | "toml" | "yaml"
+        | "yml" | "ini" | "cfg" | "conf" | "env" | "xml" | "html" | "htm" | "css" | "js"
+        | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "rs" | "py" | "rb" | "go" | "java" | "kt"
+        | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "sh" | "bash" | "zsh" | "ps1" | "bat"
+        | "sql" | "lua" | "pl" | "r" | "m" | "swift" | "scss" | "sass" | "less" | "vue"
+        | "svelte" | "gitignore" | "dockerfile" | "makefile" => true,
+        // A known binary format never reaches the editor.
+        "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svgz" | "ico" | "tif"
+        | "tiff" | "zip" | "gz" | "bz2" | "xz" | "7z" | "rar" | "tar" | "docx" | "docm"
+        | "xlsx" | "xlsm" | "pptx" | "pptm" | "doc" | "xls" | "ppt" | "exe" | "dll" | "so"
+        | "dylib" | "bin" | "mp3" | "mp4" | "wav" | "avi" | "mkv" | "mov" | "ttf" | "otf"
+        | "woff" | "woff2" => false,
+        // Unknown: read a slice and look for NUL bytes, the way every editor
+        // decides whether a file is worth showing.
+        _ => {
+            let Ok(bytes) = fs::read(path) else {
+                return false;
+            };
+            let head = &bytes[..bytes.len().min(4096)];
+            !head.contains(&0) && std::str::from_utf8(head).is_ok()
+        }
+    }
+}
+
 /// App-data folder for annotations of a PDF opened from outside the library.
 /// The stable hash keeps each file's annotations separate without writing into
 /// the user's own folder.
@@ -27619,6 +28052,18 @@ fn external_document_folder(path: &Path) -> PathBuf {
 /// folder keep their normal target; the blank part of a row outside that folder
 /// means the library root, so users do not have to scroll to the empty space
 /// below the whole tree to move an item out of a folder.
+/// A paper row may be dropped on a folder that is neither itself nor one of its
+/// own descendants, and only when that would actually change its parent.
+fn paper_drop_allowed(_root: &Path, source: &Path, target: &Path) -> bool {
+    if !source.exists() || !target.is_dir() {
+        return false;
+    }
+    if target.starts_with(source) {
+        return false;
+    }
+    source.parent() != Some(target)
+}
+
 fn tree_drop_target(root: &Path, source: &Path, row_path: &Path, row_target: &Path) -> PathBuf {
     if let Some(parent) = source.parent()
         && parent != root
@@ -28129,25 +28574,53 @@ mod shortcut_tests {
     }
 }
 
-/// Paints the moving highlight behind the hovered titlebar menu.
-///
-/// It is a raw element rather than a div on purpose: a div would register a
-/// hitbox on top of the menu label and swallow its clicks while the pointer
-/// hovers the bar.
-struct MenuHoverPill {
-    left: f32,
-    width: f32,
+/// Which end of a scroll area an edge fade sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FadeEdge {
+    Top,
+    Bottom,
 }
 
-impl MenuHoverPill {
-    fn at(mut self, left: f32, width: f32) -> Self {
-        self.left = left;
-        self.width = width;
-        self
+/// Fades the rows out at one end of a scrolling list while there is more content
+/// in that direction, and fades the mask itself in and out.
+///
+/// It is a raw element for two reasons. It reads the list's scroll offset while
+/// painting, so scrolling drives the mask without re-rendering the whole page for
+/// every wheel tick, and it keeps no hitbox, so rows under the mask stay
+/// clickable. The mask animates by asking for follow-up frames instead of
+/// restarting an element animation that the page render would have to trigger.
+struct ListEdgeFade {
+    handle: UniformListScrollHandle,
+    edge: FadeEdge,
+    /// Row background, faded towards transparent away from the edge.
+    color: u32,
+    height: f32,
+    /// Alpha carried across frames, so the mask eases in instead of popping.
+    alpha: Rc<Cell<f32>>,
+}
+
+impl ListEdgeFade {
+    /// Whether there is hidden content past this edge. Both numbers come from the
+    /// list itself: its measured content height and the viewport it was laid out in.
+    /// The tracked handle's `max_offset` stays zero because the list is
+    /// virtualized and never overflows its own element box.
+    fn edge_has_more(&self) -> bool {
+        let state = self.handle.0.borrow();
+        let offset = state.base_handle.offset().y;
+        let viewport = state.base_handle.bounds().size.height;
+        let content = state
+            .last_item_size
+            .map(|size| size.contents.height)
+            .unwrap_or_default();
+        let max = (viewport - content).min(px(0.));
+        match self.edge {
+            FadeEdge::Top => offset < px(-0.5),
+            FadeEdge::Bottom => offset > max + px(0.5),
+        }
     }
 }
 
-impl gpui::Element for MenuHoverPill {
+impl gpui::Element for ListEdgeFade {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -28168,10 +28641,14 @@ impl gpui::Element for MenuHoverPill {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.position = gpui::Position::Absolute;
-        style.inset.left = px(self.left).into();
-        style.inset.top = px(9.).into();
-        style.size.width = px(self.width.max(0.0)).into();
-        style.size.height = px(27.).into();
+        style.inset.left = px(0.).into();
+        style.inset.right = px(0.).into();
+        match self.edge {
+            FadeEdge::Top => style.inset.top = px(0.).into(),
+            FadeEdge::Bottom => style.inset.bottom = px(0.).into(),
+        }
+        style.size.width = relative(1.).into();
+        style.size.height = px(self.height).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -28196,16 +28673,223 @@ impl gpui::Element for MenuHoverPill {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        let target = if self.edge_has_more() { 1. } else { 0. };
+        let current = self.alpha.get();
+        let next = current + (target - current) * 0.28;
+        let settled = (target - next).abs() < 0.01;
+        let alpha = if settled { target } else { next };
+        self.alpha.set(alpha);
+        if alpha <= 0.004 {
+            return;
+        }
+
+        let solid = (self.color << 8) | ((alpha.clamp(0., 1.) * 255.) as u32);
+        let clear = self.color << 8;
+        // `0.` points the gradient up and `180.` points it down, and the first
+        // stop sits where the gradient starts: opaque at the edge, clear where
+        // the rows come in.
+        let angle = match self.edge {
+            FadeEdge::Top => 180.,
+            FadeEdge::Bottom => 0.,
+        };
         window.paint_quad(gpui::quad(
             bounds,
-            gpui::Corners::all(px(theme::RADIUS_CONTROL)),
-            // The bar itself is white in light themes, so the indicator uses
-            // the soft hover tone instead of `elevated` to stay visible.
-            rgb(theme::colors().hover),
+            gpui::Corners::<Pixels>::default(),
+            gpui::linear_gradient(
+                angle,
+                gpui::linear_color_stop(rgba(solid), 0.),
+                gpui::linear_color_stop(rgba(clear), 1.),
+            ),
             gpui::Edges::<Pixels>::default(),
             gpui::transparent_black(),
             gpui::BorderStyle::default(),
         ));
+        if !settled {
+            window.request_animation_frame();
+        }
+    }
+}
+
+/// Paints a tab strip's background and the selected tab's seam.
+///
+/// Two background blocks sit either side of the selection. Their inner bottom
+/// corners are cut by a flare of the tab colour, which is what makes the
+/// selected tab read as part of the page below instead of a floating pill.
+struct TabBackdropPaint {
+    /// Width of the block left of the selection, in fractional pixels.
+    left: f32,
+    /// Width of the block right of the selection.
+    right: f32,
+    background: u32,
+    tab: u32,
+    radius: f32,
+    /// Radius the selection's top left corner takes when it sits at the strip's
+    /// own left edge: there the pane's card already rounds the corner, so the
+    /// tab must not cut a second, nearly tangent arc inside it.
+    edge_radius: f32,
+    /// False before the first measurement, and when nothing is selected.
+    show_tab: bool,
+}
+
+impl TabBackdropPaint {
+    fn at(mut self, left: f32, right: f32) -> Self {
+        self.left = left;
+        self.right = right;
+        self
+    }
+}
+
+impl gpui::Element for TabBackdropPaint {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        let left = self.left.clamp(0.0, width);
+        let right = self.right.clamp(0.0, width);
+        let tab_width = width - left - right;
+        let empty_edges = gpui::Edges::<Pixels>::default();
+        window.paint_quad(gpui::quad(
+            bounds,
+            gpui::Corners::default(),
+            rgb(self.background),
+            empty_edges,
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+        if !self.show_tab || tab_width <= 0.5 {
+            return;
+        }
+        let radius = self.radius.max(0.0).min(tab_width / 2.0).min(height);
+        let top = bounds.top();
+        let bottom = bounds.bottom();
+        let tab_left = bounds.left() + px(left);
+        let left_corner = if left <= 0.5 {
+            self.edge_radius
+        } else {
+            radius
+        }
+        .max(0.0)
+        .min(tab_width / 2.0)
+        .min(height);
+        // The selected tab: rounded top corners, straight sides, open bottom.
+        window.paint_quad(gpui::quad(
+            Bounds::new(point(tab_left, top), size(px(tab_width), px(height))),
+            gpui::Corners {
+                top_left: px(left_corner),
+                top_right: px(radius),
+                bottom_left: px(0.),
+                bottom_right: px(0.),
+            },
+            rgb(self.tab),
+            empty_edges,
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+        // Each block keeps a rounded inner bottom corner. The sliver that
+        // rounding cuts away is filled with the tab colour, so the tab spills
+        // into the strip instead of meeting it at a right angle.
+        if radius > 0.5 {
+            let tab_right = tab_left + px(tab_width);
+            // A block can be narrower than the radius: the first tab only leaves
+            // it the strip's own padding, so round as far as the room allows.
+            let left_radius = radius.min(left);
+            let right_radius = radius.min(right);
+            if left_radius > 0.5 {
+                paint_fillet(
+                    window,
+                    point(tab_left, bottom),
+                    point(tab_left - px(left_radius), bottom),
+                    point(tab_left - px(left_radius), bottom - px(left_radius)),
+                    -std::f32::consts::FRAC_PI_2,
+                    left_radius,
+                    self.tab,
+                );
+            }
+            if right_radius > 0.5 {
+                paint_fillet(
+                    window,
+                    point(tab_right, bottom),
+                    point(tab_right + px(right_radius), bottom),
+                    point(tab_right + px(right_radius), bottom - px(right_radius)),
+                    std::f32::consts::FRAC_PI_2,
+                    right_radius,
+                    self.tab,
+                );
+            }
+        }
+    }
+}
+
+/// Fill the sliver between a tab's straight side and the arc that rounds the
+/// neighbouring block's inner bottom corner.
+fn paint_fillet(
+    window: &mut Window,
+    corner: gpui::Point<Pixels>,
+    edge: gpui::Point<Pixels>,
+    centre: gpui::Point<Pixels>,
+    sweep: f32,
+    radius: f32,
+    color: u32,
+) {
+    const STEPS: usize = 12;
+    let (cx, cy) = (f32::from(centre.x), f32::from(centre.y));
+    let start = (f32::from(edge.y) - cy).atan2(f32::from(edge.x) - cx);
+    let mut builder = gpui::PathBuilder::fill();
+    builder.move_to(corner);
+    builder.line_to(edge);
+    for step in 1..=STEPS {
+        let angle = start + sweep * (step as f32 / STEPS as f32);
+        builder.line_to(point(
+            px(cx + radius * angle.cos()),
+            px(cy + radius * angle.sin()),
+        ));
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, rgb(color));
     }
 }
 
