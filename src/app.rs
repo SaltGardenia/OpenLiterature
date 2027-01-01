@@ -9,12 +9,12 @@ use std::{
 };
 
 use gpui::{
-    Action, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
-    Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem, PathPromptOptions,
-    Pixels, Render, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
-    point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    Action, Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, ClipboardItem,
+    Context, Div, ElementId, Entity, Focusable, FontWeight, KeyBinding, KeyBindingContextPredicate,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction,
+    OperatingSystem, PathPromptOptions, Pixels, Render, ScrollHandle, ScrollStrategy, Subscription,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{
     InteractiveElementExt as _,
@@ -30,6 +30,10 @@ const AUTHOR_PREVIEW_LIMIT: usize = 6;
 // Layered shell geometry: the workspace and Agent cards float above the
 // window backdrop. One gap drives the sidebar, workspace and split-pane seams;
 // the titlebar uses its own tighter inset below.
+/// The tab seam settles quickly on the side the selection moves towards and a
+/// touch slower on the side it leaves behind.
+const TAB_SEAM_FAST_MS: u64 = 150;
+const TAB_SEAM_SLOW_MS: u64 = 200;
 const SHELL_GAP: f32 = 8.;
 // The titlebar already carries its own vertical centering space, so its seam
 // to the content uses a tighter inset than the gaps between workspace cards.
@@ -1611,6 +1615,27 @@ struct TabDrag {
     drop: Option<TabDrop>,
 }
 
+/// Where the selected tab sits inside a pane's tab strip, and how the seam
+/// between the two background blocks should travel to reach it.
+#[derive(Clone, Copy, Default)]
+struct TabBackdrop {
+    /// Selected tab's span inside the strip, in the strip's own pixels.
+    left: f32,
+    right: f32,
+    /// Selection the span belongs to.
+    active: Option<u64>,
+    /// Span the running animation starts from.
+    from_left: f32,
+    from_right: f32,
+    /// +1 when the selection moved right, -1 when it moved left, 0 when it was
+    /// placed rather than moved.
+    direction: i8,
+    /// Bumped every time a new animation begins, so the element restarts.
+    generation: u32,
+    /// False until the first measurement lands, so nothing animates in from 0.
+    measured: bool,
+}
+
 struct SplitDrag {
     id: u64,
     axis: SplitAxis,
@@ -2075,6 +2100,8 @@ struct OpenLiterature {
     split_drag: Option<SplitDrag>,
     /// Pane rectangles captured during prepaint; used to resolve drop targets.
     pane_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    /// Measured tab seam per pane, driving the tab strip backdrop.
+    pane_tab_backdrop: Rc<RefCell<HashMap<u64, TabBackdrop>>>,
     /// Split spans captured during prepaint; used to drag the divider.
     split_bounds: Rc<RefCell<HashMap<u64, f32>>>,
     /// Measured spans of the top-bar menu buttons, keyed by menu index.
@@ -2984,6 +3011,7 @@ impl OpenLiterature {
             tab_drag: None,
             split_drag: None,
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pane_tab_backdrop: Rc::new(RefCell::new(HashMap::new())),
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             menu_spans: Rc::new(RefCell::new(HashMap::new())),
             menu_width: Rc::new(Cell::new(0.0)),
@@ -18446,21 +18474,70 @@ impl OpenLiterature {
         active: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut strip = div()
-            .id(ElementId::Name(format!("pane-tab-strip-{pane_id}").into()))
-            .flex()
-            .items_center()
-            .h_full()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(2.))
-            .px(px(6.))
-            .overflow_hidden();
+        let colors = theme::colors();
+        let active_index = active.and_then(|id| tabs.iter().position(|tab| *tab == id));
+        // Remember which way the selection moved, so the block trailing behind
+        // it can settle a beat after the one it moves towards.
+        let backdrop = {
+            let mut states = self.pane_tab_backdrop.borrow_mut();
+            let state = states.entry(pane_id).or_default();
+            if state.active != active {
+                let previous = state
+                    .active
+                    .and_then(|id| tabs.iter().position(|tab| *tab == id));
+                state.direction = match (previous, active_index) {
+                    (Some(from), Some(to)) if to > from => 1,
+                    (Some(from), Some(to)) if to < from => -1,
+                    _ => 0,
+                };
+                state.active = active;
+            }
+            *state
+        };
+        // The strip paints its own background, which lets the selected tab bleed
+        // into the page below: top corners rounded, sides straight, open bottom.
+        let seam = TabBackdropPaint {
+            left: backdrop.from_left,
+            right: backdrop.from_right,
+            background: colors.panel_alt,
+            tab: colors.bg,
+            radius: theme::RADIUS_TAB,
+            show_tab: backdrop.measured && active_index.is_some(),
+        };
+        let (from_left, from_right) = (backdrop.from_left, backdrop.from_right);
+        let (to_left, to_right) = (backdrop.left, backdrop.right);
+        let direction = backdrop.direction;
+        let ease = gpui::ease_out_quint();
+        let fast_share = TAB_SEAM_FAST_MS as f32 / TAB_SEAM_SLOW_MS as f32;
+        let seam = seam.with_animation(
+            ElementId::Name(format!("pane-tab-seam-{pane_id}-{}", backdrop.generation).into()),
+            Animation::new(Duration::from_millis(TAB_SEAM_SLOW_MS)),
+            move |seam, t| {
+                // Only the two widths travel: the block the selection moves
+                // towards lands in 150ms, the one it leaves behind in 200ms.
+                let (left_t, right_t) = match direction {
+                    1 => (t, (t / fast_share).min(1.)),
+                    -1 => ((t / fast_share).min(1.), t),
+                    _ => (t, t),
+                };
+                seam.at(
+                    from_left + (to_left - from_left) * ease(left_t),
+                    from_right + (to_right - from_right) * ease(right_t),
+                )
+            },
+        );
+        let mut children: Vec<AnyElement> = Vec::new();
+        // Index of the selected tab among the strip's children, counting the
+        // seam that is pushed first and paints the strip's own bounds.
+        let mut active_child = None;
         for (index, tab_id) in tabs.iter().enumerate() {
             let Some(tab) = self.tabs.iter().find(|tab| tab.id == *tab_id) else {
                 continue;
             };
             let is_active = active == Some(*tab_id);
+            if is_active {
+                active_child = Some(children.len() + 1);
+            }
             // Chrome keeps narrow tabs readable by dropping the close button
             // on the crowded ones instead of squeezing the title to an ellipsis.
             let dense = tabs.len() > 7;
@@ -18471,7 +18548,7 @@ impl OpenLiterature {
             let next_active = tabs
                 .get(index + 1)
                 .is_some_and(|next| active == Some(*next));
-            strip = strip.child(
+            children.push(
                 div()
                     .id(ElementId::named_usize("pane-tab", id as usize))
                     .relative()
@@ -18485,26 +18562,10 @@ impl OpenLiterature {
                     .max_w(px(220.))
                     .rounded(px(theme::RADIUS_TAB))
                     .overflow_hidden()
-                    .bg(if is_active {
-                        rgb(theme::colors().elevated)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .when(is_active, |tab| {
-                        tab.border_1()
-                            .border_color(rgb(theme::colors().border_soft))
-                            .shadow_xs()
-                    })
-                    // Hover previews the exact active-tab surface instead of
-                    // introducing a separate hover color.
+                    // The selected tab has no surface of its own: the seam
+                    // paints it, so it can run straight into the page.
                     .when(!is_active, |tab| {
-                        tab.hover(|style| {
-                            style
-                                .bg(rgb(theme::colors().elevated))
-                                .border_1()
-                                .border_color(rgb(theme::colors().border_soft))
-                                .shadow_xs()
-                        })
+                        tab.hover(|style| style.bg(rgb(theme::colors().hover)))
                     })
                     .cursor_pointer()
                     .on_mouse_down(
@@ -18615,17 +18676,68 @@ impl OpenLiterature {
                                 ))
                                 .child(ui::icon("x", 9., theme::colors().faint)),
                         )
-                    }),
+                    })
+                    .into_any_element(),
             );
             if !is_active && !next_active && index + 1 < tabs.len() {
-                strip = strip.child(
+                children.push(
                     div()
                         .w(px(1.))
                         .h(px(14.))
                         .flex_shrink_0()
-                        .bg(rgb(theme::colors().border_soft)),
+                        .bg(rgb(theme::colors().border_soft))
+                        .into_any_element(),
                 );
             }
+        }
+        let mut strip = div()
+            .on_children_prepainted({
+                let seams = self.pane_tab_backdrop.clone();
+                move |bounds: Vec<Bounds<Pixels>>, window, cx| {
+                    let (Some(strip_bounds), Some(tab_bounds)) = (
+                        bounds.first().copied(),
+                        active_child.and_then(|index| bounds.get(index).copied()),
+                    ) else {
+                        return;
+                    };
+                    // Keep the fractions: the seam follows the tab's real edges
+                    // rather than a rounded guess at them.
+                    let left = f32::from(tab_bounds.left() - strip_bounds.left());
+                    let right = f32::from(strip_bounds.right() - tab_bounds.right());
+                    let mut states = seams.borrow_mut();
+                    let state = states.entry(pane_id).or_default();
+                    if state.measured
+                        && (state.left - left).abs() < 0.05
+                        && (state.right - right).abs() < 0.05
+                    {
+                        return;
+                    }
+                    state.from_left = if state.measured { state.left } else { left };
+                    state.from_right = if state.measured { state.right } else { right };
+                    state.left = left;
+                    state.right = right;
+                    state.measured = true;
+                    state.generation = state.generation.wrapping_add(1);
+                    drop(states);
+                    // The measurement is one frame behind the click, so ask for
+                    // that frame explicitly: without it the seam sits still until
+                    // some unrelated input happens to repaint the window.
+                    window.request_animation_frame();
+                    cx.notify(window.current_view());
+                }
+            })
+            .flex()
+            .items_center()
+            .h_full()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(2.))
+            .px(px(6.))
+            .overflow_hidden()
+            // Painted first, so the seam sits under the labels.
+            .child(div().absolute().inset_0().child(seam));
+        for child in children {
+            strip = strip.child(child);
         }
         div()
             .id(ElementId::Name(format!("pane-tab-bar-{pane_id}").into()))
@@ -18634,8 +18746,6 @@ impl OpenLiterature {
             .h(theme::TAB_BAR_H)
             .min_w(px(0.))
             .bg(rgb(theme::colors().panel_alt))
-            .border_b_1()
-            .border_color(rgb(theme::colors().border_soft))
             .child(strip)
             .child(
                 div()
@@ -28571,6 +28681,177 @@ impl gpui::Element for ListEdgeFade {
         if !settled {
             window.request_animation_frame();
         }
+    }
+}
+
+/// Paints a tab strip's background and the selected tab's seam.
+///
+/// Two background blocks sit either side of the selection. Their inner bottom
+/// corners are cut by a flare of the tab colour, which is what makes the
+/// selected tab read as part of the page below instead of a floating pill.
+struct TabBackdropPaint {
+    /// Width of the block left of the selection, in fractional pixels.
+    left: f32,
+    /// Width of the block right of the selection.
+    right: f32,
+    background: u32,
+    tab: u32,
+    radius: f32,
+    /// False before the first measurement, and when nothing is selected.
+    show_tab: bool,
+}
+
+impl TabBackdropPaint {
+    fn at(mut self, left: f32, right: f32) -> Self {
+        self.left = left;
+        self.right = right;
+        self
+    }
+}
+
+impl gpui::Element for TabBackdropPaint {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        let left = self.left.clamp(0.0, width);
+        let right = self.right.clamp(0.0, width);
+        let tab_width = width - left - right;
+        let empty_edges = gpui::Edges::<Pixels>::default();
+        window.paint_quad(gpui::quad(
+            bounds,
+            gpui::Corners::default(),
+            rgb(self.background),
+            empty_edges,
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+        if !self.show_tab || tab_width <= 0.5 {
+            return;
+        }
+        let radius = self.radius.max(0.0).min(tab_width / 2.0).min(height);
+        let top = bounds.top();
+        let bottom = bounds.bottom();
+        let tab_left = bounds.left() + px(left);
+        // The selected tab: rounded top corners, straight sides, open bottom.
+        window.paint_quad(gpui::quad(
+            Bounds::new(point(tab_left, top), size(px(tab_width), px(height))),
+            gpui::Corners {
+                top_left: px(radius),
+                top_right: px(radius),
+                bottom_left: px(0.),
+                bottom_right: px(0.),
+            },
+            rgb(self.tab),
+            empty_edges,
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+        // Each block keeps a rounded inner bottom corner. The sliver that
+        // rounding cuts away is filled with the tab colour, so the tab spills
+        // into the strip instead of meeting it at a right angle.
+        if radius > 0.5 {
+            let tab_right = tab_left + px(tab_width);
+            // A block can be narrower than the radius: the first tab only leaves
+            // it the strip's own padding, so round as far as the room allows.
+            let left_radius = radius.min(left);
+            let right_radius = radius.min(right);
+            if left_radius > 0.5 {
+                paint_fillet(
+                    window,
+                    point(tab_left, bottom),
+                    point(tab_left - px(left_radius), bottom),
+                    point(tab_left - px(left_radius), bottom - px(left_radius)),
+                    -std::f32::consts::FRAC_PI_2,
+                    left_radius,
+                    self.tab,
+                );
+            }
+            if right_radius > 0.5 {
+                paint_fillet(
+                    window,
+                    point(tab_right, bottom),
+                    point(tab_right + px(right_radius), bottom),
+                    point(tab_right + px(right_radius), bottom - px(right_radius)),
+                    std::f32::consts::FRAC_PI_2,
+                    right_radius,
+                    self.tab,
+                );
+            }
+        }
+    }
+}
+
+/// Fill the sliver between a tab's straight side and the arc that rounds the
+/// neighbouring block's inner bottom corner.
+fn paint_fillet(
+    window: &mut Window,
+    corner: gpui::Point<Pixels>,
+    edge: gpui::Point<Pixels>,
+    centre: gpui::Point<Pixels>,
+    sweep: f32,
+    radius: f32,
+    color: u32,
+) {
+    const STEPS: usize = 12;
+    let (cx, cy) = (f32::from(centre.x), f32::from(centre.y));
+    let start = (f32::from(edge.y) - cy).atan2(f32::from(edge.x) - cx);
+    let mut builder = gpui::PathBuilder::fill();
+    builder.move_to(corner);
+    builder.line_to(edge);
+    for step in 1..=STEPS {
+        let angle = start + sweep * (step as f32 / STEPS as f32);
+        builder.line_to(point(
+            px(cx + radius * angle.cos()),
+            px(cy + radius * angle.sin()),
+        ));
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, rgb(color));
     }
 }
 
