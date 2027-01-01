@@ -834,11 +834,6 @@ impl WebPageKind {
     }
 }
 
-/// Hovering a titlebar label opens its dropdown only after this delay, so a
-/// pointer that merely crosses the menu bar on its way into the content never
-/// pops a menu open.
-const TOP_MENU_OPEN_DELAY: Duration = Duration::from_millis(260);
-
 /// Once the pointer has left both the label row and the open dropdown the menu
 /// dismisses itself after this grace period. It has to outlast the moment the
 /// pointer spends in the seam between a label and the panel below it, or menus
@@ -2251,18 +2246,12 @@ struct OpenLiterature {
     /// Left edge of each titlebar menu label, measured during prepaint so the
     /// popover aligns to the trigger instead of the pointer.
     top_menu_anchors: Rc<RefCell<HashMap<TopMenu, Pixels>>>,
-    /// Cancels a pending hover-to-open timer when the pointer leaves.
-    top_menu_hover_generation: u64,
     /// True while the pointer is over the titlebar label row.
     top_menu_bar_hovered: Rc<Cell<bool>>,
     /// True while the pointer is over the open dropdown.
     top_menu_panel_hovered: Rc<Cell<bool>>,
     /// Cancels a pending auto-close timer when the pointer comes back.
     top_menu_close_generation: u64,
-    /// Whether the open dropdown was opened by a click. A hover-opened menu is
-    /// only committed by its first click, so a click never appears to be
-    /// ignored just because the hover timer beat it to the menu.
-    top_menu_click_opened: bool,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -3120,11 +3109,9 @@ impl OpenLiterature {
             tab_menu: None,
             open_top_menu: None,
             top_menu_anchors: Rc::new(RefCell::new(HashMap::new())),
-            top_menu_hover_generation: 0,
             top_menu_bar_hovered: Rc::new(Cell::new(false)),
             top_menu_panel_hovered: Rc::new(Cell::new(false)),
             top_menu_close_generation: 0,
-            top_menu_click_opened: false,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -11483,7 +11470,7 @@ impl OpenLiterature {
         active: bool,
         index: usize,
         cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        on_press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let spans = self.menu_spans.clone();
         let spans_hover = self.menu_spans.clone();
@@ -11531,12 +11518,24 @@ impl OpenLiterature {
                     theme::colors().text_strong
                 }))
             })
-            .on_click(cx.listener(on_click))
+            // Titlebar items act on mouse-down, the way Zed's menu bar does:
+            // the label answers the moment the button goes down instead of
+            // waiting for a matched press/release pair, and the press never
+            // reaches the window's titlebar drag handling.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    on_press(this, window, cx);
+                }),
+            )
             .child(label)
     }
 
-    /// A titlebar menu label that owns a text-only dropdown. Hovering opens it
-    /// after a short delay; clicking toggles it immediately.
+    /// A titlebar menu label that owns a text-only dropdown. Pressing it toggles
+    /// the dropdown; once one dropdown is open, hovering another label switches
+    /// to it — the same contract as Zed's menu bar.
     fn top_menu_button(
         &self,
         menu: TopMenu,
@@ -11577,30 +11576,23 @@ impl OpenLiterature {
                 theme::colors().text
             }))
             .id(ElementId::Name(format!("open-top-menu-{menu:?}").into()))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
-                if this.open_top_menu == Some(menu) {
-                    if this.top_menu_click_opened {
-                        this.close_top_menu(cx);
-                    } else {
-                        // The dropdown was opened by the hover timer, not by
-                        // this click. Closing it here is what used to make the
-                        // labels feel dead: whether a click opened or closed a
-                        // menu depended on how long the pointer had been
-                        // resting on the label. A click always keeps the menu
-                        // the user clicked visible instead.
-                        this.hold_top_menu_open();
-                    }
-                } else {
+            // Same trigger contract as Zed's menu bar: the press toggles the
+            // dropdown immediately, and no click has to be reconstructed from a
+            // matched press/release pair afterwards.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
                     let anchor = this
                         .top_menu_anchors
                         .borrow()
                         .get(&menu)
                         .copied()
-                        .unwrap_or_else(|| event.position().x);
-                    this.open_top_menu_at(menu, anchor, true, cx);
-                }
-            }))
+                        .unwrap_or_else(|| window.mouse_position().x);
+                    this.toggle_top_menu(menu, anchor, cx);
+                }),
+            )
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered {
                     if let Some((_, x, width)) = hover.get() {
@@ -11611,8 +11603,12 @@ impl OpenLiterature {
                         cx.notify();
                     }
                 }
-                this.top_menu_hover_generation = this.top_menu_hover_generation.wrapping_add(1);
-                if !*hovered {
+                // A hover only steers a menu bar that is already engaged: it
+                // switches to the label under the pointer. Opening from a cold
+                // hover is what made the labels feel dead, because whether a
+                // click opened or closed a dropdown then depended on how long
+                // the pointer had rested on the label before the press.
+                if !*hovered || this.open_top_menu.is_none() || this.open_top_menu == Some(menu) {
                     return;
                 }
                 let anchor = this
@@ -11621,28 +11617,7 @@ impl OpenLiterature {
                     .get(&menu)
                     .copied()
                     .unwrap_or_else(|| window.mouse_position().x);
-                if this.open_top_menu.is_some() {
-                    if this.open_top_menu != Some(menu) {
-                        this.open_top_menu_at(menu, anchor, false, cx);
-                    }
-                    return;
-                }
-                let generation = this.top_menu_hover_generation;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(TOP_MENU_OPEN_DELAY).await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.top_menu_hover_generation == generation
-                            && this.open_top_menu.is_none()
-                        {
-                            this.open_top_menu_at(menu, anchor, false, cx);
-                            // The pointer may already have moved on, e.g. while
-                            // the menu was opening; let the pointer state close
-                            // it again if it has left the bar.
-                            this.sync_top_menu_pointer(cx);
-                        }
-                    });
-                })
-                .detach();
+                this.open_top_menu_at(menu, anchor, cx);
             }))
             .child(menu.label())
     }
@@ -11653,17 +11628,9 @@ impl OpenLiterature {
         self.open_top_menu == Some(menu)
     }
 
-    fn open_top_menu_at(
-        &mut self,
-        menu: TopMenu,
-        anchor: Pixels,
-        by_click: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
         self.open_top_menu = Some(menu);
-        self.top_menu_click_opened = by_click;
         self.top_menu_anchors.borrow_mut().insert(menu, anchor);
-        self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
         // A menu that was just opened must not be dismissed by a timer that was
         // scheduled for the menu it replaced.
         self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
@@ -11675,18 +11642,18 @@ impl OpenLiterature {
         cx.notify();
     }
 
-    /// Turns a hover-opened dropdown into a click-opened one, so the next click
-    /// on the label closes it. The pending auto-close is cancelled as well: the
-    /// pointer sitting on the label means the user is using this menu.
-    fn hold_top_menu_open(&mut self) {
-        self.top_menu_click_opened = true;
-        self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+    /// A press on a menubar label: show that label's dropdown, or put it away
+    /// when it is the one already showing.
+    fn toggle_top_menu(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
+        if self.open_top_menu == Some(menu) {
+            self.close_top_menu(cx);
+        } else {
+            self.open_top_menu_at(menu, anchor, cx);
+        }
     }
 
     fn close_top_menu(&mut self, cx: &mut Context<Self>) {
         if self.open_top_menu.take().is_some() {
-            self.top_menu_click_opened = false;
-            self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
             self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
             // The panel disappears without a hover-out of its own, so clear the
             // flag here or the next menu would think the pointer is still on it.
@@ -12318,7 +12285,7 @@ impl OpenLiterature {
                 overview_active,
                 0,
                 cx,
-                |this, _, _, cx| {
+                |this, _, cx| {
                     this.search_menu_open = false;
                     // The overview label sits in the same row as the dropdown
                     // triggers, so it dismisses whatever menu is open.
