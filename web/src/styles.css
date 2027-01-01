@@ -143,10 +143,9 @@ summary:focus-visible {
 .brand-icon {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
-  box-shadow:
-    0 0 0 1px rgba(11, 11, 11, 0.1),
-    0 4px 10px rgba(11, 11, 11, 0.1);
+  filter:
+    drop-shadow(0 0 0.5px rgba(11, 11, 11, 0.22))
+    drop-shadow(0 3px 7px rgba(11, 11, 11, 0.14));
 }
 
 .brand-name {
@@ -261,10 +260,10 @@ summary:focus-visible {
   width: 88px;
   height: 88px;
   margin: 0 auto;
-  border-radius: 20px;
-  box-shadow:
-    0 0 0 1px rgba(11, 11, 11, 0.08),
-    0 22px 44px rgba(11, 11, 11, 0.16);
+  /* 图标本身是方圆轮廓，描边与投影都跟随 alpha 走，避免套一层不贴合的矩形框 */
+  filter:
+    drop-shadow(0 0 0.6px rgba(11, 11, 11, 0.24))
+    drop-shadow(0 20px 38px rgba(11, 11, 11, 0.18));
 }
 
 .hero h1 {
@@ -772,10 +771,6 @@ summary:focus-visible {
   font-size: 0.95rem;
 }
 
-.footer-brand img {
-  border-radius: 6px;
-}
-
 .footer-links {
   display: flex;
   gap: 22px;
@@ -883,7 +878,6 @@ summary:focus-visible {
   .hero-icon {
     width: 76px;
     height: 76px;
-    border-radius: 17px;
   }
 
   .hero h1 {
@@ -1218,6 +1212,78 @@ summary:focus-visible {
 
 .showcase-dot.is-active {
   background: var(--cream);
+}
+
+/* ---- showcase：能力标签与“还有”清单 ---------------------- */
+
+.showcase-points {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.showcase-points li {
+  padding: 6px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 0.76rem;
+  letter-spacing: 0.01em;
+}
+
+.showcase-more {
+  margin-top: 64px;
+  padding-top: 34px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.showcase-more-label {
+  margin: 0 0 16px;
+  color: rgba(255, 255, 255, 0.42);
+  font-size: 0.72rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.showcase-more ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px 40px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.showcase-more li {
+  position: relative;
+  padding-left: 16px;
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 0.86rem;
+  line-height: 1.62;
+}
+
+.showcase-more li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.62em;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.34);
+}
+
+@media (max-width: 720px) {
+  .showcase-more ul {
+    grid-template-columns: 1fr;
+  }
+
+  .showcase-points li {
+    font-size: 0.72rem;
+  }
 }
 
 .showcase-lightbox {
