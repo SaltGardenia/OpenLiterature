@@ -11,7 +11,6 @@
 <p align="center">
   <a href="README.en.md"><img src="img/badge-english.svg" height="28" alt="Language: English"></a>
   <a href="https://saltgardenia.github.io/OpenLiterature/"><img src="img/badge-demo-zh.svg" height="28" alt="在线演示"></a>
-  <img src="img/badge-qq.svg" height="28" alt="QQ 交流群：1067469631">
 </p>
 
 #### 这是一个现代极简文献管理器，深度融合Agent能力，高效管理文献，支持配置skill & MCP。
@@ -38,12 +37,10 @@
 | [zotero-youyayi](https://github.com/Agoniedi/zotero-youyayi)                | 全文翻译（鸭译）         |
 | [zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) | 划词翻译             |
 
-### 性能与资源占用
+### Star 趋势
 
 <p align="center">
-  <img src="img/3.png" alt="OpenLiterature 与 Zotero 内存占用对比" width="100%">
-</p>
-
-<p align="center">
-  <img src="img/4.png" alt="OpenLiterature 与 Zotero 磁盘占用对比" width="100%">
+  <a href="https://star-history.com/#saltgardenia/openliterature&Date">
+    <img src="https://api.star-history.com/svg?repos=saltgardenia/openliterature&type=Date" alt="OpenLiterature Star 趋势" width="100%">
+  </a>
 </p>
