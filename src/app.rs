@@ -22,6 +22,7 @@ use gpui_component::{
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use gpui_platform::application;
 
@@ -18967,54 +18968,81 @@ impl OpenLiterature {
             .max(480.0);
 
         results = results.child(
+            // The scrollbar is a sibling of the scrolled element: a child would
+            // be painted with the scroll offset applied and slide away with the
+            // columns.
             div()
-                .id(ElementId::Name(
-                    format!("overview-table-scroll-{tab_id}").into(),
-                ))
+                .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_scroll()
-                .track_scroll(&table_scroll)
                 .child(
                     div()
-                        .w(px(total_width))
-                        .h_full()
+                        .id(ElementId::Name(
+                            format!("overview-table-scroll-{tab_id}").into(),
+                        ))
                         .flex()
                         .flex_col()
-                        .child(self.render_table_header(&visible_columns, cx))
-                        .child({
-                            let mut area = div()
-                                .relative()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .child(self.render_list(tab_id, visible_columns, window, cx));
-                            if self.filtered.is_empty() {
-                                area = area.child(self.render_empty_state(cx));
-                            }
-                            // Rows fade out at either end of the viewport while
-                            // there is more of the list past it.
-                            let list_scroll = self
-                                .overview_list_scrolls
-                                .entry(tab_id)
-                                .or_default()
-                                .clone();
-                            let bg = theme::colors().bg;
-                            for (edge, alpha) in [
-                                (FadeEdge::Top, self.overview_fade_top.clone()),
-                                (FadeEdge::Bottom, self.overview_fade_bottom.clone()),
-                            ] {
-                                area = area.child(ListEdgeFade {
-                                    handle: list_scroll.clone(),
-                                    edge,
-                                    color: bg,
-                                    height: 26.,
-                                    alpha,
-                                });
-                            }
-                            area
-                        }),
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_scroll()
+                        .track_scroll(&table_scroll)
+                        .child(
+                            div()
+                                .w(px(total_width))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_table_header(&visible_columns, cx))
+                                .child({
+                                    let mut area = div().relative().flex_1().min_h(px(0.)).child(
+                                        self.render_list(tab_id, visible_columns, window, cx),
+                                    );
+                                    if self.filtered.is_empty() {
+                                        area = area.child(self.render_empty_state(cx));
+                                    }
+                                    // Rows fade out at either end of the viewport
+                                    // while there is more of the list past it.
+                                    let list_scroll = self
+                                        .overview_list_scrolls
+                                        .entry(tab_id)
+                                        .or_default()
+                                        .clone();
+                                    let bg = theme::colors().bg;
+                                    for (edge, alpha) in [
+                                        (FadeEdge::Top, self.overview_fade_top.clone()),
+                                        (FadeEdge::Bottom, self.overview_fade_bottom.clone()),
+                                    ] {
+                                        area = area.child(ListEdgeFade {
+                                            handle: list_scroll.clone(),
+                                            edge,
+                                            color: bg,
+                                            height: 26.,
+                                            alpha,
+                                        });
+                                    }
+                                    area
+                                }),
+                        ),
+                )
+                // Wide column sets scroll sideways; the bar disappears on its own as
+                // soon as the columns fit again. The wrapper gives the bar a
+                // viewport to lay itself out against, the way the component
+                // library's own table does it.
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(Scrollbar::width())
+                        .child(
+                            Scrollbar::horizontal(&table_scroll)
+                                .viewport_from_layout()
+                                .id(ElementId::Name(format!("overview-hscroll-{tab_id}").into()))
+                                .mode(ScrollbarMode::Always),
+                        ),
                 ),
         );
 
