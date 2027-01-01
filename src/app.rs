@@ -834,6 +834,17 @@ impl WebPageKind {
     }
 }
 
+/// Hovering a titlebar label opens its dropdown only after this delay, so a
+/// pointer that merely crosses the menu bar on its way into the content never
+/// pops a menu open.
+const TOP_MENU_OPEN_DELAY: Duration = Duration::from_millis(260);
+
+/// Once the pointer has left both the label row and the open dropdown the menu
+/// dismisses itself after this grace period. It has to outlast the moment the
+/// pointer spends in the seam between a label and the panel below it, or menus
+/// would flicker shut on the way down to their own items.
+const TOP_MENU_CLOSE_DELAY: Duration = Duration::from_millis(220);
+
 /// Dropdown entries owned by the left half of the titlebar menu bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TopMenu {
@@ -2242,6 +2253,12 @@ struct OpenLiterature {
     top_menu_anchors: Rc<RefCell<HashMap<TopMenu, Pixels>>>,
     /// Cancels a pending hover-to-open timer when the pointer leaves.
     top_menu_hover_generation: u64,
+    /// True while the pointer is over the titlebar label row.
+    top_menu_bar_hovered: Rc<Cell<bool>>,
+    /// True while the pointer is over the open dropdown.
+    top_menu_panel_hovered: Rc<Cell<bool>>,
+    /// Cancels a pending auto-close timer when the pointer comes back.
+    top_menu_close_generation: u64,
     tag_filter: HashSet<String>,
     agent: Entity<AgentPanel>,
     pending_open_settings: bool,
@@ -3100,6 +3117,9 @@ impl OpenLiterature {
             open_top_menu: None,
             top_menu_anchors: Rc::new(RefCell::new(HashMap::new())),
             top_menu_hover_generation: 0,
+            top_menu_bar_hovered: Rc::new(Cell::new(false)),
+            top_menu_panel_hovered: Rc::new(Cell::new(false)),
+            top_menu_close_generation: 0,
             tag_filter: HashSet::new(),
             agent,
             pending_open_settings: false,
@@ -11594,14 +11614,16 @@ impl OpenLiterature {
                 }
                 let generation = this.top_menu_hover_generation;
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(260))
-                        .await;
+                    cx.background_executor().timer(TOP_MENU_OPEN_DELAY).await;
                     let _ = this.update(cx, |this, cx| {
                         if this.top_menu_hover_generation == generation
                             && this.open_top_menu.is_none()
                         {
                             this.open_top_menu_at(menu, anchor, cx);
+                            // The pointer may already have moved on, e.g. while
+                            // the menu was opening; let the pointer state close
+                            // it again if it has left the bar.
+                            this.sync_top_menu_pointer(cx);
                         }
                     });
                 })
@@ -11620,6 +11642,9 @@ impl OpenLiterature {
         self.open_top_menu = Some(menu);
         self.top_menu_anchors.borrow_mut().insert(menu, anchor);
         self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
+        // A menu that was just opened must not be dismissed by a timer that was
+        // scheduled for the menu it replaced.
+        self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
         self.search_menu_open = false;
         self.columns_menu = None;
         self.tag_menu = None;
@@ -11631,8 +11656,81 @@ impl OpenLiterature {
     fn close_top_menu(&mut self, cx: &mut Context<Self>) {
         if self.open_top_menu.take().is_some() {
             self.top_menu_hover_generation = self.top_menu_hover_generation.wrapping_add(1);
+            self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+            // The panel disappears without a hover-out of its own, so clear the
+            // flag here or the next menu would think the pointer is still on it.
+            self.top_menu_panel_hovered.set(false);
             cx.notify();
         }
+    }
+
+    /// Reconciles the open dropdown with the pointer: the menu stays up while
+    /// the pointer is over the label row or over the panel itself, and dismisses
+    /// itself once the pointer has left both. A menu opened by hovering would
+    /// otherwise stay on screen until the next click somewhere else.
+    fn sync_top_menu_pointer(&mut self, cx: &mut Context<Self>) {
+        // Any pointer event that reaches the menu cancels a pending dismissal,
+        // including the one the panel fires when the pointer lands on it.
+        self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+        if self.top_menu_bar_hovered.get() || self.top_menu_panel_hovered.get() {
+            return;
+        }
+        let Some(menu) = self.open_top_menu else {
+            return;
+        };
+        let generation = self.top_menu_close_generation;
+        let bar_hovered = self.top_menu_bar_hovered.clone();
+        let panel_hovered = self.top_menu_panel_hovered.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOP_MENU_CLOSE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.top_menu_close_generation == generation
+                    && this.open_top_menu == Some(menu)
+                    && !bar_hovered.get()
+                    && !panel_hovered.get()
+                {
+                    this.close_top_menu(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// True when `position` lands on one of the titlebar menu labels. Those
+    /// clicks belong to the label, which toggles the menu itself, so a panel
+    /// must not treat them as an outside click.
+    fn top_menu_row_owns(&self, position: gpui::Point<Pixels>) -> bool {
+        if position.y >= theme::TOP_BAR_H {
+            return false;
+        }
+        let spans = self.menu_spans.borrow();
+        spans
+            .values()
+            .any(|(left, width)| position.x >= px(*left) && position.x <= px(left + width))
+    }
+
+    /// Wires the pointer bookkeeping every dropdown flavour shares: hovering the
+    /// panel keeps the menu alive, and a click anywhere off the label row
+    /// dismisses it.
+    fn wire_top_menu_panel(
+        &self,
+        panel: gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let panel_hovered = self.top_menu_panel_hovered.clone();
+        panel
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                panel_hovered.set(*hovered);
+                this.sync_top_menu_pointer(cx);
+            }))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // Clicking the label that owns this menu is a toggle, not an
+                // outside click. Closing here would let the click that follows
+                // the mouse-down reopen the menu straight away.
+                if !this.top_menu_row_owns(event.position) {
+                    this.close_top_menu(cx);
+                }
+            }))
     }
 
     fn run_top_menu_action(
@@ -12173,6 +12271,8 @@ impl OpenLiterature {
                     this.menu_hover.set(None);
                     cx.notify();
                 }
+                this.top_menu_bar_hovered.set(*hovered);
+                this.sync_top_menu_pointer(cx);
             }));
         menu_bar = menu_bar
             .child(self.menu_bar_button(
@@ -12183,6 +12283,9 @@ impl OpenLiterature {
                 cx,
                 |this, _, _, cx| {
                     this.search_menu_open = false;
+                    // The overview label sits in the same row as the dropdown
+                    // triggers, so it dismisses whatever menu is open.
+                    this.close_top_menu(cx);
                     this.ensure_library_tab(cx);
                 },
             ))
@@ -12665,10 +12768,7 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_top_menu(cx);
-            }));
+            .shadow_lg();
         for (index, action) in menu.actions().iter().copied().enumerate() {
             panel = panel.child(
                 div()
@@ -12693,7 +12793,7 @@ impl OpenLiterature {
                     ),
             );
         }
-        panel.into_any_element()
+        self.wire_top_menu_panel(panel, cx).into_any_element()
     }
 
     /// Enabled catalog entries in alphabetical order, then a separator and the
@@ -12714,10 +12814,7 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_top_menu(cx);
-            }));
+            .shadow_lg();
         if sources.is_empty() {
             panel = panel.child(
                 div()
@@ -12770,29 +12867,32 @@ impl OpenLiterature {
                     .bg(rgb(theme::colors().border)),
             );
         }
-        panel.child(
-            div()
-                .id("online-menu-edit")
-                .h(px(28.))
-                .mx(px(4.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap_2()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::colors().hover)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_top_menu(cx);
-                    this.open_online_sources_tab(cx);
-                }))
-                .child(ui::icon("pencil", 11., theme::colors().muted))
-                .child(
-                    div()
-                        .text_size(theme::ui_text(10.5))
-                        .text_color(rgb(theme::colors().text))
-                        .child(tr!("编辑", "Edit")),
-                ),
+        self.wire_top_menu_panel(
+            panel.child(
+                div()
+                    .id("online-menu-edit")
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_top_menu(cx);
+                        this.open_online_sources_tab(cx);
+                    }))
+                    .child(ui::icon("pencil", 11., theme::colors().muted))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.5))
+                            .text_color(rgb(theme::colors().text))
+                            .child(tr!("编辑", "Edit")),
+                    ),
+            ),
+            cx,
         )
     }
 
@@ -12814,10 +12914,7 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border))
             .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.close_top_menu(cx);
-            }));
+            .shadow_lg();
         if empty {
             panel = panel.child(self.bookmark_menu_row(
                 "bookmarks-import",
@@ -12860,16 +12957,19 @@ impl OpenLiterature {
                 },
             ));
         }
-        panel.child(self.bookmark_menu_row(
-            "bookmarks-edit",
-            "pencil",
-            tr!("编辑书签", "Edit bookmarks"),
+        self.wire_top_menu_panel(
+            panel.child(self.bookmark_menu_row(
+                "bookmarks-edit",
+                "pencil",
+                tr!("编辑书签", "Edit bookmarks"),
+                cx,
+                |this, _window, cx| {
+                    this.close_top_menu(cx);
+                    this.open_bookmark_manager_tab(cx);
+                },
+            )),
             cx,
-            |this, _window, cx| {
-                this.close_top_menu(cx);
-                this.open_bookmark_manager_tab(cx);
-            },
-        ))
+        )
     }
 
     fn bookmark_menu_nodes(
