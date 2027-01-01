@@ -342,6 +342,14 @@ pub fn app_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("OPENLITERATURE_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
+    // Tests prepare throwaway workspaces, and doing so here would rewrite the
+    // real locator and re-key the provider secrets, orphaning the keys the
+    // installed app is using. Keep the suite inside a scratch directory.
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join("openliterature-test-config")
+            .join(std::process::id().to_string());
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(CONFIG_DIR)
