@@ -21183,7 +21183,6 @@ impl OpenLiterature {
                         let item = &this.library.items[*item_index];
                         let selected = this.selected == Some(item.id);
                         let item_id = item.id;
-                        let pdf = item.has_pdf();
                         let mut row = div()
                             .id(ElementId::named_usize("item-row", index))
                             .h(px(34.))
@@ -21220,7 +21219,6 @@ impl OpenLiterature {
                                     .h_full()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
                                     .px(px(10.))
                                     .child(
                                         div()
@@ -21240,12 +21238,6 @@ impl OpenLiterature {
                                             }))
                                             .child(item.title.clone()),
                                     )
-                                    .child(if pdf {
-                                        ui::icon("paperclip", 11., theme::colors().faint)
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    })
                             } else if key == "tags" {
                                 let mut tags = div()
                                     .w(px(width))
