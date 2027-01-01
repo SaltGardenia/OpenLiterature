@@ -8,7 +8,10 @@ import badgeLinux from '../../img/badge-linux.svg'
 import badgeLicense from '../../img/badge-license.svg'
 import badgeRust from '../../img/badge-rust.svg'
 import badgeQq from '../../img/badge-qq.svg'
-import Demo from './demo/DemoApp'
+import shotLibrary from '../../img/showcase-library.webp'
+import shotGraph from '../../img/showcase-graph.webp'
+import shotCitation from '../../img/showcase-citation.webp'
+import shotAutomations from '../../img/showcase-automations.webp'
 import { useI18n } from './i18n.jsx'
 
 const REPO = 'https://github.com/SaltGardenia/OpenLiterature'
@@ -308,6 +311,253 @@ function Scenes() {
   )
 }
 
+const showcaseItems = {
+  zh: [
+    {
+      index: '01',
+      stage: '文献库',
+      title: '总览',
+      lead: '每一篇文献，都在该在的位置。',
+      body: '标题、作者、年份、标签与附件同屏可见；收藏、集合、回收站与批量整理都在左侧一栏。',
+      image: shotLibrary,
+      alt: 'OpenLiterature 文献库总览界面',
+    },
+    {
+      index: '02',
+      stage: '关联',
+      title: '双链关系图',
+      lead: '先看脉络，再读细节。',
+      body: '节点是文献，连线来自笔记与元数据里的双向链接；节点大小对应连接数，颜色标出阅读状态，点一下即可回到原文。',
+      image: shotGraph,
+      alt: 'OpenLiterature 双链关系图界面',
+    },
+    {
+      index: '03',
+      stage: '引用',
+      title: '引用关系图',
+      lead: '一篇论文的来路与去向。',
+      body: '以种子文献为起点，向前追溯参考文献、向后追踪施引文献，按年份排布；被引次数、来源与摘要就地展开。',
+      image: shotCitation,
+      alt: 'OpenLiterature 引用关系图界面',
+    },
+    {
+      index: '04',
+      stage: 'Agent',
+      title: '自动化任务',
+      lead: '让 Agent 按时间表替你工作。',
+      body: '一句话描述任务与节奏，Agent 按时执行检索、补元数据、写笔记，并把每一次运行记录留在原地。',
+      image: shotAutomations,
+      alt: 'OpenLiterature 自动化任务界面',
+    },
+  ],
+  en: [
+    {
+      index: '01',
+      stage: 'Library',
+      title: 'Overview',
+      lead: 'Every paper, where it belongs.',
+      body: 'Titles, authors, years, tags and attachments on one screen; favourites, collections, trash and bulk tidy-up all in the left rail.',
+      image: shotLibrary,
+      alt: 'OpenLiterature library overview',
+    },
+    {
+      index: '02',
+      stage: 'Connections',
+      title: 'Backlink graph',
+      lead: 'Read the shape before the detail.',
+      body: 'Nodes are papers, edges are the bidirectional links inside notes and metadata; size follows link count, colour marks reading state, and one click returns to the source.',
+      image: shotGraph,
+      alt: 'OpenLiterature backlink graph',
+    },
+    {
+      index: '03',
+      stage: 'Citations',
+      title: 'Citation graph',
+      lead: 'Where a paper comes from, and where it leads.',
+      body: 'Start from a seed paper and walk backwards through references, forwards through citations, arranged by year; cite counts, source and abstract unfold in place.',
+      image: shotCitation,
+      alt: 'OpenLiterature citation graph',
+    },
+    {
+      index: '04',
+      stage: 'Agent',
+      title: 'Scheduled automations',
+      lead: 'Let the agent work to a schedule.',
+      body: 'Describe a task and a cadence in one sentence; the agent runs the searches, fills the metadata and writes the notes on time, leaving a record of every run.',
+      image: shotAutomations,
+      alt: 'OpenLiterature scheduled automations',
+    },
+  ],
+}
+
+function Showcase() {
+  const { lang, t } = useI18n()
+  const items = showcaseItems[lang]
+  const [active, setActive] = useState(0)
+  const [zoomed, setZoomed] = useState(null)
+  const blockRefs = useRef([])
+  const closeZoom = useCallback(() => setZoomed(null), [])
+
+  // The right-hand screenshot stays put and swaps to whichever block is
+  // crossing the middle of the viewport.
+  useEffect(() => {
+    setActive(0)
+    const nodes = blockRefs.current.filter(Boolean)
+    if (!nodes.length || typeof IntersectionObserver === 'undefined') return undefined
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const index = Number(entry.target.dataset.index)
+          if (!Number.isNaN(index)) setActive(index)
+        }
+      },
+      { rootMargin: '-50% 0px -50% 0px' },
+    )
+
+    nodes.forEach((node) => observer.observe(node))
+    return () => observer.disconnect()
+  }, [items])
+
+  useEffect(() => {
+    if (!zoomed) return undefined
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+
+    function onKeyDown(event) {
+      if (event.key === 'Escape') closeZoom()
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [zoomed, closeZoom])
+
+  const activeItem = items[active] ?? items[0]
+
+  return (
+    <section className="showcase" id="showcase" aria-label={t('界面展示', 'Interface showcase')}>
+      <div className="showcase-inner">
+        <header className="showcase-head">
+          <p className="showcase-eyebrow">{t('界面展示', 'Showcase')}</p>
+          <h2>{t('从文献，到知识。', 'From papers to knowledge.')}</h2>
+          <p className="showcase-sub">
+            {t(
+              '四个界面，串起从阅读到研究的完整路径。',
+              'Four screens that carry one continuous path from reading to research.',
+            )}
+          </p>
+        </header>
+
+        <div className="showcase-grid">
+          <div className="showcase-text">
+            {items.map((item, index) => (
+              <article
+                className={`showcase-block${index === active ? ' is-active' : ''}`}
+                data-index={index}
+                key={item.index}
+                ref={(node) => {
+                  blockRefs.current[index] = node
+                }}
+              >
+                <p className="showcase-meta">
+                  <span className="showcase-index">{item.index}</span>
+                  <span className="showcase-stage">{item.stage}</span>
+                </p>
+                <h3>{item.title}</h3>
+                <p className="showcase-lead">{item.lead}</p>
+                <p className="showcase-body">{item.body}</p>
+
+                <figure className="showcase-inline">
+                  <img
+                    src={item.image}
+                    alt={item.alt}
+                    width="1264"
+                    height="948"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                  <button
+                    type="button"
+                    className="showcase-zoom"
+                    onClick={() => setZoomed(item)}
+                  >
+                    {t('放大查看', 'View larger')}
+                  </button>
+                </figure>
+              </article>
+            ))}
+          </div>
+
+          <div className="showcase-media">
+            <figure className="showcase-frame">
+              {items.map((item, index) => (
+                <img
+                  key={item.index}
+                  className={index === active ? 'is-active' : ''}
+                  src={item.image}
+                  alt={item.alt}
+                  width="1264"
+                  height="948"
+                  decoding="async"
+                />
+              ))}
+            </figure>
+
+            <div className="showcase-media-bar">
+              <span className="showcase-media-index">{activeItem.index}</span>
+              <span className="showcase-media-title">{activeItem.title}</span>
+              <button
+                type="button"
+                className="showcase-zoom"
+                onClick={() => setZoomed(activeItem)}
+              >
+                {t('放大查看', 'View larger')}
+              </button>
+            </div>
+
+            <div className="showcase-dots" role="presentation">
+              {items.map((item, index) => (
+                <span
+                  key={item.index}
+                  className={`showcase-dot${index === active ? ' is-active' : ''}`}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {zoomed && (
+        <div
+          className="showcase-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomed.title}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeZoom()
+          }}
+        >
+          <figure className="showcase-lightbox-figure">
+            <img src={zoomed.image} alt={zoomed.alt} />
+          </figure>
+          <button
+            type="button"
+            className="showcase-lightbox-close"
+            onClick={closeZoom}
+            aria-label={t('关闭', 'Close')}
+          >
+            ×
+          </button>
+        </div>
+      )}
+    </section>
+  )
+}
+
 function Download({ onDownload, macFile }) {
   const { t } = useI18n()
 
@@ -470,7 +720,7 @@ export default function App() {
       <SiteHeader />
       <main>
         <Hero onDownload={startDownload} macFile={macFile} />
-        <Demo />
+        <Showcase />
         <Scenes />
         <Download onDownload={startDownload} macFile={macFile} />
       </main>
