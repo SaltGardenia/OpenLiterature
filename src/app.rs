@@ -2076,6 +2076,9 @@ struct OpenLiterature {
     /// Last measured width of each overview table area. The columns stretch to
     /// fill it, and one re-render follows whenever it changes.
     overview_table_widths: HashMap<u64, f32>,
+    /// Alpha carried between frames for the two list edge fades.
+    overview_fade_top: Rc<Cell<f32>>,
+    overview_fade_bottom: Rc<Cell<f32>>,
     item_detail_scrolls: HashMap<u64, ScrollHandle>,
     focus_handle: gpui::FocusHandle,
     startup: StartupOptions,
@@ -2974,6 +2977,8 @@ impl OpenLiterature {
             overview_list_scrolls: HashMap::new(),
             overview_table_scrolls: HashMap::new(),
             overview_table_widths: HashMap::new(),
+            overview_fade_top: Rc::new(Cell::new(0.0)),
+            overview_fade_bottom: Rc::new(Cell::new(0.0)),
             item_detail_scrolls: HashMap::new(),
             focus_handle: cx.focus_handle(),
             startup,
@@ -18988,6 +18993,26 @@ impl OpenLiterature {
                             if self.filtered.is_empty() {
                                 area = area.child(self.render_empty_state(cx));
                             }
+                            // Rows fade out at either end of the viewport while
+                            // there is more of the list past it.
+                            let list_scroll = self
+                                .overview_list_scrolls
+                                .entry(tab_id)
+                                .or_default()
+                                .clone();
+                            let bg = theme::colors().bg;
+                            for (edge, alpha) in [
+                                (FadeEdge::Top, self.overview_fade_top.clone()),
+                                (FadeEdge::Bottom, self.overview_fade_bottom.clone()),
+                            ] {
+                                area = area.child(ListEdgeFade {
+                                    handle: list_scroll.clone(),
+                                    edge,
+                                    color: bg,
+                                    height: 26.,
+                                    alpha,
+                                });
+                            }
                             area
                         }),
                 ),
@@ -28274,6 +28299,142 @@ mod shortcut_tests {
             field_value(&item, EditField::Authors),
             "Ada Lovelace\nAlan Turing\nGrace Hopper\nKatherine Johnson"
         );
+    }
+}
+
+/// Which end of a scroll area an edge fade sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FadeEdge {
+    Top,
+    Bottom,
+}
+
+/// Fades the rows out at one end of a scrolling list while there is more content
+/// in that direction, and fades the mask itself in and out.
+///
+/// It is a raw element for two reasons. It reads the list's scroll offset while
+/// painting, so scrolling drives the mask without re-rendering the whole page for
+/// every wheel tick, and it keeps no hitbox, so rows under the mask stay
+/// clickable. The mask animates by asking for follow-up frames instead of
+/// restarting an element animation that the page render would have to trigger.
+struct ListEdgeFade {
+    handle: UniformListScrollHandle,
+    edge: FadeEdge,
+    /// Row background, faded towards transparent away from the edge.
+    color: u32,
+    height: f32,
+    /// Alpha carried across frames, so the mask eases in instead of popping.
+    alpha: Rc<Cell<f32>>,
+}
+
+impl ListEdgeFade {
+    /// Whether there is hidden content past this edge. Both numbers come from the
+    /// list itself: its measured content height and the viewport it was laid out in.
+    /// The tracked handle's `max_offset` stays zero because the list is
+    /// virtualized and never overflows its own element box.
+    fn edge_has_more(&self) -> bool {
+        let state = self.handle.0.borrow();
+        let offset = state.base_handle.offset().y;
+        let viewport = state.base_handle.bounds().size.height;
+        let content = state
+            .last_item_size
+            .map(|size| size.contents.height)
+            .unwrap_or_default();
+        let max = (viewport - content).min(px(0.));
+        match self.edge {
+            FadeEdge::Top => offset < px(-0.5),
+            FadeEdge::Bottom => offset > max + px(0.5),
+        }
+    }
+}
+
+impl gpui::Element for ListEdgeFade {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.position = gpui::Position::Absolute;
+        style.inset.left = px(0.).into();
+        style.inset.right = px(0.).into();
+        match self.edge {
+            FadeEdge::Top => style.inset.top = px(0.).into(),
+            FadeEdge::Bottom => style.inset.bottom = px(0.).into(),
+        }
+        style.size.width = relative(1.).into();
+        style.size.height = px(self.height).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let target = if self.edge_has_more() { 1. } else { 0. };
+        let current = self.alpha.get();
+        let next = current + (target - current) * 0.28;
+        let settled = (target - next).abs() < 0.01;
+        let alpha = if settled { target } else { next };
+        self.alpha.set(alpha);
+        if alpha <= 0.004 {
+            return;
+        }
+
+        let solid = (self.color << 8) | ((alpha.clamp(0., 1.) * 255.) as u32);
+        let clear = self.color << 8;
+        // `0.` points the gradient up and `180.` points it down, and the first
+        // stop sits where the gradient starts: opaque at the edge, clear where
+        // the rows come in.
+        let angle = match self.edge {
+            FadeEdge::Top => 180.,
+            FadeEdge::Bottom => 0.,
+        };
+        window.paint_quad(gpui::quad(
+            bounds,
+            gpui::Corners::<Pixels>::default(),
+            gpui::linear_gradient(
+                angle,
+                gpui::linear_color_stop(rgba(solid), 0.),
+                gpui::linear_color_stop(rgba(clear), 1.),
+            ),
+            gpui::Edges::<Pixels>::default(),
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+        if !settled {
+            window.request_animation_frame();
+        }
     }
 }
 
