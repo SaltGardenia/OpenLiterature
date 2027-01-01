@@ -12355,7 +12355,7 @@ impl OpenLiterature {
             let viewport_width = f32::from(window.viewport_size().width);
             // Keep the centered group clear of the search field and the
             // Windows/Linux caption buttons on very narrow windows.
-            let reserve_right = 272.0
+            let reserve_right = 224.0
                 + if cfg!(target_os = "macos") {
                     0.0
                 } else {
@@ -12425,13 +12425,16 @@ impl OpenLiterature {
                     .when(menu_width > 0.0, |layer| layer.w(px(menu_width)))
                     .child(menu_bar),
             )
-            .child(
+            .child({
+                // Capsule field: the corner radius follows the height so the
+                // ends stay fully round at every zoom level.
+                let field_h = theme::ui_metric(26.);
                 // Pin the search field to the right edge on macOS. Windows and
                 // Linux append minimize/maximize/close after this child, so the
                 // field naturally sits just left of the caption buttons there.
                 div()
-                    .w(px(256.))
-                    .h(theme::ui_metric(30.))
+                    .w(px(208.))
+                    .h(field_h)
                     .mr(px(8.))
                     .on_children_prepainted({
                         let cell = self.search_anchor.clone();
@@ -12445,7 +12448,7 @@ impl OpenLiterature {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(10.))
+                    .px(px(11.))
                     .bg(rgb(theme::colors().bg))
                     .border_1()
                     .border_color(rgb(if search_focused {
@@ -12453,7 +12456,7 @@ impl OpenLiterature {
                     } else {
                         theme::colors().border
                     }))
-                    .rounded(px(theme::RADIUS_CONTROL))
+                    .rounded(px(f32::from(field_h) / 2.))
                     .on_click(cx.listener(|this, _, window, cx| this.open_search_menu(window, cx)))
                     .child(ui::icon(
                         "search",
@@ -12470,8 +12473,8 @@ impl OpenLiterature {
                             .min_w(px(0.))
                             .child(self.search_input.clone()),
                     )
-                    .child(ui::keycap(&search_shortcut)),
-            )
+                    .child(ui::keycap(&search_shortcut))
+            })
             .child(div().flex().items_center().gap_1().pr(px(8.)).when(
                 update::badge_visible(self.update.phase),
                 |row| {
