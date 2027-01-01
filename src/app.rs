@@ -12355,13 +12355,31 @@ impl OpenLiterature {
         let top_bar = top_bar
             .child(
                 // Reserve the traffic-light / window-edge area without showing
-                // an app icon or wordmark in the titlebar.
+                // an app wordmark in the titlebar.
                 div()
                     .id("titlebar-leading-space")
                     .w(brand_padding)
                     .h_full()
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag),
+            )
+            // The wordmark itself is just the app icon: it sits left of the
+            // sidebar toggle and doubles as a drag handle for the titlebar.
+            .child(
+                div()
+                    .id("titlebar-logo")
+                    .h_full()
+                    .mr(px(6.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        gpui::img("branding/icon-256.png".to_string())
+                            .size(px(18.))
+                            .rounded(px(4.5))
+                            .overflow_hidden(),
+                    ),
             )
             .child(self.sidebar_toggle_button(cx))
             .child(self.render_top_bar_sync_trash(cx))
@@ -14259,7 +14277,6 @@ impl OpenLiterature {
             .justify_center()
             .rounded(px(theme::RADIUS_CHIP))
             .cursor_pointer()
-            .relative()
             .tooltip(ui::tooltip(trash_tooltip))
             .hover(|style| style.bg(rgb(theme::colors().hover)))
             .on_click(cx.listener(|this, _, _, cx| this.open_trash_tab(cx)))
@@ -14272,26 +14289,8 @@ impl OpenLiterature {
                     theme::colors().muted
                 },
             ));
-        if trash_count > 0 {
-            trash = trash.child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .right(px(0.))
-                    .h(px(11.))
-                    .min_w(px(11.))
-                    .px(px(2.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(theme::colors().accent))
-                    .text_size(px(7.))
-                    .font_family(theme::MONO)
-                    .text_color(rgb(theme::colors().bg))
-                    .child(trash_count.to_string()),
-            );
-        }
+        // The count stays in the tooltip only: a numeric badge on a 12px icon
+        // reads as noise next to the menu labels.
         if trash_active {
             trash = trash.bg(rgb(theme::colors().selection));
         }
