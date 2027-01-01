@@ -5,9 +5,6 @@ import iconPng from '../../img/icon-256.png'
 import badgeWindows from '../../img/badge-windows.svg'
 import badgeMacos from '../../img/badge-macos.svg'
 import badgeLinux from '../../img/badge-linux.svg'
-import badgeLicense from '../../img/badge-license.svg'
-import badgeRust from '../../img/badge-rust.svg'
-import badgeQq from '../../img/badge-qq.svg'
 import shotLibrary from '../../img/showcase-library.webp'
 import shotGraph from '../../img/showcase-graph.webp'
 import shotCitation from '../../img/showcase-citation.webp'
@@ -58,16 +55,6 @@ function pickMacDownloadFile() {
 function downloadHref(badge, macFile) {
   return `${RELEASE_DOWNLOAD}/${badge.id === 'macos' ? macFile : badge.file}`
 }
-
-const metaBadges = [
-  {
-    src: badgeLicense,
-    alt: 'License: Apache-2.0',
-    href: `${REPO}/blob/dev/LICENSE`,
-  },
-  { src: badgeRust, alt: 'Built with Rust 2024' },
-  { src: badgeQq, alt: 'QQ Group: 1067469631' },
-]
 
 function parseScenes(raw) {
   const lines = raw.replace(/\r\n/g, '\n').split('\n')
@@ -213,18 +200,6 @@ function Hero({ onDownload, macFile }) {
             <img src={badge.src} alt={badge.alt} height="28" />
           </a>
         ))}
-      </div>
-
-      <div className="badge-row hero-meta">
-        {metaBadges.map((badge) =>
-          badge.href ? (
-            <a key={badge.alt} href={badge.href} target="_blank" rel="noreferrer">
-              <img src={badge.src} alt={badge.alt} height="28" />
-            </a>
-          ) : (
-            <img key={badge.alt} src={badge.src} alt={badge.alt} height="28" />
-          ),
-        )}
       </div>
 
       {tagline.length > 0 && (
@@ -574,17 +549,6 @@ function Download({ onDownload, macFile }) {
           ))}
         </div>
 
-        <div className="badge-row download-meta">
-          {metaBadges.map((badge) =>
-            badge.href ? (
-              <a key={badge.alt} href={badge.href} target="_blank" rel="noreferrer">
-                <img src={badge.src} alt={badge.alt} height="28" />
-              </a>
-            ) : (
-              <img key={badge.alt} src={badge.src} alt={badge.alt} height="28" />
-            ),
-          )}
-        </div>
       </div>
     </section>
   )

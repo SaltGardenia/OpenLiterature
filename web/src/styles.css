@@ -297,11 +297,6 @@ summary:focus-visible {
   margin-top: 26px;
 }
 
-.hero-meta {
-  margin-top: 10px;
-  opacity: 0.94;
-}
-
 .hero-tagline {
   max-width: 640px;
   margin: 36px auto 0;
@@ -555,10 +550,6 @@ summary:focus-visible {
 
 .download-badges img {
   height: 30px;
-}
-
-.download-meta {
-  opacity: 0.88;
 }
 
 /* ----------------------------------------------------------- star prompt */
@@ -1002,15 +993,6 @@ summary:focus-visible {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
-}
-
-/* badges follow the monochrome theme */
-.badge-row img {
-  filter: grayscale(1) contrast(1.02);
-}
-
-.badge-row a:hover img {
-  filter: grayscale(1) contrast(1.14);
 }
 
 /* ---- showcase (界面展示) --------------------------------- */
