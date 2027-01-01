@@ -2073,6 +2073,9 @@ struct OpenLiterature {
     /// split panes scroll independently instead of fighting over one offset.
     overview_list_scrolls: HashMap<u64, UniformListScrollHandle>,
     overview_table_scrolls: HashMap<u64, ScrollHandle>,
+    /// Last measured width of each overview table area. The columns stretch to
+    /// fill it, and one re-render follows whenever it changes.
+    overview_table_widths: HashMap<u64, f32>,
     item_detail_scrolls: HashMap<u64, ScrollHandle>,
     focus_handle: gpui::FocusHandle,
     startup: StartupOptions,
@@ -2970,6 +2973,7 @@ impl OpenLiterature {
             palette: None,
             overview_list_scrolls: HashMap::new(),
             overview_table_scrolls: HashMap::new(),
+            overview_table_widths: HashMap::new(),
             item_detail_scrolls: HashMap::new(),
             focus_handle: cx.focus_handle(),
             startup,
@@ -18935,26 +18939,27 @@ impl OpenLiterature {
             );
         }
 
-        let visible_columns = self
-            .columns
-            .iter()
-            .filter(|column| column.visible)
-            .cloned()
-            .map(|mut column| {
-                column.width = effective_column_width(&column);
-                column
-            })
-            .collect::<Vec<_>>();
-        let total_width = visible_columns
-            .iter()
-            .map(|column| column.width)
-            .sum::<f32>()
-            .max(480.0);
         let table_scroll = self
             .overview_table_scrolls
             .entry(tab_id)
             .or_default()
             .clone();
+        // The table stretches to fill its pane instead of ending in a strip of
+        // empty space. The pane width is only known once the scroll area has been
+        // laid out, so the first frame uses the natural widths and one more frame
+        // follows the measurement.
+        let available = f32::from(table_scroll.bounds().size.width);
+        let measured = self.overview_table_widths.get(&tab_id).copied();
+        if (measured.unwrap_or(-1.0) - available).abs() > 0.5 {
+            self.overview_table_widths.insert(tab_id, available);
+            cx.notify();
+        }
+        let visible_columns = overview_columns(&self.columns, available);
+        let total_width = visible_columns
+            .iter()
+            .map(|column| column.width)
+            .sum::<f32>()
+            .max(480.0);
 
         results = results.child(
             div()
@@ -19000,6 +19005,13 @@ impl OpenLiterature {
             .bg(rgb(theme::colors().panel))
             .border_b_1()
             .border_color(rgb(theme::colors().border));
+        // A divider drag freezes the stretched layout first, so the columns keep the
+        // widths the user sees and the divider tracks the pointer exactly instead
+        // of re-stretching on every frame.
+        let rendered_widths = columns
+            .iter()
+            .map(|column| (column.key.clone(), column.width))
+            .collect::<Vec<_>>();
         for column in columns {
             let key = column.key.clone();
             let is_tags = key == "tags";
@@ -19047,6 +19059,8 @@ impl OpenLiterature {
                     ));
             }
             let resize_key = key.clone();
+            let resize_width = column.width;
+            let rendered = rendered_widths.clone();
             cell = cell.child(
                 div()
                     .id(ElementId::Name(
@@ -19067,10 +19081,17 @@ impl OpenLiterature {
                                 .iter()
                                 .position(|column| column.key == resize_key)
                             {
+                                for (key, width) in &rendered {
+                                    if let Some(column) =
+                                        this.columns.iter_mut().find(|column| column.key == *key)
+                                    {
+                                        column.width = *width;
+                                    }
+                                }
                                 this.column_resize = Some(ColumnResize {
                                     index,
                                     start_x: f32::from(event.position.x),
-                                    start_width: this.columns[index].width,
+                                    start_width: resize_width,
                                 });
                                 cx.stop_propagation();
                                 cx.notify();
@@ -27256,6 +27277,30 @@ fn load_columns() -> Vec<ColumnState> {
         if let Some(column) = columns.iter_mut().find(|column| column.key == pref.key) {
             column.visible = pref.visible;
             column.width = pref.width.clamp(44.0, 720.0);
+        }
+    }
+    columns
+}
+
+/// The visible overview columns at their working widths. The natural widths are
+/// stretched proportionally so the table always fills the pane; when they already
+/// overflow it they keep their width and the table scrolls sideways instead.
+/// Widths the user dragged earlier stay the base, so only the surplus is shared.
+fn overview_columns(columns: &[ColumnState], available: f32) -> Vec<ColumnState> {
+    let mut columns = columns
+        .iter()
+        .filter(|column| column.visible)
+        .cloned()
+        .map(|mut column| {
+            column.width = effective_column_width(&column);
+            column
+        })
+        .collect::<Vec<_>>();
+    let natural = columns.iter().map(|column| column.width).sum::<f32>();
+    if available > natural + 0.5 && natural > 0.0 {
+        let stretch = available / natural;
+        for column in &mut columns {
+            column.width *= stretch;
         }
     }
     columns
