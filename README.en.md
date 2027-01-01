@@ -11,7 +11,6 @@
 <p align="center">
   <a href="README.md"><img src="img/badge-chinese.svg" height="28" alt="Language: 中文"></a>
   <a href="https://saltgardenia.github.io/OpenLiterature/"><img src="img/badge-demo-en.svg" height="28" alt="Live Demo"></a>
-  <img src="img/badge-qq.svg" height="28" alt="QQ Group: 1067469631">
 </p>
 
 #### A modern, minimal reference manager with deep Agent integration for efficient literature management. Supports skills and MCP.
@@ -38,12 +37,10 @@ Thanks to the excellent open-source projects below. We referenced their features
 | [zotero-youyayi](https://github.com/Agoniedi/zotero-youyayi) | Full-text translation |
 | [zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) | Full-text translation |
 
-### Performance and resource usage
+### Star history
 
 <p align="center">
-  <img src="img/3.png" alt="OpenLiterature vs. Zotero memory usage" width="100%">
-</p>
-
-<p align="center">
-  <img src="img/4.png" alt="OpenLiterature vs. Zotero disk usage" width="100%">
+  <a href="https://star-history.com/#saltgardenia/openliterature&Date">
+    <img src="https://api.star-history.com/svg?repos=saltgardenia/openliterature&type=Date" alt="OpenLiterature star history" width="100%">
+  </a>
 </p>
