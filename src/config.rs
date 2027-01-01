@@ -1011,12 +1011,9 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
-    // Windows refuses to rename over an existing file. Remove the destination
-    // first so settings and locator writes work identically on every platform.
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(path).with_context(|| format!("replacing {}", path.display()))?;
-    }
+    // `rename` replaces an existing file on every platform we support, so the
+    // destination is never absent: emptying the config directory in between
+    // would leave a failed write with no settings file at all.
     fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
