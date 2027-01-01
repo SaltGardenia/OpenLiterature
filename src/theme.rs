@@ -1,8 +1,11 @@
 //! Zed-inspired palette and metrics.
 //!
-//! The palette is intentionally low-chroma: panels are separated by one-pixel
-//! borders and a small amount of elevation, while the accent is reserved for
-//! focus, selection and interactive affordances. Both a light and a dark
+//! The built-in palettes are achromatic: black, grey and white only. Panels are
+//! separated by one-pixel borders and a small amount of elevation, and the
+//! accent — used for focus, the open menu, the active tab and interactive
+//! affordances — is pure ink (`text_strong`) rather than a chroma hue. Hover and
+//! selection deliberately share one surface so a control never has to explain
+//! why pointing at it and selecting it look different. Both a light and a dark
 //! palette are compiled in; [`colors`] resolves the active one at runtime so
 //! the whole interface can be re-rendered when the user switches modes.
 
@@ -64,15 +67,17 @@ pub const LIGHT: Palette = Palette {
     active: 0xd2d7e1,
     border: 0xd5d8e0,
     border_soft: 0xe4e6ec,
-    selection: 0xdbe8fb,
-    selection_hover: 0xbdd3f5,
+    // Selected and hovered share one surface; hovering a selected row only
+    // steps down to `active`.
+    selection: 0xe1e4eb,
+    selection_hover: 0xd2d7e1,
 
     text: 0x3a3a41,
     text_strong: 0x141418,
     muted: 0x6e6e78,
     faint: 0x9b9ba5,
 
-    accent: 0x2f6fdd,
+    accent: 0x141418,
     green: 0x35894a,
     yellow: 0x9a7417,
     red: 0xc44545,
@@ -98,15 +103,16 @@ pub const DARK: Palette = Palette {
     active: 0x42424b,
     border: 0x3a3a42,
     border_soft: 0x2c2c31,
-    selection: 0x1d3550,
-    selection_hover: 0x26486e,
+    // Same rule as the light palette: one surface for hover and selection.
+    selection: 0x36363d,
+    selection_hover: 0x42424b,
 
     text: 0xd6d6da,
     text_strong: 0xf1f1f3,
     muted: 0x8c8c95,
     faint: 0x5d5d66,
 
-    accent: 0x6ea8fe,
+    accent: 0xf1f1f3,
     green: 0x8fd18a,
     yellow: 0xd6b45e,
     red: 0xe06c75,
