@@ -187,87 +187,12 @@ pub fn unique_path(parent: &Path, name: &str) -> PathBuf {
     candidate
 }
 
-/// Create a new paper folder with a compilable `main.tex`.
-pub fn create_paper(root: &Path, title: &str) -> Result<(PathBuf, PathBuf)> {
-    fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
-    let folder = unique_path(root, title);
-    fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
-    let tex = folder.join("main.tex");
-    let title = sanitize_name(title);
-    let title = if title.is_empty() {
-        "Untitled Paper".to_string()
-    } else {
-        title
-    };
-    fs::write(&tex, paper_template(&title))
-        .with_context(|| format!("writing {}", tex.display()))?;
-    let _ = fs::write(folder.join("refs.bib"), "");
-    Ok((folder, tex))
-}
-
 /// Create a folder inside an existing paper project.
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let folder = unique_path(parent, name);
     fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
     Ok(folder)
-}
-
-/// Escape the characters that change meaning inside a LaTeX argument.
-pub fn escape_tex(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        match character {
-            '\\' => escaped.push_str("\\textbackslash{}"),
-            '&' | '%' | '$' | '#' | '_' | '{' | '}' => {
-                escaped.push('\\');
-                escaped.push(character);
-            }
-            '~' => escaped.push_str("\\textasciitilde{}"),
-            '^' => escaped.push_str("\\textasciicircum{}"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
-}
-
-/// Starter document for a new paper. It compiles with any of the engines we
-/// support and leaves the usual sections ready to fill in.
-pub fn paper_template(title: &str) -> String {
-    format!(
-        r#"\documentclass[11pt]{{article}}
-\usepackage[margin=1in]{{geometry}}
-\usepackage{{amsmath,amssymb,amsthm}}
-\usepackage{{graphicx}}
-\usepackage{{hyperref}}
-
-\title{{{title}}}
-\author{{}}
-\date{{\today}}
-
-\begin{{document}}
-\maketitle
-
-\begin{{abstract}}
-Write the abstract here.
-\end{{abstract}}
-
-\section{{Introduction}}
-Write the introduction here.
-
-\section{{Method}}
-
-\section{{Experiments}}
-
-\section{{Conclusion}}
-
-\bibliographystyle{{plain}}
-% \bibliography{{refs}}
-
-\end{{document}}
-"#,
-        title = escape_tex(title)
-    )
 }
 
 /// LaTeX engine used for one compile.
@@ -784,14 +709,6 @@ mod tests {
     }
 
     #[test]
-    fn template_escapes_title_and_compiles_shape() {
-        let template = paper_template("A&B 50%");
-        assert!(template.contains("\\title{A\\&B 50\\%}"));
-        assert!(template.starts_with("\\documentclass"));
-        assert!(template.contains("\\end{document}"));
-    }
-
-    #[test]
     fn summarize_reports_the_first_error() {
         let log = "This is XeTeX\n! Undefined control sequence.\nl.7 \\foo\n";
         assert_eq!(
@@ -811,19 +728,6 @@ mod tests {
         );
         assert!(summarize_log("all good").is_none());
         assert!(summarize_log("main.tex:9: LaTeX Warning: Font shape undefined").is_none());
-    }
-
-    #[test]
-    fn create_paper_makes_a_project_and_avoids_overwrites() {
-        let dir = tempfile::tempdir().unwrap();
-        let (folder, tex) = create_paper(dir.path(), "My Paper").unwrap();
-        assert_eq!(folder, dir.path().join("My Paper"));
-        assert!(tex.is_file());
-        assert!(folder.join("refs.bib").is_file());
-        let text = fs::read_to_string(&tex).unwrap();
-        assert!(text.contains("\\title{My Paper}"));
-        let (second, _) = create_paper(dir.path(), "My Paper").unwrap();
-        assert_eq!(second, dir.path().join("My Paper 2"));
     }
 
     #[test]
@@ -899,7 +803,12 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let tex = dir.path().join("main.tex");
-        fs::write(&tex, paper_template("SyncTeX check")).unwrap();
+        let document = r"\documentclass{article}
+\begin{document}
+SyncTeX check
+\end{document}
+";
+        fs::write(&tex, document).unwrap();
         let result = compile(dir.path(), &tex, engine, &tools);
         assert!(result.success, "{}", result.log);
         assert!(result.pdf.is_some());

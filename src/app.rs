@@ -90,6 +90,7 @@ use crate::{
         paper_workspace::{PaperEvent, PaperWorkspace},
         pdf_workspace::{PdfEvent, PdfWorkspace},
         reading_workspace::{ReadingEvent, ReadingWorkspace},
+        text_file::TextFileView,
         text_input::TextInput,
         translate_page::{TranslatePage, TranslatePageEvent},
         web_page::{WebPage, normalize_web_url},
@@ -689,6 +690,8 @@ enum PageKind {
     },
     Image(PathBuf),
     Office(PathBuf),
+    /// Any other file, opened in a plain text editor by its extension.
+    Text(PathBuf),
     /// A LaTeX paper from the `papers/` folder, opened in the paper workspace
     /// with the source editor and PDF preview.
     Paper {
@@ -1537,6 +1540,9 @@ enum TabContent {
         entity: Entity<BookmarkManagerPage>,
         _subscription: gpui::Subscription,
     },
+    Text {
+        entity: Entity<TextFileView>,
+    },
     Office {
         entity: Entity<OfficePage>,
     },
@@ -1741,6 +1747,22 @@ struct PaperRename {
     input: Entity<TextInput>,
 }
 
+/// Name-first creation row for the papers tree. Nothing touches the disk until
+/// the name is confirmed, so backing out leaves nothing behind.
+struct PaperNew {
+    kind: PaperNewKind,
+    parent: PathBuf,
+    input: Entity<TextInput>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaperNewKind {
+    /// A plain folder, exactly like the file manager would make.
+    Folder,
+    /// A plain file; the typed name carries its own extension.
+    File,
+}
+
 struct OverleafDialog {
     /// Folder being connected to the Overleaf project.
     target: PathBuf,
@@ -1770,9 +1792,8 @@ struct OverleafAlert {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaperAction {
     Open,
-    NewPaper,
+    NewFile,
     NewFolder,
-    NewTex,
     BindOverleaf,
     SyncOverleaf,
     UnbindOverleaf,
@@ -2156,10 +2177,7 @@ struct OpenLiterature {
     papers_dirty: bool,
     expanded_paper_dirs: HashSet<PathBuf>,
     paper_selected_dir: PathBuf,
-    paper_new_open: bool,
-    paper_new_input: Entity<TextInput>,
-    paper_new_parent: PathBuf,
-    paper_new_error: Option<String>,
+    paper_new: Option<PaperNew>,
     paper_rename: Option<PaperRename>,
     paper_menu: Option<PaperMenu>,
     overleaf: config::OverleafConfig,
@@ -2615,7 +2633,6 @@ impl OpenLiterature {
         if !onboarding {
             let _ = papers::ensure_root(&papers_root);
         }
-        let paper_new_input = cx.new(|cx| TextInput::new(tr!("论文名称", "Paper name"), cx));
         let settings_path_input = cx.new(|cx| {
             TextInput::with_content(
                 tr!("书库文件夹路径", "Library folder path"),
@@ -3035,10 +3052,7 @@ impl OpenLiterature {
             papers_dirty: true,
             expanded_paper_dirs: HashSet::new(),
             paper_selected_dir: papers_root,
-            paper_new_open: false,
-            paper_new_input,
-            paper_new_parent: PathBuf::new(),
-            paper_new_error: None,
+            paper_new: None,
             paper_rename: None,
             paper_menu: None,
             overleaf,
@@ -3482,6 +3496,9 @@ impl OpenLiterature {
                 _subscription: cx.observe(entity, |_, _, _| {}),
             },
             TabContent::Office { entity } => TabContent::Office {
+                entity: entity.clone(),
+            },
+            TabContent::Text { entity } => TabContent::Text {
                 entity: entity.clone(),
             },
             TabContent::Paper { entity, .. } => TabContent::Paper {
@@ -5013,6 +5030,32 @@ impl OpenLiterature {
         cx.notify();
     }
 
+    /// Open any file as text, the way an editor would. Files that already have
+    /// a dedicated viewer never reach here.
+    fn open_text_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| matches!(&tab.kind, PageKind::Text(candidate) if candidate == &path))
+        {
+            self.activate_tab(tab.id);
+            self.search_menu_open = false;
+            cx.notify();
+            return;
+        }
+        let entity = cx.new(|cx| TextFileView::new(path.clone(), window, cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            kind: PageKind::Text(path),
+            content: Some(TabContent::Text { entity }),
+        });
+        self.activate_tab(id);
+        self.search_menu_open = false;
+        cx.notify();
+    }
+
     /// Item folder that owns a file, if the file lives inside one.
     fn item_id_for_path(&self, path: &Path) -> Option<i64> {
         self.library
@@ -5142,8 +5185,12 @@ impl OpenLiterature {
                 true
             }
             _ => {
-                cx.open_with_system(&path);
-                false
+                if is_text_like(&path) {
+                    self.open_text_file(path, window, cx);
+                } else {
+                    cx.open_with_system(&path);
+                }
+                true
             }
         }
     }
@@ -5623,6 +5670,13 @@ impl OpenLiterature {
             Some(TabContent::Paper { entity, .. }) => {
                 entity.update(cx, |workspace, cx| workspace.save(cx));
             }
+            Some(TabContent::Text { entity }) => {
+                entity.update(cx, |file, cx| {
+                    if file.dirty(cx) {
+                        file.save(cx);
+                    }
+                });
+            }
             Some(TabContent::Reading { entity, .. }) => {
                 let note = entity.read(cx).note().clone();
                 note.update(cx, |note, cx| note.save(cx));
@@ -5638,6 +5692,7 @@ impl OpenLiterature {
             | Some(TabContent::Browser { .. })
             | Some(TabContent::BookmarkManager { .. })
             | Some(TabContent::Office { .. })
+            | Some(TabContent::Text { .. })
             | Some(TabContent::Pdf { .. })
             | None => {}
         }
@@ -5922,6 +5977,11 @@ impl OpenLiterature {
                 .and_then(|name| name.to_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| tr!("图片", "Image").to_string()),
+            PageKind::Text(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| tr!("文件", "File").to_string()),
             PageKind::Office(path) => path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -5981,6 +6041,7 @@ impl OpenLiterature {
             PageKind::Note { .. } => "file-text",
             PageKind::Template(_) => "file-text",
             PageKind::Image(_) => "file",
+            PageKind::Text(_) => "file-text",
             PageKind::Office(ref path) => match path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -11207,6 +11268,16 @@ impl OpenLiterature {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An inline name field owns Enter: confirm it instead of opening the
+        // selection underneath.
+        if self.paper_new.is_some() {
+            self.commit_paper_new(window, cx);
+            return;
+        }
+        if self.paper_rename.is_some() {
+            self.commit_paper_rename(cx);
+            return;
+        }
         if self.search_menu_open {
             self.confirm_search_selection(window, cx);
             return;
@@ -11307,8 +11378,8 @@ impl OpenLiterature {
             self.close_overleaf_dialog(window, cx);
             return;
         }
-        if self.paper_new_open {
-            self.close_new_paper(window, cx);
+        if self.paper_new.is_some() {
+            self.cancel_paper_new(cx);
             return;
         }
         if self.paper_rename.is_some() {
@@ -12050,9 +12121,6 @@ impl Render for OpenLiterature {
         }
         if self.paper_menu.is_some() {
             root = root.child(self.render_paper_menu(cx));
-        }
-        if self.paper_new_open {
-            root = root.child(self.render_new_paper_dialog(cx));
         }
         if self.overleaf_dialog.is_some() {
             root = root.child(self.render_overleaf_overlay(cx));
@@ -14411,17 +14479,21 @@ impl OpenLiterature {
                 cx,
                 |this, _, window, cx| this.open_overleaf_page(window, cx),
             ))
-            .child(
-                self.icon_button("papers-new", "plus", false, cx, |this, _, window, cx| {
-                    this.start_new_paper(window, cx)
-                }),
-            )
-            .child(self.icon_button(
-                "papers-new-folder",
-                "folder-plus",
+            .child(self.icon_button_with_tooltip(
+                "papers-new-file",
+                "file-plus",
+                tr!("新建文件", "New file"),
                 false,
                 cx,
-                |this, _, _, cx| this.create_paper_folder(cx),
+                |this, _, window, cx| this.start_paper_create(PaperNewKind::File, window, cx),
+            ))
+            .child(self.icon_button_with_tooltip(
+                "papers-new-folder",
+                "folder-plus",
+                tr!("新建文件夹", "New folder"),
+                false,
+                cx,
+                |this, _, window, cx| this.start_paper_create(PaperNewKind::Folder, window, cx),
             ))
             .child(self.icon_button_with_tooltip(
                 "papers-reveal",
@@ -14446,12 +14518,38 @@ impl OpenLiterature {
             .gap(px(1.))
             .overflow_y_scroll();
 
-        if self.papers_rows.is_empty() {
-            tree = tree.child(self.render_papers_empty_state(cx));
-        } else {
-            for row in self.papers_rows.clone() {
-                tree = tree.child(self.render_paper_row(&row, cx));
+        // The row being named sits where its parent is, so a nested creation
+        // reads as part of that subtree instead of jumping to the top.
+        let pending_parent = self.paper_new.as_ref().map(|new| new.parent.clone());
+        let mut placed = false;
+        let rows = self.papers_rows.clone();
+        for row in &rows {
+            if !placed
+                && pending_parent
+                    .as_ref()
+                    .is_some_and(|parent| *parent == self.papers_root)
+            {
+                tree = tree.child(self.render_paper_new_row(0, cx));
+                placed = true;
             }
+            tree = tree.child(self.render_paper_row(row, cx));
+            if !placed
+                && row.is_dir
+                && pending_parent
+                    .as_ref()
+                    .is_some_and(|parent| *parent == row.path)
+            {
+                tree = tree.child(self.render_paper_new_row(row.depth + 1, cx));
+                placed = true;
+            }
+        }
+        if !placed && pending_parent.is_some() {
+            // The parent is collapsed or gone: still show the row.
+            tree = tree.child(self.render_paper_new_row(0, cx));
+            placed = true;
+        }
+        if rows.is_empty() && !placed {
+            tree = tree.child(self.render_papers_empty_state(cx));
         }
 
         div()
@@ -14482,7 +14580,7 @@ impl OpenLiterature {
         self.papers_dirty = true;
         self.paper_menu = None;
         self.paper_rename = None;
-        self.paper_new_open = false;
+        self.paper_new = None;
     }
 
     fn render_papers_empty_state(&self, cx: &mut Context<Self>) -> Div {
@@ -14503,7 +14601,7 @@ impl OpenLiterature {
                 div()
                     .text_size(theme::ui_text(10.))
                     .text_color(rgb(theme::colors().text))
-                    .child(tr!("还没有论文", "No papers yet")),
+                    .child(tr!("还没有文件", "Nothing here yet")),
             )
             .child(
                 div()
@@ -14511,8 +14609,8 @@ impl OpenLiterature {
                     .line_height(theme::ui_text(13.))
                     .text_color(rgb(theme::colors().muted))
                     .child(tr!(
-                        "论文保存在书库的 papers 目录，新建后即可编辑 LaTeX 并预览 PDF。",
-                        "Papers live in the library's papers folder. Create one to edit LaTeX and preview its PDF."
+                        "文件保存在书库的 papers 目录，新建后按文件类型打开。",
+                        "Files live in the library's papers folder and open by their kind."
                     )),
             )
             .child(
@@ -14534,15 +14632,15 @@ impl OpenLiterature {
                             .bg(rgb(theme::colors().accent))
                             .cursor_pointer()
                             .hover(|style| style.opacity(0.9))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.start_new_paper(window, cx)),
-                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_paper_create(PaperNewKind::File, window, cx)
+                            }))
                             .child(ui::icon("plus", 10., theme::colors().bg))
                             .child(
                                 div()
                                     .text_size(theme::ui_text(9.5))
                                     .text_color(rgb(theme::colors().bg))
-                                    .child(tr!("新建论文", "New paper")),
+                                    .child(tr!("新建文件", "New file")),
                             ),
                     )
                     .child(
@@ -14562,11 +14660,7 @@ impl OpenLiterature {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_overleaf_page(window, cx)
                             }))
-                            .child(ui::icon(
-                                "cloud-download",
-                                10.,
-                                theme::colors().accent,
-                            ))
+                            .child(ui::icon("cloud-download", 10., theme::colors().accent))
                             .child(
                                 div()
                                     .text_size(theme::ui_text(9.5))
@@ -14787,6 +14881,62 @@ impl OpenLiterature {
             .into_any_element()
     }
 
+    /// The row that names something not created yet. Enter confirms, Escape or
+    /// a click elsewhere gives up without touching the disk.
+    fn render_paper_new_row(&self, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(new) = &self.paper_new else {
+            return div().into_any_element();
+        };
+        let input = new.input.clone();
+        let icon = match new.kind {
+            PaperNewKind::Folder => "folder-plus",
+            PaperNewKind::File => "file-plus",
+        };
+        div()
+            .id("paper-new-row")
+            .h(px(25.))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(6. + depth as f32 * 12.))
+            .pr(px(6.))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.commit_paper_new(window, cx);
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.commit_paper_new(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_paper_new(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(ui::icon(icon, 11., theme::colors().accent))
+            .child(
+                div()
+                    .h(px(21.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .rounded_sm()
+                    .bg(rgb(theme::colors().bg))
+                    .border_1()
+                    .border_color(rgb(theme::colors().accent))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .child(input),
+            )
+            .into_any_element()
+    }
+
     fn paper_row_click(
         &mut self,
         path: PathBuf,
@@ -14824,107 +14974,116 @@ impl OpenLiterature {
             "md" | "markdown" => self.open_template(path, window, cx),
             _ if is_image_path(&path) => self.open_image(path, cx),
             _ if is_office_path(&path) => self.open_office_view(path, cx),
+            // Anything else that reads as text opens in the editor; only real
+            // binaries are handed to the system.
+            _ if is_text_like(&path) => self.open_text_file(path, window, cx),
             _ => cx.open_with_system(&path),
         }
     }
 
-    fn start_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Start naming something new in the papers tree. The tree stays a plain
+    /// file tree: a paper is a folder with `main.tex`, a folder is a folder and
+    /// a file is whatever name — extension included — the user types.
+    fn start_paper_create(
+        &mut self,
+        kind: PaperNewKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.paper_menu = None;
         let parent = if self.paper_selected_dir.is_dir() {
             self.paper_selected_dir.clone()
         } else {
             self.papers_root.clone()
         };
-        self.paper_new_parent = parent;
-        self.paper_new_open = true;
-        self.paper_new_error = None;
-        self.paper_new_input
-            .update(cx, |input, cx| input.replace_content("", cx));
-        cx.notify();
-        let _ = window;
-    }
-
-    fn close_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.paper_new_open = false;
-        self.paper_new_error = None;
-        let focus = self.search_input.read(cx).focus_handle(cx);
+        let (placeholder, initial) = match kind {
+            PaperNewKind::Folder => (
+                tr!("文件夹名称", "Folder name"),
+                tr!("新建文件夹", "New folder"),
+            ),
+            // The whole name is the user's to type, so the extension decides
+            // the type of the file that gets created.
+            PaperNewKind::File => (tr!("文件名.扩展名", "name.ext"), ""),
+        };
+        let input = cx.new(|cx| TextInput::with_content(placeholder, initial, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        self.expanded_paper_dirs.insert(parent.clone());
+        self.paper_new = Some(PaperNew {
+            kind,
+            parent,
+            input,
+        });
+        self.papers_dirty = true;
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    fn confirm_new_paper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.paper_new_input.read(cx).content().trim().to_string();
+    fn cancel_paper_new(&mut self, cx: &mut Context<Self>) {
+        self.paper_new = None;
+        cx.notify();
+    }
+
+    fn commit_paper_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.paper_new.take() else {
+            return;
+        };
+        // The name goes in verbatim, extension included; only characters the
+        // filesystem forbids are replaced.
+        let name = papers::sanitize_name(&pending.input.read(cx).content().trim().to_string());
         if name.is_empty() {
-            self.paper_new_error = Some(tr!("请输入论文名称。", "Enter a paper name.").to_string());
             cx.notify();
             return;
         }
-        let parent = self.paper_new_parent.clone();
-        if let Err(error) = papers::ensure_root(&self.papers_root) {
-            self.paper_new_error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
-        match papers::create_paper(&parent, &name) {
-            Ok((folder, tex)) => {
-                self.paper_new_open = false;
-                self.paper_new_error = None;
-                self.expanded_paper_dirs.insert(parent);
-                self.expanded_paper_dirs.insert(folder.clone());
-                self.paper_selected_dir = folder;
-                self.papers_dirty = true;
-                self.open_paper_tab(tex, window, cx);
+        let parent = pending.parent.clone();
+        let created: anyhow::Result<(PathBuf, Option<PathBuf>)> = match pending.kind {
+            PaperNewKind::Folder => {
+                papers::create_folder(&parent, &name).map(|folder| (folder, None))
+            }
+            PaperNewKind::File => {
+                let path = papers::unique_path(&parent, &name);
+                fs::write(&path, "")
+                    .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+                    .map(|()| (path.clone(), Some(path)))
+            }
+        };
+        let (path, open) = match created {
+            Ok(pair) => pair,
+            Err(error) => {
                 self.set_status(
                     tr!(
-                        format!("已创建论文「{name}」"),
-                        format!("Created paper “{name}”")
+                        format!("创建失败：{error}"),
+                        format!("Could not create it: {error}")
                     ),
                     cx,
                 );
-            }
-            Err(error) => {
-                self.paper_new_error = Some(format!("{error:#}"));
                 cx.notify();
+                return;
             }
-        }
-    }
-
-    fn create_paper_folder(&mut self, cx: &mut Context<Self>) {
-        self.paper_menu = None;
-        let parent = if self.paper_selected_dir.is_dir() {
-            self.paper_selected_dir.clone()
-        } else {
-            self.papers_root.clone()
         };
-        match papers::create_folder(&parent, tr!("新建文件夹", "New folder")) {
-            Ok(path) => {
-                self.expanded_paper_dirs.insert(parent);
-                self.paper_selected_dir = path.clone();
-                self.papers_dirty = true;
-                self.start_paper_rename(path, cx);
-            }
-            Err(error) => self.set_status(format!("{error:#}"), cx),
+        self.expanded_paper_dirs.insert(parent);
+        if path.is_dir() {
+            self.expanded_paper_dirs.insert(path.clone());
         }
-    }
-
-    /// Add a `.tex` file next to the selected project and open it.
-    fn create_paper_tex_file(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.paper_menu = None;
-        let path = papers::unique_path(&dir, "untitled.tex");
-        match fs::write(&path, "") {
-            Ok(()) => {
-                self.expanded_paper_dirs.insert(dir);
-                self.papers_dirty = true;
-                self.open_paper_tab(path, window, cx);
-            }
-            Err(error) => self.set_status(
-                tr!(
-                    format!("创建文件失败：{error}"),
-                    format!("Could not create the file: {error}")
+        self.paper_selected_dir = path;
+        self.papers_dirty = true;
+        if let Some(file) = open {
+            // A new file opens the way clicking its row would.
+            self.paper_row_click(file, false, window, cx);
+        }
+        self.set_status(
+            match pending.kind {
+                PaperNewKind::Folder => tr!(
+                    format!("已创建文件夹「{name}」"),
+                    format!("Created folder “{name}”")
                 ),
-                cx,
-            ),
-        }
+                PaperNewKind::File => tr!(
+                    format!("已创建文件「{name}」"),
+                    format!("Created file “{name}”")
+                ),
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     fn start_paper_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -15034,16 +15193,13 @@ impl OpenLiterature {
             PaperAction::Open => {
                 self.paper_row_click(path, is_dir, window, cx);
             }
-            PaperAction::NewPaper => {
+            PaperAction::NewFile => {
                 self.paper_selected_dir = dir;
-                self.start_new_paper(window, cx);
+                self.start_paper_create(PaperNewKind::File, window, cx);
             }
             PaperAction::NewFolder => {
                 self.paper_selected_dir = dir;
-                self.create_paper_folder(cx);
-            }
-            PaperAction::NewTex => {
-                self.create_paper_tex_file(dir, window, cx);
+                self.start_paper_create(PaperNewKind::Folder, window, cx);
             }
             PaperAction::BindOverleaf => {
                 self.open_overleaf_bind(path, window, cx);
@@ -16522,21 +16678,15 @@ impl OpenLiterature {
         entries.push((PaperAction::Open, "folder-open", tr!("打开", "Open"), false));
         if is_dir {
             entries.push((
-                PaperAction::NewPaper,
-                "plus",
-                tr!("在此新建论文", "New paper here"),
+                PaperAction::NewFile,
+                "file-plus",
+                tr!("在此新建文件", "New file here"),
                 false,
             ));
             entries.push((
                 PaperAction::NewFolder,
                 "folder-plus",
-                tr!("新建文件夹", "New folder"),
-                false,
-            ));
-            entries.push((
-                PaperAction::NewTex,
-                "file-plus",
-                tr!("新建 .tex 文件", "New .tex file"),
+                tr!("在此新建文件夹", "New folder here"),
                 false,
             ));
             if self.overleaf_binding(&menu.path).is_some() {
@@ -16661,192 +16811,6 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.paper_menu = None;
                         cx.notify();
-                    })),
-            )
-            .child(panel)
-    }
-
-    fn render_new_paper_dialog(&self, cx: &mut Context<Self>) -> Div {
-        let can_create = !self.paper_new_input.read(cx).content().trim().is_empty();
-        let parent_label = self
-            .paper_new_parent
-            .strip_prefix(&self.papers_root)
-            .map(|path| {
-                if path.as_os_str().is_empty() {
-                    "papers/".to_string()
-                } else {
-                    format!("papers/{}/", path.display())
-                }
-            })
-            .unwrap_or_else(|_| self.paper_new_parent.display().to_string());
-        let mut panel = div()
-            .id("new-paper-panel")
-            .occlude()
-            .mt(px(110.))
-            .w(px(520.))
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::colors().elevated))
-            .border_1()
-            .border_color(rgb(theme::colors().border))
-            .rounded(px(theme::RADIUS_POPUP))
-            .shadow_lg()
-            .overflow_hidden()
-            .child(
-                div()
-                    .h(px(46.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(theme::colors().border))
-                    .child(ui::icon("code", 14., theme::colors().accent))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(12.5))
-                            .font_weight(theme::semibold())
-                            .text_color(rgb(theme::colors().text_strong))
-                            .child(tr!("新建论文", "New paper")),
-                    )
-                    .child(div().flex_1())
-                    .child(ui::keycap("Esc")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p(px(18.))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(10.))
-                            .line_height(theme::ui_text(16.))
-                            .text_color(rgb(theme::colors().muted))
-                            .child(tr!(
-                                "会在论文库中创建独立文件夹与 main.tex，并在工作区打开 LaTeX 编辑与 PDF 预览。",
-                                "Creates a folder with main.tex in the papers library and opens its LaTeX editor and PDF preview."
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(9.))
-                            .font_family(theme::MONO)
-                            .text_color(rgb(theme::colors().faint))
-                            .child(parent_label),
-                    )
-                    .child(
-                        div()
-                            .h(px(38.))
-                            .flex()
-                            .items_center()
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .bg(rgb(theme::colors().bg))
-                            .border_1()
-                            .border_color(rgb(theme::colors().accent))
-                            .child(self.paper_new_input.clone()),
-                    )
-                    .when_some(self.paper_new_error.clone(), |body, error| {
-                        body.child(
-                            div()
-                                .text_size(theme::ui_text(9.5))
-                                .text_color(rgb(theme::colors().red))
-                                .child(error),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id("new-paper-cancel")
-                                    .h(px(30.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(rgb(theme::colors().border))
-                                    .bg(rgb(theme::colors().panel_alt))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::colors().hover)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_new_paper(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(theme::ui_text(10.5))
-                                            .text_color(rgb(theme::colors().text))
-                                            .child(tr!("取消", "Cancel")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("new-paper-create")
-                                    .h(px(30.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .bg(rgb(if can_create {
-                                        theme::colors().accent
-                                    } else {
-                                        theme::colors().panel_alt
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_new_paper(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(theme::ui_text(10.5))
-                                            .text_color(rgb(if can_create {
-                                                theme::colors().bg
-                                            } else {
-                                                theme::colors().faint
-                                            }))
-                                            .child(tr!("创建", "Create")),
-                                    ),
-                            ),
-                    ),
-            );
-        if self.paper_new_error.is_some() {
-            panel = panel.border_color(rgb(theme::colors().red));
-        }
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" => {
-                        this.confirm_new_paper(window, cx);
-                        cx.stop_propagation();
-                    }
-                    "escape" => {
-                        this.close_new_paper(window, cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(
-                div()
-                    .id("new-paper-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_new_paper(window, cx);
                     })),
             )
             .child(panel)
@@ -17672,6 +17636,15 @@ impl OpenLiterature {
                     _ => None,
                 })
         });
+        let text_entity = active_id.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| match &tab.content {
+                    Some(TabContent::Text { entity }) => Some(entity.clone()),
+                    _ => None,
+                })
+        });
         let paper_entity = active_id.and_then(|id| {
             self.tabs
                 .iter()
@@ -17961,6 +17934,17 @@ impl OpenLiterature {
             Some((PageKind::Image(path), _, _, _, _)) => {
                 self.render_image_page(path.as_path()).into_any_element()
             }
+            Some((PageKind::Text(_), _, _, _, _)) => match text_entity {
+                Some(page) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .h_full()
+                    .child(page)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             Some((PageKind::Office(_), _, _, _, _)) => match office_entity {
                 Some(page) => div()
                     .flex()
@@ -27721,6 +27705,41 @@ fn is_office_path(path: &Path) -> bool {
                 "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "doc" | "xls" | "ppt"
             )
         })
+}
+
+/// True when the file reads as text, so the editor can show it. Extensions we
+/// know are decided outright; anything else is probed by looking for bytes that
+/// never appear in text.
+fn is_text_like(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "tex" | "bib" | "sty" | "cls" | "bst" | "aux" | "toc" | "out" | "log" | "txt" | "text"
+        | "md" | "markdown" | "rst" | "csv" | "tsv" | "json" | "jsonc" | "toml" | "yaml"
+        | "yml" | "ini" | "cfg" | "conf" | "env" | "xml" | "html" | "htm" | "css" | "js"
+        | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "rs" | "py" | "rb" | "go" | "java" | "kt"
+        | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "sh" | "bash" | "zsh" | "ps1" | "bat"
+        | "sql" | "lua" | "pl" | "r" | "m" | "swift" | "scss" | "sass" | "less" | "vue"
+        | "svelte" | "gitignore" | "dockerfile" | "makefile" => true,
+        // A known binary format never reaches the editor.
+        "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svgz" | "ico" | "tif"
+        | "tiff" | "zip" | "gz" | "bz2" | "xz" | "7z" | "rar" | "tar" | "docx" | "docm"
+        | "xlsx" | "xlsm" | "pptx" | "pptm" | "doc" | "xls" | "ppt" | "exe" | "dll" | "so"
+        | "dylib" | "bin" | "mp3" | "mp4" | "wav" | "avi" | "mkv" | "mov" | "ttf" | "otf"
+        | "woff" | "woff2" => false,
+        // Unknown: read a slice and look for NUL bytes, the way every editor
+        // decides whether a file is worth showing.
+        _ => {
+            let Ok(bytes) = fs::read(path) else {
+                return false;
+            };
+            let head = &bytes[..bytes.len().min(4096)];
+            !head.contains(&0) && std::str::from_utf8(head).is_ok()
+        }
+    }
 }
 
 /// App-data folder for annotations of a PDF opened from outside the library.

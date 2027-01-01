@@ -17,6 +17,7 @@ pub mod paper_workspace;
 pub mod papers_with_code;
 pub mod pdf_workspace;
 pub mod reading_workspace;
+pub mod text_file;
 pub mod text_input;
 pub mod translate_page;
 pub mod web_page;
