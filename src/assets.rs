@@ -48,6 +48,7 @@ impl AssetSource for Assets {
             "icons/arrow-right.svg" => include_bytes!("../assets/icons/arrow-right.svg"),
             "icons/chevron-left.svg" => include_bytes!("../assets/icons/chevron-left.svg"),
             "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
+            "icons/minus.svg" => include_bytes!("../assets/icons/minus.svg"),
             "icons/save.svg" => include_bytes!("../assets/icons/save.svg"),
             "icons/settings.svg" => include_bytes!("../assets/icons/settings.svg"),
             "icons/window-minimize.svg" => include_bytes!("../assets/icons/window-minimize.svg"),
