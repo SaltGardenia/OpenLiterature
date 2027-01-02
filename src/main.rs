@@ -19,6 +19,7 @@ mod pdf;
 mod pdf_full_translate;
 mod pdf_ocr;
 mod pdf_translate;
+mod single_instance;
 mod sync;
 mod theme;
 mod ui;

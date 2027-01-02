@@ -34,6 +34,14 @@ const AUTHOR_PREVIEW_LIMIT: usize = 6;
 /// touch slower on the side it leaves behind.
 const TAB_SEAM_FAST_MS: u64 = 150;
 const TAB_SEAM_SLOW_MS: u64 = 200;
+/// Width the "new tab" button and the strip's own padding take out of the room
+/// available to the tabs themselves.
+const TAB_NEW_BUTTON_SPAN: f32 = 50.;
+/// A tab never shrinks below this while the strip still has room for it, so its
+/// title keeps a few characters instead of collapsing to the icon alone. Below
+/// that the strip drops the close buttons first and only then lets the tabs
+/// squeeze, which keeps every tab reachable however narrow the pane gets.
+const TAB_MIN_WIDTH: f32 = 72.;
 const SHELL_GAP: f32 = 8.;
 // The titlebar already carries its own vertical centering space, so its seam
 // to the content uses a tighter inset than the gaps between workspace cards.
@@ -296,6 +304,15 @@ pub fn run() {
         && let Err(error) = config::prepare_workspace(&default_root)
     {
         eprintln!("could not prepare workspace: {error:#}");
+    }
+    // Two windows on one library means two writers on one SQLite file and one
+    // set of item folders, with no locking in between. Only the interactive
+    // window claims the library; the command-line modes above finish on their
+    // own and never overlap with it.
+    if !crate::single_instance::claim(&default_root) {
+        eprintln!("OpenLiterature is already running on this library: {}", default_root.display());
+        crate::single_instance::show_already_running(&default_root);
+        std::process::exit(0);
     }
     crate::agent::mcp::ensure_started();
     application().with_assets(assets::Assets).run(move |cx| {
@@ -1634,6 +1651,10 @@ struct TabBackdrop {
     generation: u32,
     /// False until the first measurement lands, so nothing animates in from 0.
     measured: bool,
+    /// Width the strip actually has to lay tabs out in. Tab density follows
+    /// this instead of the tab count: seven tabs already collapse their titles
+    /// in a 250px pane, while twelve stay readable in a wide one.
+    strip_width: f32,
 }
 
 struct SplitDrag {
@@ -1842,6 +1863,66 @@ enum GetTranslationAction {
     Full,
     PdfTranslator,
     Coco,
+}
+
+/// Right-click menu of an overview row. The sidebar tree already offers the
+/// whole action set for a file; a row in the table is the place people actually
+/// work, so it carries the same menu instead of sending them back to the tree.
+struct RowMenu {
+    position: gpui::Point<gpui::Pixels>,
+    item_id: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    Open,
+    Note,
+    Translate,
+    CopyCitation,
+    Reveal,
+    Delete,
+}
+
+/// Every floating layer the shell can show, from the most transient to the most
+/// deliberate. This list is the single owner of two facts that used to be
+/// duplicated in four places — `Render`'s paint order, `dismiss`'s Escape chain,
+/// `has_modal_overlay`, and every `open_*` helper's hand-written mutual
+/// exclusion — and those copies had already drifted apart (`get_translation_menu`
+/// was reachable but unclosable by Escape, `tag_menu` did not close the titlebar
+/// menu, and two of them never hid the native web views). Add a variant here and
+/// the rest follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    ColumnResize,
+    TabMenu,
+    TopMenu,
+    TagMenu,
+    ColumnsMenu,
+    TreeMenu,
+    RowMenu,
+    PaperMenu,
+    TranslationMenu,
+    BookmarkPopup,
+    SearchMenu,
+    ShortcutRecorder,
+    OverleafDialog,
+    OverleafAlert,
+    DeleteConfirm,
+    MetadataFetch,
+    FsDialog,
+    NewItem,
+    Import,
+    PanelResize,
+    Palette,
+}
+
+impl Layer {
+    /// Escape peels off the layer the user is most likely to want gone. Layers
+    /// that own a key capture of their own (a recorder listening for a new
+    /// chord) or a live gesture opt out.
+    fn closes_on_escape(self) -> bool {
+        !matches!(self, Self::ShortcutRecorder | Self::PanelResize)
+    }
 }
 
 struct MetadataFetch {
@@ -2113,6 +2194,9 @@ struct OpenLiterature {
     search_input: Entity<TextInput>,
     palette_input: Entity<TextInput>,
     palette: Option<Palette>,
+    /// Scroll state for the palette result list, so arrow keys can keep the
+    /// highlighted row on screen when the list is longer than the panel.
+    palette_scroll: UniformListScrollHandle,
     /// Scroll state for each open Library tab. Keeping this per tab means
     /// split panes scroll independently instead of fighting over one offset.
     overview_list_scrolls: HashMap<u64, UniformListScrollHandle>,
@@ -2232,6 +2316,7 @@ struct OpenLiterature {
     prompt_edit: Option<PromptEdit>,
     tree_menu: Option<TreeMenu>,
     get_translation_menu: Option<GetTranslationMenu>,
+    row_menu: Option<RowMenu>,
     settings_path_input: Entity<TextInput>,
     settings_path_error: Option<String>,
     settings_section: SettingsSection,
@@ -2436,8 +2521,20 @@ struct Command {
     name_en: &'static str,
     detail_zh: &'static str,
     detail_en: &'static str,
-    shortcut: &'static str,
+    shortcut: CommandShortcut,
     action: CommandAction,
+}
+
+/// How a palette row advertises its shortcut. Actions that live in the remappable
+/// `ShortcutAction` set read their chord from the live bindings, so editing a
+/// shortcut in Settings cannot leave the palette showing the old one.
+#[derive(Clone, Copy)]
+enum CommandShortcut {
+    None,
+    /// A binding that is not user-remappable (reload, save, …).
+    Fixed(&'static str),
+    /// Resolved from `ShortcutAction` at paint time.
+    Action(ShortcutAction),
 }
 
 impl Command {
@@ -2464,7 +2561,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Reload Library",
         detail_zh: "从磁盘重新读取书库数据库",
         detail_en: "Re-read the library database from disk",
-        shortcut: "Ctrl R",
+        shortcut: CommandShortcut::Fixed("Ctrl R"),
         action: CommandAction::Reload,
     },
     Command {
@@ -2472,7 +2569,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Focus Search",
         detail_zh: "跳转到书库搜索框",
         detail_en: "Jump to the library search field",
-        shortcut: "Ctrl F",
+        shortcut: CommandShortcut::Action(ShortcutAction::FocusSearch),
         action: CommandAction::FocusSearch,
     },
     Command {
@@ -2480,7 +2577,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Toggle Sidebar",
         detail_zh: "显示或隐藏书库导航",
         detail_en: "Show or hide the library navigation",
-        shortcut: "Ctrl B",
+        shortcut: CommandShortcut::Action(ShortcutAction::ToggleSidebar),
         action: CommandAction::ToggleSidebar,
     },
     Command {
@@ -2488,7 +2585,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Toggle Agent Sidebar",
         detail_zh: "显示或隐藏右侧文献整理 agent",
         detail_en: "Show or hide the literature agent sidebar",
-        shortcut: "Ctrl Alt B",
+        shortcut: CommandShortcut::Action(ShortcutAction::ToggleDetails),
         action: CommandAction::ToggleDetails,
     },
     Command {
@@ -2496,7 +2593,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Copy Citation",
         detail_zh: "将所选文献复制为纯文本引用",
         detail_en: "Copy the selected item as a plain-text citation",
-        shortcut: "Ctrl Shift C",
+        shortcut: CommandShortcut::Action(ShortcutAction::CopyCitation),
         action: CommandAction::CopyCitation,
     },
     Command {
@@ -2504,7 +2601,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Open Library Folder",
         detail_zh: "在资源管理器中打开书库所在目录",
         detail_en: "Open the library folder in Explorer",
-        shortcut: "",
+        shortcut: CommandShortcut::None,
         action: CommandAction::OpenDataFolder,
     },
     Command {
@@ -2512,7 +2609,7 @@ const COMMANDS: &[Command] = &[
         name_en: "New Entry",
         detail_zh: "在书库中创建新的条目文件夹",
         detail_en: "Create a new item folder in the library",
-        shortcut: "Ctrl N",
+        shortcut: CommandShortcut::Fixed("Ctrl N"),
         action: CommandAction::NewItem,
     },
     Command {
@@ -2520,7 +2617,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Open Home",
         detail_zh: "在中间区域打开主页启动页",
         detail_en: "Open the home launcher in the workspace",
-        shortcut: "Ctrl T",
+        shortcut: CommandShortcut::Action(ShortcutAction::OpenHome),
         action: CommandAction::OpenHome,
     },
     Command {
@@ -2528,7 +2625,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Close Current Tab",
         detail_zh: "关闭中间区域当前标签页",
         detail_en: "Close the active workspace tab",
-        shortcut: "Ctrl W",
+        shortcut: CommandShortcut::Action(ShortcutAction::CloseTab),
         action: CommandAction::CloseTab,
     },
     Command {
@@ -2536,7 +2633,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Import from arXiv / DOI",
         detail_zh: "用 arXiv ID 或 DOI 下载论文、PDF 与笔记",
         detail_en: "Download a paper, PDF and notes by arXiv ID or DOI",
-        shortcut: "",
+        shortcut: CommandShortcut::None,
         action: CommandAction::OpenImport,
     },
     Command {
@@ -2544,7 +2641,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Open Notes",
         detail_zh: "打开所选文献的 Markdown 工作区",
         detail_en: "Open the selected item's Markdown workspace",
-        shortcut: "Ctrl E",
+        shortcut: CommandShortcut::Fixed("Ctrl E"),
         action: CommandAction::OpenNote,
     },
     Command {
@@ -2552,7 +2649,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Save Notes",
         detail_zh: "保存当前 Markdown 笔记到文献文件夹",
         detail_en: "Save the current Markdown note into the item folder",
-        shortcut: "Ctrl S",
+        shortcut: CommandShortcut::Fixed("Ctrl S"),
         action: CommandAction::SaveNote,
     },
     Command {
@@ -2560,7 +2657,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Settings",
         detail_zh: "外观、语言与书库文件夹",
         detail_en: "Appearance, language and library folder",
-        shortcut: "Ctrl ,",
+        shortcut: CommandShortcut::Action(ShortcutAction::OpenSettings),
         action: CommandAction::OpenSettings,
     },
     Command {
@@ -2568,7 +2665,7 @@ const COMMANDS: &[Command] = &[
         name_en: "Quit OpenLiterature",
         detail_zh: "关闭应用",
         detail_en: "Close the application",
-        shortcut: "",
+        shortcut: CommandShortcut::None,
         action: CommandAction::Quit,
     },
 ];
@@ -2941,6 +3038,7 @@ impl OpenLiterature {
             if let Some(palette) = this.palette.as_mut() {
                 palette.index = 0;
             }
+            this.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         })
         .detach();
@@ -3019,6 +3117,7 @@ impl OpenLiterature {
             search_input,
             palette_input,
             palette: None,
+            palette_scroll: UniformListScrollHandle::default(),
             overview_list_scrolls: HashMap::new(),
             overview_table_scrolls: HashMap::new(),
             overview_table_widths: HashMap::new(),
@@ -3114,6 +3213,7 @@ impl OpenLiterature {
             prompt_edit: None,
             tree_menu: None,
             get_translation_menu: None,
+            row_menu: None,
             settings_path_input,
             settings_path_error: None,
             settings_section: SettingsSection::General,
@@ -4123,7 +4223,7 @@ impl OpenLiterature {
             anchor,
         });
         self.bookmark_popup_focus = true;
-        self.open_top_menu = None;
+        self.close_menus(cx);
         self.search_menu_open = false;
         cx.notify();
     }
@@ -7508,9 +7608,7 @@ impl OpenLiterature {
         let last = self.filtered.len() - 1;
         let next = (current as i32 + delta).clamp(0, last as i32) as usize;
         self.selected = Some(self.library.items[self.filtered[next]].id);
-        for handle in self.overview_list_scrolls.values() {
-            handle.scroll_to_item(next, ScrollStrategy::Nearest);
-        }
+        self.scroll_active_overview_to(next);
         self.reset_detail_scroll();
         cx.notify();
     }
@@ -7522,12 +7620,22 @@ impl OpenLiterature {
             .iter()
             .position(|index| self.library.items[*index].id == item_id)
         {
-            for handle in self.overview_list_scrolls.values() {
-                handle.scroll_to_item(position, ScrollStrategy::Nearest);
-            }
+            self.scroll_active_overview_to(position);
         }
         self.reset_detail_scroll();
         cx.notify();
+    }
+
+    /// Keeps the selection on screen in the overview tab that is actually being
+    /// looked at. It used to scroll every open overview, so selecting in one
+    /// split pane also yanked the other pane's list.
+    fn scroll_active_overview_to(&self, position: usize) {
+        let Some(tab_id) = self.active_tab else {
+            return;
+        };
+        if let Some(handle) = self.overview_list_scrolls.get(&tab_id) {
+            handle.scroll_to_item(position, ScrollStrategy::Nearest);
+        }
     }
 
     fn reset_detail_scroll(&self) {
@@ -9823,8 +9931,17 @@ impl OpenLiterature {
         }
     }
 
-    fn request_delete(&mut self, pending: PendingDelete, cx: &mut Context<Self>) {
+    fn request_delete(
+        &mut self,
+        pending: PendingDelete,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_delete = Some(pending);
+        // The confirmation owns Enter and Escape through the root actions, so a
+        // text field that happened to hold focus has to let go of it first —
+        // otherwise the keystrokes would be typed into a hidden input instead.
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -10498,6 +10615,7 @@ impl OpenLiterature {
         item_key: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.close_menus(cx);
         self.tree_menu = Some(TreeMenu {
             position,
             path,
@@ -10979,7 +11097,9 @@ impl OpenLiterature {
     }
 
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus(cx);
         self.palette = Some(Palette { mode, index: 0 });
+        self.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.palette_input.update(cx, |input, cx| {
             input.clear(window, cx);
             input.set_placeholder(match mode {
@@ -10995,7 +11115,10 @@ impl OpenLiterature {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        self.focus_search(window, cx);
+        // Hand focus back to the shell, not to the titlebar search field: giving
+        // the search input focus also opens its dropdown, so dismissing the
+        // palette used to leave a second panel hanging under the search box.
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -11042,6 +11165,10 @@ impl OpenLiterature {
         if let Some(palette) = self.palette.as_mut() {
             let len = len as i32;
             palette.index = (palette.index as i32 + delta).rem_euclid(len) as usize;
+            // The list is longer than the panel, so the highlight has to pull
+            // the viewport along or the arrow keys would walk off screen.
+            self.palette_scroll
+                .scroll_to_item(palette.index, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -11304,6 +11431,15 @@ impl OpenLiterature {
     ) {
         // An inline name field owns Enter: confirm it instead of opening the
         // selection underneath.
+        if self.pending_delete.is_some() {
+            self.confirm_delete(cx);
+            return;
+        }
+        if self.overleaf_alert.is_some() {
+            self.overleaf_alert = None;
+            cx.notify();
+            return;
+        }
         if self.paper_new.is_some() {
             self.commit_paper_new(window, cx);
             return;
@@ -11364,52 +11500,142 @@ impl OpenLiterature {
         self.open_palette(PaletteMode::QuickOpen, window, cx);
     }
 
+    /// Every layer that is on screen right now, in the order Escape should peel
+    /// them off. Derived state only — this is the one place that knows which
+    /// fields count as a "layer".
+    fn open_layers(&self) -> Vec<Layer> {
+        let mut layers = Vec::new();
+        let mut push = |layer: Layer, open: bool| {
+            if open {
+                layers.push(layer);
+            }
+        };
+        push(Layer::ColumnResize, self.column_resize.is_some());
+        push(Layer::TabMenu, self.tab_menu.is_some());
+        push(Layer::TopMenu, self.open_top_menu.is_some());
+        push(Layer::TagMenu, self.tag_menu.is_some());
+        push(Layer::ColumnsMenu, self.columns_menu.is_some());
+        push(Layer::TreeMenu, self.tree_menu.is_some());
+        push(Layer::RowMenu, self.row_menu.is_some());
+        push(Layer::PaperMenu, self.paper_menu.is_some());
+        push(Layer::TranslationMenu, self.get_translation_menu.is_some());
+        push(Layer::BookmarkPopup, self.bookmark_popup.is_some());
+        push(Layer::SearchMenu, self.search_menu_open);
+        push(Layer::ShortcutRecorder, self.shortcut_recording.is_some());
+        push(Layer::OverleafDialog, self.overleaf_dialog.is_some());
+        push(Layer::OverleafAlert, self.overleaf_alert.is_some());
+        push(Layer::DeleteConfirm, self.pending_delete.is_some());
+        push(Layer::MetadataFetch, self.metadata_fetch.is_some());
+        push(Layer::FsDialog, self.fs_dialog.is_some());
+        push(Layer::NewItem, self.new_item_open);
+        push(Layer::Import, self.import_open);
+        push(Layer::PanelResize, self.panel_resize.is_some());
+        push(Layer::Palette, self.palette.is_some());
+        layers
+    }
+
+    fn close_layer(&mut self, layer: Layer, window: &mut Window, cx: &mut Context<Self>) {
+        match layer {
+            Layer::ColumnResize => {
+                self.column_resize = None;
+                self.persist_columns();
+                cx.notify();
+            }
+            Layer::TabMenu => {
+                self.tab_menu = None;
+                cx.notify();
+            }
+            Layer::TopMenu => self.close_top_menu(cx),
+            Layer::TagMenu => {
+                self.tag_menu = None;
+                cx.notify();
+            }
+            Layer::ColumnsMenu => {
+                self.columns_menu = None;
+                cx.notify();
+            }
+            Layer::TreeMenu => {
+                self.tree_menu = None;
+                cx.notify();
+            }
+            Layer::RowMenu => {
+                self.row_menu = None;
+                cx.notify();
+            }
+            Layer::PaperMenu => {
+                self.paper_menu = None;
+                cx.notify();
+            }
+            Layer::TranslationMenu => {
+                self.get_translation_menu = None;
+                cx.notify();
+            }
+            Layer::BookmarkPopup => {
+                self.bookmark_popup = None;
+                self.bookmark_popup_focus = false;
+                cx.notify();
+            }
+            Layer::SearchMenu => self.dismiss_search_menu(cx),
+            Layer::ShortcutRecorder | Layer::PanelResize => {}
+            Layer::OverleafDialog => self.close_overleaf_dialog(window, cx),
+            Layer::OverleafAlert => {
+                self.overleaf_alert = None;
+                cx.notify();
+            }
+            Layer::DeleteConfirm => self.cancel_delete(cx),
+            Layer::MetadataFetch => {
+                self.metadata_fetch = None;
+                cx.notify();
+            }
+            Layer::FsDialog => self.close_fs_dialog(window, cx),
+            Layer::NewItem => self.close_new_item(window, cx),
+            Layer::Import => self.close_import(window, cx),
+            Layer::Palette => self.close_palette(window, cx),
+        }
+    }
+
+    /// The dropdowns never coexist: opening one puts every other one away.
+    fn close_menus(&mut self, cx: &mut Context<Self>) {
+        let had_dropdown = self.open_top_menu.is_some()
+            | self.tag_menu.is_some()
+            | self.columns_menu.is_some()
+            | self.tab_menu.is_some()
+            | self.tree_menu.is_some()
+            | self.paper_menu.is_some()
+            | self.row_menu.is_some()
+            | self.get_translation_menu.is_some()
+            | self.search_menu_open;
+        if self.open_top_menu.take().is_some() {
+            self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
+            self.top_menu_panel_hovered.set(false);
+        }
+        self.tag_menu = None;
+        self.columns_menu = None;
+        self.tab_menu = None;
+        self.tree_menu = None;
+        self.paper_menu = None;
+        self.row_menu = None;
+        self.get_translation_menu = None;
+        self.search_menu_open = false;
+        self.search_result_index = 0;
+        if had_dropdown {
+            cx.notify();
+        }
+    }
+
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab_drag.take().is_some() || self.split_drag.take().is_some() {
             cx.notify();
         }
-        if self.column_resize.is_some() {
-            self.column_resize = None;
-            self.persist_columns();
-            cx.notify();
-            return;
-        }
-        if self.tab_menu.is_some() {
-            self.tab_menu = None;
-            cx.notify();
-            return;
-        }
-        if self.open_top_menu.is_some() {
-            self.close_top_menu(cx);
-            return;
-        }
-        if self.tag_menu.is_some() {
-            self.tag_menu = None;
-            cx.notify();
-            return;
-        }
-        if self.columns_menu.is_some() {
-            self.columns_menu = None;
-            cx.notify();
-            return;
-        }
-        if self.tree_menu.is_some() {
-            self.tree_menu = None;
-            cx.notify();
-            return;
-        }
-        if self.paper_menu.is_some() {
-            self.paper_menu = None;
-            cx.notify();
-            return;
-        }
-        if self.overleaf_alert.is_some() {
-            self.overleaf_alert = None;
-            cx.notify();
-            return;
-        }
-        if self.overleaf_dialog.is_some() {
-            self.close_overleaf_dialog(window, cx);
+        // Layers, topmost first: menus and panels close before inline editors,
+        // and a confirmation dialog always answers Escape even though nothing
+        // inside it can hold focus.
+        if let Some(layer) = self
+            .open_layers()
+            .into_iter()
+            .find(|layer| layer.closes_on_escape())
+        {
+            self.close_layer(layer, window, cx);
             return;
         }
         if self.paper_new.is_some() {
@@ -11438,30 +11664,12 @@ impl OpenLiterature {
             cx.notify();
             return;
         }
-        if self.search_menu_open {
-            self.search_menu_open = false;
-            self.search_result_index = 0;
-            cx.notify();
-            return;
-        }
-        if self.fs_dialog.is_some() {
-            self.close_fs_dialog(window, cx);
-            return;
-        }
-        if self.new_item_open {
-            self.close_new_item(window, cx);
-            return;
-        }
         if self
             .tabs
             .iter()
             .any(|tab| Some(tab.id) == self.active_tab && tab.kind == PageKind::Settings)
         {
             self.close_settings(window, cx);
-            return;
-        }
-        if self.import_open {
-            self.close_import(window, cx);
             return;
         }
         if !self.query.is_empty() {
@@ -11663,16 +11871,14 @@ impl OpenLiterature {
     }
 
     fn open_top_menu_at(&mut self, menu: TopMenu, anchor: Pixels, cx: &mut Context<Self>) {
+        // Every other dropdown goes away first: the menu bar owns the pointer.
+        self.close_menus(cx);
+        self.search_menu_open = false;
         self.open_top_menu = Some(menu);
         self.top_menu_anchors.borrow_mut().insert(menu, anchor);
         // A menu that was just opened must not be dismissed by a timer that was
         // scheduled for the menu it replaced.
         self.top_menu_close_generation = self.top_menu_close_generation.wrapping_add(1);
-        self.search_menu_open = false;
-        self.columns_menu = None;
-        self.tag_menu = None;
-        self.tab_menu = None;
-        self.tree_menu = None;
         cx.notify();
     }
 
@@ -12155,6 +12361,9 @@ impl Render for OpenLiterature {
         }
         if self.paper_menu.is_some() {
             root = root.child(self.render_paper_menu(cx));
+        }
+        if self.row_menu.is_some() {
+            root = root.child(self.render_row_menu(cx));
         }
         if self.overleaf_dialog.is_some() {
             root = root.child(self.render_overleaf_overlay(cx));
@@ -12642,6 +12851,7 @@ impl OpenLiterature {
                         item_key,
                         item_folder: item_id.map(|_| path),
                     },
+                    window,
                     cx,
                 );
             }
@@ -12780,6 +12990,176 @@ impl OpenLiterature {
                     .on_click(cx.listener(|this, _, _, cx| this.close_tree_menu(cx))),
             )
             .child(panel)
+    }
+
+    fn open_row_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        item_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menus(cx);
+        self.row_menu = Some(RowMenu { position, item_id });
+        cx.notify();
+    }
+
+    /// The row menu in the overview table. It offers what the sidebar tree
+    /// already offered, because the table is where people actually work: having
+    /// to hunt the same entry down in the tree first was pure friction.
+    fn render_row_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(menu) = &self.row_menu else {
+            return div();
+        };
+        let item_id = menu.item_id;
+        let position = menu.position;
+        let entries: [(RowAction, &'static str, &'static str, bool); 6] = [
+            (RowAction::Open, "book-open", tr!("打开", "Open"), false),
+            (
+                RowAction::Note,
+                "file-plus",
+                tr!("新建 Markdown", "New Markdown"),
+                false,
+            ),
+            (
+                RowAction::Translate,
+                "sparkles",
+                tr!("获取全文翻译", "Get full translation"),
+                false,
+            ),
+            (
+                RowAction::CopyCitation,
+                "copy",
+                tr!("复制引用", "Copy citation"),
+                false,
+            ),
+            (
+                RowAction::Reveal,
+                "external-link",
+                tr!("在资源管理器中显示", "Show in Explorer"),
+                false,
+            ),
+            (
+                RowAction::Delete,
+                "trash",
+                tr!("移入回收站", "Move to Trash"),
+                true,
+            ),
+        ];
+        let mut panel = div()
+            .id("row-menu")
+            .occlude()
+            .absolute()
+            .left(menu.position.x)
+            .top(menu.position.y)
+            .w(px(196.))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::colors().elevated))
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .rounded(px(theme::RADIUS_POPUP))
+            .shadow_lg();
+        for (index, (action, icon, label, danger)) in entries.into_iter().enumerate() {
+            panel = panel.child(
+                div()
+                    .id(ElementId::named_usize("row-menu-item", index))
+                    .h(px(28.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::colors().hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.row_menu = None;
+                        this.run_row_action(action, item_id, position, window, cx);
+                    }))
+                    .child(ui::icon(
+                        icon,
+                        12.,
+                        if danger {
+                            theme::colors().red
+                        } else {
+                            theme::colors().muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(10.5))
+                            .text_color(rgb(if danger {
+                                theme::colors().red
+                            } else {
+                                theme::colors().text
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("row-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.row_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+    }
+
+    fn run_row_action(
+        &mut self,
+        action: RowAction,
+        item_id: i64,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(item_id);
+        match action {
+            RowAction::Open => self.open_item_tab(item_id, cx),
+            RowAction::Note => self.create_item_note(item_id, window, cx),
+            RowAction::Translate => {
+                // Reuse the translation dropdown the item page owns: the row
+                // menu is only a shortcut to it.
+                self.close_menus(cx);
+                self.get_translation_menu = Some(GetTranslationMenu { position, item_id });
+                cx.notify();
+            }
+            RowAction::CopyCitation => self.copy_citation(cx),
+            RowAction::Reveal => {
+                if let Some(item) = self.library.items.iter().find(|item| item.id == item_id) {
+                    cx.open_with_system(&item.folder);
+                }
+            }
+            RowAction::Delete => {
+                let Some(item) = self.library.items.iter().find(|item| item.id == item_id) else {
+                    return;
+                };
+                self.request_delete(
+                    PendingDelete {
+                        path: item.folder.clone(),
+                        is_dir: true,
+                        item_id: Some(item_id),
+                        item_key: Some(item.key.clone()),
+                        item_folder: Some(item.folder.clone()),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
     }
 
     fn persist_columns(&self) {
@@ -14663,7 +15043,8 @@ impl OpenLiterature {
             .border_1()
             .border_color(rgb(theme::colors().border_soft))
             .bg(rgb(theme::colors().panel))
-            .child(ui::icon("code", 18., theme::colors().faint))
+            // An empty papers library is an empty folder, not "code".
+            .child(ui::icon("folder-open", 18., theme::colors().faint))
             .child(
                 div()
                     .text_size(theme::ui_text(10.))
@@ -14813,6 +15194,7 @@ impl OpenLiterature {
             })
             .cursor_pointer()
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.close_menus(cx);
                 this.paper_menu = Some(PaperMenu {
                     position: event.position(),
                     path: menu_path.clone(),
@@ -16797,16 +17179,9 @@ impl OpenLiterature {
             .flex()
             .items_start()
             .justify_center()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" | "escape" => {
-                        this.overleaf_alert = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
+            // Nothing in this alert can hold focus, so Enter and Escape are
+            // served by the root `OpenSelected` / `Dismiss` actions instead of a
+            // capture listener that would never be on the dispatch path.
             .child(
                 div()
                     .id("overleaf-alert-backdrop")
@@ -17593,24 +17968,10 @@ impl OpenLiterature {
 
     fn has_modal_overlay(&self) -> bool {
         // The Windows child web view is a native window painted above GPUI, so
-        // it has to step aside while a menu or dialog is on screen.
-        self.palette.is_some()
-            || self.import_open
-            || self.new_item_open
-            || self.fs_dialog.is_some()
-            || self.metadata_fetch.is_some()
-            || self.pending_delete.is_some()
-            || self.tree_menu.is_some()
-            || self.columns_menu.is_some()
-            || self.tag_menu.is_some()
-            || self.tab_menu.is_some()
-            || self.open_top_menu.is_some()
-            || self.bookmark_popup.is_some()
-            || self.shortcut_recording.is_some()
-            || self.panel_resize.is_some()
-            || self.overleaf_dialog.is_some()
-            || self.overleaf_alert.is_some()
-            || self.search_menu_open
+        // it has to step aside while any floating layer is on screen. Derived
+        // from the layer registry, not from a second hand-written list, so a new
+        // popup cannot forget to hide the web views.
+        !self.open_layers().is_empty()
     }
 
     /// The ambient backdrop raster, rebuilt when the theme changes.
@@ -18556,9 +18917,13 @@ impl OpenLiterature {
             if is_active {
                 active_child = Some(children.len() + 1);
             }
-            // Chrome keeps narrow tabs readable by dropping the close button
-            // on the crowded ones instead of squeezing the title to an ellipsis.
-            let dense = tabs.len() > 7;
+            // Chrome keeps narrow tabs readable by dropping the close button on
+            // the crowded ones instead of squeezing the title to nothing. How
+            // crowded the strip is depends on the room it has, not on how many
+            // tabs happen to be open, so the switch is driven by the measured
+            // width per tab.
+            let per_tab = (backdrop.strip_width - TAB_NEW_BUTTON_SPAN) / tabs.len().max(1) as f32;
+            let dense = backdrop.strip_width > 0.0 && per_tab < 96.0;
             let title = self.tab_title(tab);
             let icon = self.tab_icon(tab);
             let closable = tab.kind != PageKind::Start;
@@ -18576,7 +18941,9 @@ impl OpenLiterature {
                     .gap_2()
                     .px(px(10.))
                     .flex_1()
-                    .min_w(px(0.))
+                    // Reserve a readable floor only while the strip can afford
+                    // it; past that point the close button is what gets dropped.
+                    .min_w(px(if dense { 0. } else { TAB_MIN_WIDTH }))
                     .max_w(px(220.))
                     .rounded(px(theme::RADIUS_TAB))
                     .overflow_hidden()
@@ -18612,14 +18979,11 @@ impl OpenLiterature {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.close_menus(cx);
                             this.tab_menu = Some(TabMenu {
                                 position: event.position,
                                 tab_id: id,
                             });
-                            this.columns_menu = None;
-                            this.tag_menu = None;
-                            this.tree_menu = None;
-                            this.open_top_menu = None;
                             cx.notify();
                         }),
                     )
@@ -18713,10 +19077,23 @@ impl OpenLiterature {
                 let seams = self.pane_tab_backdrop.clone();
                 let first_tab = active_child == Some(1);
                 move |bounds: Vec<Bounds<Pixels>>, window, cx| {
-                    let (Some(strip_bounds), Some(tab_bounds)) = (
-                        bounds.first().copied(),
-                        active_child.and_then(|index| bounds.get(index).copied()),
-                    ) else {
+                    let Some(strip_bounds) = bounds.first().copied() else {
+                        return;
+                    };
+                    let mut states = seams.borrow_mut();
+                    let state = states.entry(pane_id).or_default();
+                    // The strip's own width decides how dense the tabs have to
+                    // be, so it is recorded even when nothing is selected.
+                    let width = f32::from(strip_bounds.size.width);
+                    let width_changed = (state.strip_width - width).abs() > 0.5;
+                    state.strip_width = width;
+                    let Some(tab_bounds) =
+                        active_child.and_then(|index| bounds.get(index).copied())
+                    else {
+                        if width_changed {
+                            drop(states);
+                            cx.notify(window.current_view());
+                        }
                         return;
                     };
                     // Keep the fractions: the seam follows the tab's real edges
@@ -18730,9 +19107,8 @@ impl OpenLiterature {
                         f32::from(tab_bounds.left() - strip_bounds.left())
                     };
                     let right = f32::from(strip_bounds.right() - tab_bounds.right());
-                    let mut states = seams.borrow_mut();
-                    let state = states.entry(pane_id).or_default();
-                    if state.measured
+                    if !width_changed
+                        && state.measured
                         && (state.left - left).abs() < 0.05
                         && (state.right - right).abs() < 0.05
                     {
@@ -18784,26 +19160,15 @@ impl OpenLiterature {
                     .justify_center()
                     .rounded(px(theme::RADIUS_CONTROL))
                     .cursor_pointer()
-                    .tooltip(ui::tooltip(tr!("新建标签页", "New tab")))
+                    .tooltip(ui::tooltip(tr!("新标签页（主页）", "New tab (home)")))
                     // Match the tab hover step so the affordance stays visible
                     // against the strip's own tone.
                     .hover(|style| style.bg(rgb(theme::colors().active)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let id = this.next_tab_id;
-                        this.next_tab_id += 1;
-                        this.tabs.push(Tab {
-                            id,
-                            kind: PageKind::Home,
-                            content: None,
-                        });
-                        if let Some(pane) = this.pane_mut(pane_id) {
-                            pane.tabs.push(id);
-                            pane.active = Some(id);
-                        }
-                        this.active_pane = pane_id;
-                        this.active_tab = Some(id);
-                        this.search_menu_open = false;
-                        cx.notify();
+                        // Go through the same entry point as the titlebar logo:
+                        // pushing a Home tab here directly let a second copy of
+                        // the launcher exist, which `open_home_tab` prevents.
+                        this.open_home_tab(cx);
                     }))
                     .child(ui::icon("plus", 13., theme::colors().muted)),
             )
@@ -19053,12 +19418,11 @@ impl OpenLiterature {
                 .cursor_pointer()
                 .tooltip(ui::tooltip(tr!("选择显示的列", "Choose columns")))
                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                    this.columns_menu = if this.columns_menu.is_some() {
-                        None
-                    } else {
-                        Some(event.position())
-                    };
-                    this.tag_menu = None;
+                    let open = this.columns_menu.is_some();
+                    this.close_menus(cx);
+                    if !open {
+                        this.columns_menu = Some(event.position());
+                    }
                     cx.notify();
                 }))
                 .child(ui::icon("columns", 11., theme::colors().muted))
@@ -19204,6 +19568,10 @@ impl OpenLiterature {
                         .min_h(px(0.))
                         .overflow_scroll()
                         .track_scroll(&table_scroll)
+                        // The horizontal bar is painted over the bottom of this
+                        // container; without the matching inset the last row sat
+                        // underneath it.
+                        .pb(Scrollbar::width())
                         .child(
                             div()
                                 .w(px(total_width))
@@ -19281,9 +19649,12 @@ impl OpenLiterature {
             .iter()
             .map(|column| (column.key.clone(), column.width))
             .collect::<Vec<_>>();
-        for column in columns {
+        for (index, column) in columns.iter().enumerate() {
             let key = column.key.clone();
             let is_tags = key == "tags";
+            // The last column has no neighbour to separate from; its divider
+            // used to hang off the right edge of the table.
+            let is_last = index + 1 == columns.len();
             let mut cell = div()
                 .relative()
                 .h_full()
@@ -19293,8 +19664,10 @@ impl OpenLiterature {
                 .items_center()
                 .gap_1()
                 .px(px(10.))
-                .border_r_1()
-                .border_color(rgb(theme::colors().border_soft))
+                .when(!is_last, |cell| {
+                    cell.border_r_1()
+                        .border_color(rgb(theme::colors().border_soft))
+                })
                 .child(ui::section_label(&column_label(&key)))
                 .child(div().flex_1());
             if is_tags {
@@ -19312,8 +19685,8 @@ impl OpenLiterature {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.close_menus(cx);
                             this.tag_menu = Some(event.position);
-                            this.columns_menu = None;
                             cx.notify();
                         }),
                     )
@@ -19338,7 +19711,9 @@ impl OpenLiterature {
                     .absolute()
                     .top_0()
                     .right_0()
-                    .w(px(6.))
+                    // A 6px hit area meant aiming at the exact column edge; a
+                    // pixel either side missed and nothing happened.
+                    .w(px(10.))
                     .h_full()
                     .cursor(gpui::CursorStyle::ResizeLeftRight)
                     .hover(|style| style.bg(rgb(theme::colors().muted)))
@@ -21420,10 +21795,22 @@ impl OpenLiterature {
                                 })
                             })
                             .cursor_pointer()
+                            // A click selects, it does not navigate: opening a
+                            // tab per row turned a browse through the list into
+                            // a tab explosion and took the table off screen
+                            // after the first click. Double-click or Enter opens.
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_item(item_id, window, cx);
+                            }))
+                            .on_double_click(cx.listener(move |this, _, _, cx| {
                                 this.open_item_tab(item_id, cx);
-                            }));
+                            }))
+                            .on_aux_click(
+                                cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                    this.select_item(item_id, window, cx);
+                                    this.open_row_menu(event.position(), item_id, cx);
+                                }),
+                            );
                         for column in &columns {
                             let width = column.width;
                             let key = column.key.as_str();
@@ -22470,14 +22857,13 @@ impl OpenLiterature {
                                 .get_translation_menu
                                 .as_ref()
                                 .is_some_and(|menu| menu.item_id == item_id);
-                            this.get_translation_menu = if open {
-                                None
-                            } else {
-                                Some(GetTranslationMenu {
+                            this.close_menus(cx);
+                            if !open {
+                                this.get_translation_menu = Some(GetTranslationMenu {
                                     position: event.position(),
                                     item_id,
-                                })
-                            };
+                                });
+                            }
                             cx.notify();
                         }))
                         .child(
@@ -22668,7 +23054,7 @@ impl OpenLiterature {
                                     let path = path.clone();
                                     let key = item.key.clone();
                                     let folder = item.folder.clone();
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.request_delete(
                                             PendingDelete {
@@ -22678,6 +23064,7 @@ impl OpenLiterature {
                                                 item_key: Some(key.clone()),
                                                 item_folder: Some(folder.clone()),
                                             },
+                                            window,
                                             cx,
                                         );
                                     }
@@ -22978,10 +23365,15 @@ impl OpenLiterature {
                     .when(has_query, |head| {
                         head.child(
                             div()
+                                .pr(px(2.))
                                 .text_size(theme::ui_text(8.5))
                                 .font_family(theme::MONO)
                                 .text_color(rgb(theme::colors().faint))
-                                .child(format_count(result_count)),
+                                .child(format!(
+                                    "{} {}",
+                                    format_count(result_count),
+                                    tr!("条结果", "RESULTS")
+                                )),
                         )
                     }),
             );
@@ -23751,19 +24143,9 @@ impl OpenLiterature {
             .flex()
             .items_start()
             .justify_center()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" => {
-                        this.confirm_delete(cx);
-                        cx.stop_propagation();
-                    }
-                    "escape" => {
-                        this.cancel_delete(cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
+            // Enter and Escape arrive as the root `OpenSelected` / `Dismiss`
+            // actions: nothing inside this dialog can take focus, so a
+            // `capture_key_down` here would never be on the dispatch path.
             .child(
                 div()
                     .id("delete-backdrop")
@@ -27214,7 +27596,17 @@ impl OpenLiterature {
                     .child(ui::keycap("Esc")),
             );
 
-        let mut results = div().flex().flex_col().py(px(4.));
+        // The result list scrolls instead of being clipped: with fourteen
+        // commands the rows used to run past the panel's max height, so the tail
+        // — and the hint bar below it — was simply gone.
+        // A scrolling list inside a `max_h` panel has no height of its own, so
+        // the panel collapsed to the header plus the hint bar and showed nothing.
+        // Rows are a fixed height, so the list states its height outright.
+        let mut results = div()
+            .id("palette-results")
+            .flex()
+            .flex_col();
+        let os = cx.platform_info().os;
         match palette.mode {
             PaletteMode::Commands => {
                 let commands = self.filtered_commands(&query);
@@ -27222,74 +27614,94 @@ impl OpenLiterature {
                     results =
                         results.child(palette_empty(tr!("没有匹配的命令", "No matching commands")));
                 } else {
-                    for (index, command) in commands.iter().enumerate() {
-                        let selected = index == palette.index;
-                        let action = command.action;
-                        let shortcut: AnyElement = if command.shortcut.is_empty() {
-                            div().into_any_element()
-                        } else {
-                            ui::keycap(command.shortcut).into_any_element()
-                        };
-                        results = results.child(
-                            div()
-                                .id(ElementId::named_usize("palette-command", index))
-                                .h(px(38.))
-                                .ml(px(6.))
-                                .mr(px(6.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .rounded_sm()
-                                .bg(if selected {
-                                    rgb(theme::colors().selection)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .when(selected, |row| {
-                                    row.hover(|style| style.bg(rgb(theme::colors().selection)))
-                                })
-                                .when(!selected, |row| {
-                                    row.hover(|style| style.bg(rgb(theme::colors().hover)))
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.close_palette(window, cx);
-                                    this.run_command(action, window, cx);
-                                }))
-                                .child(ui::icon(
-                                    "command",
-                                    13.,
-                                    if selected {
-                                        theme::colors().accent
-                                    } else {
-                                        theme::colors().muted
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(theme::ui_text(11.5))
-                                                .text_color(rgb(theme::colors().text_strong))
-                                                .child(command.name()),
+                    let selected_index = palette.index;
+                    let count = commands.len();
+                    results = results.child(
+                        uniform_list(
+                            "palette-command-list",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let mut rows = Vec::with_capacity(range.len());
+                                for index in range {
+                                    let Some(command) = commands.get(index).copied() else {
+                                        continue;
+                                    };
+                                    let selected = index == selected_index;
+                                    let action = command.action;
+                                    let shortcut: AnyElement = match command.shortcut {
+                                        CommandShortcut::None => div().into_any_element(),
+                                        CommandShortcut::Fixed(text) => {
+                                            ui::keycap(text).into_any_element()
+                                        }
+                                        CommandShortcut::Action(shortcut_action) => ui::keycap(
+                                            &this.shortcut_label(shortcut_action, os),
                                         )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(theme::ui_text(9.5))
-                                                .text_color(rgb(theme::colors().muted))
-                                                .child(command.detail()),
-                                        ),
-                                )
-                                .child(shortcut),
-                        );
-                    }
+                                        .into_any_element(),
+                                    };
+                                    rows.push(
+                                        div()
+                                            .id(ElementId::named_usize("palette-command", index))
+                                            .h(px(38.))
+                                            .ml(px(6.))
+                                            .mr(px(6.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_sm()
+                                            .bg(if selected {
+                                                rgb(theme::colors().selection)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(selected, |row| {
+                                                row.hover(|style| {
+                                                    style.bg(rgb(theme::colors().selection))
+                                                })
+                                            })
+                                            .when(!selected, |row| {
+                                                row.hover(|style| {
+                                                    style.bg(rgb(theme::colors().hover))
+                                                })
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.close_palette(window, cx);
+                                                this.run_command(action, window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(theme::ui_text(11.5))
+                                                            .text_color(rgb(
+                                                                theme::colors().text_strong,
+                                                            ))
+                                                            .child(command.name()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(theme::ui_text(9.5))
+                                                            .text_color(rgb(theme::colors().muted))
+                                                            .child(command.detail()),
+                                                    ),
+                                            )
+                                            .child(shortcut)
+                                            .into_any_element(),
+                                    );
+                                }
+                                rows
+                            }),
+                        )
+                        .h(px(palette_list_height(count)))
+                        .track_scroll(&self.palette_scroll),
+                    );
                 }
             }
             PaletteMode::QuickOpen => {
@@ -27298,72 +27710,102 @@ impl OpenLiterature {
                     results =
                         results.child(palette_empty(tr!("没有匹配的文献", "No matching items")));
                 } else {
-                    for (index, item_index) in matches.iter().enumerate() {
-                        let item = &self.library.items[*item_index];
-                        let selected = index == palette.index;
-                        let item_id = item.id;
-                        let meta = format!(
-                            "{}  ·  {}  ·  {}",
-                            item.creator_summary(2),
-                            item.year_label(),
-                            item_type_label(&item.item_type)
-                        );
-                        results = results.child(
-                            div()
-                                .id(ElementId::named_usize("palette-item", index))
-                                .h(px(38.))
-                                .ml(px(6.))
-                                .mr(px(6.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .rounded_sm()
-                                .bg(if selected {
-                                    rgb(theme::colors().selection)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .when(selected, |row| {
-                                    row.hover(|style| style.bg(rgb(theme::colors().selection)))
-                                })
-                                .when(!selected, |row| {
-                                    row.hover(|style| style.bg(rgb(theme::colors().hover)))
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.close_palette(window, cx);
-                                    this.quick_open(item_id, window, cx);
-                                }))
-                                .child(ui::icon(
-                                    "file-text",
-                                    13.,
-                                    theme::item_type_color(&item.item_type),
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(theme::ui_text(11.5))
-                                                .text_color(rgb(theme::colors().text_strong))
-                                                .child(item.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(theme::ui_text(9.5))
-                                                .text_color(rgb(theme::colors().muted))
-                                                .child(meta),
-                                        ),
-                                )
-                                .child(ui::icon("chevron-right", 11., theme::colors().faint)),
-                        );
-                    }
+                    let selected_index = palette.index;
+                    let count = matches.len();
+                    results = results.child(
+                        uniform_list(
+                            "palette-item-list",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let mut rows = Vec::with_capacity(range.len());
+                                for index in range {
+                                    let Some(item_index) = matches.get(index).copied() else {
+                                        continue;
+                                    };
+                                    let Some(item) = this.library.items.get(item_index) else {
+                                        continue;
+                                    };
+                                    let selected = index == selected_index;
+                                    let item_id = item.id;
+                                    let meta = format!(
+                                        "{}  ·  {}  ·  {}",
+                                        item.creator_summary(2),
+                                        item.year_label(),
+                                        item_type_label(&item.item_type)
+                                    );
+                                    rows.push(
+                                        div()
+                                            .id(ElementId::named_usize("palette-item", index))
+                                            .h(px(38.))
+                                            .ml(px(6.))
+                                            .mr(px(6.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_sm()
+                                            .bg(if selected {
+                                                rgb(theme::colors().selection)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(selected, |row| {
+                                                row.hover(|style| {
+                                                    style.bg(rgb(theme::colors().selection))
+                                                })
+                                            })
+                                            .when(!selected, |row| {
+                                                row.hover(|style| {
+                                                    style.bg(rgb(theme::colors().hover))
+                                                })
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.close_palette(window, cx);
+                                                this.quick_open(item_id, window, cx);
+                                            }))
+                                            .child(ui::icon(
+                                                "file-text",
+                                                13.,
+                                                theme::item_type_color(&item.item_type),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(theme::ui_text(11.5))
+                                                            .text_color(rgb(
+                                                                theme::colors().text_strong,
+                                                            ))
+                                                            .child(item.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(theme::ui_text(9.5))
+                                                            .text_color(rgb(theme::colors().muted))
+                                                            .child(meta),
+                                                    ),
+                                            )
+                                            .child(ui::icon(
+                                                "chevron-right",
+                                                11.,
+                                                theme::colors().faint,
+                                            ))
+                                            .into_any_element(),
+                                    );
+                                }
+                                rows
+                            }),
+                        )
+                        .h(px(palette_list_height(count)))
+                        .track_scroll(&self.palette_scroll),
+                    );
                 }
             }
         }
@@ -27532,10 +27974,14 @@ fn load_columns() -> Vec<ColumnState> {
     columns
 }
 
-/// The visible overview columns at their working widths. The natural widths are
-/// stretched proportionally so the table always fills the pane; when they already
-/// overflow it they keep their width and the table scrolls sideways instead.
+/// The visible overview columns at their working widths for a pane `available`
+/// pixels wide.
+///
 /// Widths the user dragged earlier stay the base, so only the surplus is shared.
+/// A pane that is too narrow drops whole columns instead of squeezing every one
+/// of them into an ellipsis: the table used to keep all five columns and simply
+/// push the header controls out of the viewport, which in a split pane left
+/// nothing readable and no way to get at 「列」/「排序」.
 fn overview_columns(columns: &[ColumnState], available: f32) -> Vec<ColumnState> {
     let mut columns = columns
         .iter()
@@ -27546,14 +27992,47 @@ fn overview_columns(columns: &[ColumnState], available: f32) -> Vec<ColumnState>
             column
         })
         .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return columns;
+    }
+    // Narrow panes keep the columns that still answer "which paper is this":
+    // the title always, then year, creators and tags as room appears. Anything
+    // the user enabled by hand needs the widest pane.
+    if available > 0.0 {
+        let kept = columns
+            .iter()
+            .filter(|column| available >= column_min_pane(&column.key))
+            .count();
+        if kept > 0 && kept < columns.len() {
+            columns.retain(|column| available >= column_min_pane(&column.key));
+        }
+    }
     let natural = columns.iter().map(|column| column.width).sum::<f32>();
     if available > natural + 0.5 && natural > 0.0 {
-        let stretch = available / natural;
-        for column in &mut columns {
-            column.width *= stretch;
+        // A lone surviving column takes the whole pane; otherwise the surplus is
+        // shared proportionally, which is what wide windows looked like before.
+        if columns.len() == 1 {
+            columns[0].width = available;
+        } else {
+            let stretch = available / natural;
+            for column in &mut columns {
+                column.width *= stretch;
+            }
         }
     }
     columns
+}
+
+/// Pane width below which a column stops earning its place. The title is the
+/// anchor and never drops out on its own.
+fn column_min_pane(key: &str) -> f32 {
+    match key {
+        "title" => 0.0,
+        "year" => 360.0,
+        "creators" => 620.0,
+        "tags" => 780.0,
+        _ => 900.0,
+    }
 }
 
 /// Fixed-content columns must grow with the interface font so years, issue
@@ -28145,6 +28624,15 @@ fn palette_empty(text: &str) -> Div {
         .text_size(theme::ui_text(10.5))
         .text_color(rgb(theme::colors().muted))
         .child(text.to_string())
+}
+
+/// Height the palette's result list claims for `count` rows. The panel is capped
+/// at 430px total (44px input, 28px hint bar, a little breathing room), so the
+/// list takes what is left and scrolls once the rows no longer fit.
+fn palette_list_height(count: usize) -> f32 {
+    const ROW_H: f32 = 38.;
+    const MAX_LIST_H: f32 = 430. - 44. - 28. - 8.;
+    (count as f32 * ROW_H).min(MAX_LIST_H).max(ROW_H)
 }
 
 fn format_bytes(bytes: u64) -> String {

@@ -29,6 +29,14 @@ actions!(
         SelectAll,
         Home,
         End,
+        PrevWord,
+        NextWord,
+        SelectPrevWord,
+        SelectNextWord,
+        SelectHome,
+        SelectEnd,
+        DeletePrevWord,
+        DeleteNextWord,
         Paste,
         Cut,
         Copy
@@ -44,6 +52,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", Right, context),
         KeyBinding::new("shift-left", SelectLeft, context),
         KeyBinding::new("shift-right", SelectRight, context),
+        // Word-wise editing is what people expect from every other text field
+        // on the platform; a title or DOI is rarely edited one character at a
+        // time. Both the Windows (ctrl) and macOS (alt) chords are bound.
+        KeyBinding::new("ctrl-left", PrevWord, context),
+        KeyBinding::new("alt-left", PrevWord, context),
+        KeyBinding::new("ctrl-right", NextWord, context),
+        KeyBinding::new("alt-right", NextWord, context),
+        KeyBinding::new("ctrl-shift-left", SelectPrevWord, context),
+        KeyBinding::new("alt-shift-left", SelectPrevWord, context),
+        KeyBinding::new("ctrl-shift-right", SelectNextWord, context),
+        KeyBinding::new("alt-shift-right", SelectNextWord, context),
+        KeyBinding::new("ctrl-backspace", DeletePrevWord, context),
+        KeyBinding::new("alt-backspace", DeletePrevWord, context),
+        KeyBinding::new("ctrl-delete", DeleteNextWord, context),
+        KeyBinding::new("alt-delete", DeleteNextWord, context),
         KeyBinding::new("ctrl-a", SelectAll, context),
         KeyBinding::new("cmd-a", SelectAll, context),
         KeyBinding::new("ctrl-c", Copy, context),
@@ -54,6 +77,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-x", Cut, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
+        KeyBinding::new("shift-home", SelectHome, context),
+        KeyBinding::new("shift-end", SelectEnd, context),
     ]);
 }
 
@@ -200,6 +225,74 @@ impl TextInput {
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, window, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), window, cx);
+    }
+
+    fn prev_word(&mut self, _: &PrevWord, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.previous_word_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn next_word(&mut self, _: &NextWord, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.next_word_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_prev_word(
+        &mut self,
+        _: &SelectPrevWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(self.previous_word_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_next_word(
+        &mut self,
+        _: &SelectNextWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(self.next_word_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn delete_prev_word(
+        &mut self,
+        _: &DeletePrevWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let prev = self.previous_word_boundary(self.cursor_offset());
+            if self.cursor_offset() == prev {
+                window.play_system_bell();
+                return;
+            }
+            self.select_to(prev, window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete_next_word(
+        &mut self,
+        _: &DeleteNextWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let next = self.next_word_boundary(self.cursor_offset());
+            if self.cursor_offset() == next {
+                window.play_system_bell();
+                return;
+            }
+            self.select_to(next, window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -378,6 +471,28 @@ impl TextInput {
         self.content
             .grapheme_indices(true)
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .unwrap_or(self.content.len())
+    }
+
+    /// Start of the word before `offset`. Word boundaries come from Unicode
+    /// segmentation, so a run of Chinese characters moves as one word and a
+    /// hyphenated DOI stops at its hyphens.
+    fn previous_word_boundary(&self, offset: usize) -> usize {
+        self.content
+            .split_word_bound_indices()
+            .rev()
+            .find_map(|(idx, word)| (idx < offset && !word.trim().is_empty()).then_some(idx))
+            .unwrap_or(0)
+    }
+
+    /// End of the word after `offset`.
+    fn next_word_boundary(&self, offset: usize) -> usize {
+        self.content
+            .split_word_bound_indices()
+            .find_map(|(idx, word)| {
+                let end = idx + word.len();
+                (end > offset && !word.trim().is_empty()).then_some(end)
+            })
             .unwrap_or(self.content.len())
     }
 }
